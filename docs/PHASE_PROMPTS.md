@@ -209,3 +209,135 @@ Invoke-RestMethod -Method Post `
 >    - Cập nhật `PROJECT_PLAN.md` (đánh dấu hoàn thành 100%), cập nhật `README.md` (thêm hướng dẫn cài đặt & sử dụng ngắn gọn), nâng `versionCode = 5`, `versionName = "1.0.0"`.
 >    - Commit & `git push origin main`, tạo git tag `v1.0.0`, push tag và tạo **GitHub Release `v1.0.0`** kèm file APK bằng `gh release create`!
 >    - Báo cáo tóm tắt kết quả kiểm thử thực tế, link repo GitHub và link Release cho người dùng.
+
+---
+
+## ĐỢT 6 (v1.1.0) — Sửa TTS & Gemini Model Động, Đặt Tên Thông Minh, Học Trực Tiếp Trên Trang & In-App Update
+
+- **Title:** `Đợt 6 (v1.1.0): SmartScan Reader — Sửa TTS, Gemini Model Động, Read-Along & In-App Update`
+- **Tag:** `SmartScanReader`, `phase-6`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 6 (v1.1.0)** — chặng nâng cấp đầu tiên từ phản hồi sử dụng thực tế trên thiết bị thật (Xiaomi 15 Pro) của dự án **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md`, và kiểm tra code hiện có từ `v1.0.0` trước khi bắt đầu.
+>
+> **Phạm vi Đợt 6 (`v1.1.0`, `versionCode = 6`):**
+> 1. **Sửa triệt để TTS trên Android 11–16 / Xiaomi HyperOS:**
+>    - Bổ sung thẻ `<queries><intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>` vào `app/src/main/AndroidManifest.xml` (nguyên nhân gốc khiến Android 11+ ẩn TTS engine của hệ thống).
+>    - Nâng cấp `EnglishTtsManager`:
+>      - Hỗ trợ liệt kê các TTS engine đã cài trên thiết bị (`getAvailableEngines()`), cho phép chọn engine (ưu tiên tự động chọn engine hỗ trợ tiếng Anh như `com.google.android.tts` nếu engine mặc định của ROM không có tiếng Anh).
+>      - Kiểm tra chính xác `isLanguageAvailable(Locale.US / Locale.UK / Locale.ENGLISH)` và phân biệt rõ lỗi *chưa cài engine* vs *thiếu dữ liệu giọng nói tiếng Anh*.
+>      - Lưu `preferredTtsEngine` trong `SettingsDataStore`.
+>      - Trong `SettingsScreen` và khi có lỗi TTS: hiển thị trạng thái engine hiện tại, danh sách chọn engine, và nút 1 chạm mở **Cài đặt TTS hệ thống (`com.android.settings.TTS_SETTINGS`)** / **Tải dữ liệu giọng đọc (`TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA`)** (có xử lý an toàn `ActivityNotFoundException`).
+> 2. **Gemini Model động (`GET /v1beta/models`) — bỏ phụ thuộc cứng `gemini-2.5-flash` cũ:**
+>    - Bổ sung `listAvailableModels(apiKey)` trong `GeminiClient` gọi `GET https://generativelanguage.googleapis.com/v1beta/models` (trả về danh sách model có `supportedGenerationMethods` chứa `"generateContent"`, lọc các model Gemini phù hợp và sắp xếp ưu tiên dòng mới nhất lên đầu).
+>    - Cập nhật `verifyApiKey(apiKey, preferredModel)`: xác thực API Key bằng `GET /v1beta/models` (độc lập với tên model cũ!), trả về danh sách model còn hoạt động của Key đó; nếu `preferredModel` không có trong danh sách hoặc bị deprecated/404 thì tự động đề xuất/chuyển sang model Flash mới nhất còn hoạt động.
+>    - Cập nhật `SettingsDataStore`: đổi `DEFAULT_GEMINI_MODEL` và `PRESET_GEMINI_MODELS` khỏi `gemini-2.5-flash` / `gemini-2.0-flash` sang dòng Gemini 3 Flash mới nhất (đồng thời giữ cho người dùng chọn trực tiếp từ danh sách model sống tải về từ API Key trong `SettingsScreen`, kèm nút **"Tải danh sách Model"**).
+>    - Khi gọi `generateContent` gặp HTTP `404` / model deprecated: báo lỗi rõ ràng gợi ý bấm "Tải danh sách Model" trong Cài đặt.
+> 3. **Tự động đọc nội dung & đề xuất tên file sau khi Scan kèm ngày tháng (`domain/scanner/SmartTitleGenerator.kt`):**
+>    - Tạo `SmartTitleGenerator` (tách phần heuristic trích tiêu đề thuần Kotlin để dễ unit test + phần gọi `MlKitOcrEngine` trên trang 1):
+>      - Phân tích các khối chữ ở nửa trên trang 1, chọn dòng tiêu đề rõ nghĩa đầu tiên (bỏ dòng toàn số/ký tự rác/header số trang), cắt gọn tối đa ~45 ký tự theo ranh giới từ và gắn hậu tố ngày tháng `dd-MM-yyyy` (ví dụ: `The Power of Daily Reading (21-12-2026)`). Fallback về `Scan dd-MM-yyyy HH:mm` nếu trang không có chữ.
+>    - Tích hợp vào `LibraryViewModel.saveScanResult` (có tùy chọn bật/tắt `autoNameAfterScan: Boolean = true` trong `SettingsDataStore` & `SettingsScreen`), hiển thị thông báo tên đã tự đặt kèm nút đổi tên nhanh khi cần.
+> 4. **Chế độ học tiếng Anh *"Nghe trực tiếp trên trang (Read-Along)"*** trong `DocumentDetailScreen` (giữ nguyên 100% phương án cũ):**
+>    - Giữ nguyên tab **Reader** và phương án chạm khổ Overlay → mở **BottomSheet chi tiết** (`ParagraphOverlaySheet`).
+>    - Khi bật **Overlay** trên tab **Ảnh/PDF**, thêm nút chuyển nhanh 2 chế độ tương tác: **`Chi tiết`** (BottomSheet cũ) | **`Nghe trực tiếp`** (Read-Along).
+>    - Trong chế độ **Nghe trực tiếp**:
+>      - Giữ nguyên toàn màn hình trang ảnh/PDF gốc (vẫn zoom/pan bình thường).
+>      - Chạm vào bất kỳ khổ nào trên trang → **phát âm TTS ngay lập tức** và tô sáng nổi bật đúng vùng khổ đang đọc trên ảnh gốc.
+>      - Hiện **Thanh phụ đề nổi gọn gàng (Live Caption Bar)** ở mép dưới màn hình (không che khuất trang):
+>        - Hiển thị câu tiếng Anh đang đọc (đồng bộ realtime theo `ttsState.activeSentenceId`).
+>        - Hiển thị bản dịch tiếng Việt ngay bên dưới (tự lấy từ `translatedText` / tự dịch nếu bật, có nút **Ẩn/Hiện bản dịch** để luyện nghe chay).
+>        - Điều khiển nhanh: `Khổ trước` | `Phát / Dừng` | `Khổ sau` | `Tự chạy tiếp (Auto-next)` (tự động đọc sang khổ kế tiếp khi đọc xong khổ hiện tại!) | `Tốc độ 0.75x / 1.0x` | nút **`Chi tiết`** mở `ParagraphOverlaySheet` / `SentenceActionSheet` khi muốn xem ngữ pháp & lưu từ.
+> 5. **Tự động kiểm tra & Cập nhật ngay trong App (`domain/update/` — không cần gỡ/cài lại mất dữ liệu):**
+>    - Khai báo `<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />` trong `AndroidManifest.xml` và thêm `<cache-path name="updates" path="updates/" />` trong `app/src/main/res/xml/file_paths.xml`.
+>    - Tạo `AppVersionComparator` (thuần Kotlin, so sánh semantic version `v1.1.0` vs `1.0.0`), `AppUpdateChecker` (gọi GitHub Releases API `https://api.github.com/repos/cuongqd85/SmartScanReader/releases/latest`, parse tag, changelog, và tự chọn asset APK khớp kiến trúc ABI thiết bị như `arm64-v8a` hoặc fallback universal APK + đọc `digest` SHA-256 nếu có), và `AppUpdateDownloader` (tải file APK về `cacheDir/updates/` có `Flow` tiến độ %, kiểm tra SHA-256 nếu có, rồi gọi `Intent(Intent.ACTION_VIEW)` + `FileProvider` mở trình cài đặt cập nhật đè; tự kiểm tra `canRequestPackageInstalls()` để hướng dẫn cấp quyền 1 lần nếu chưa bật).
+>    - Tích hợp kiểm tra cập nhật tự động nhẹ nhàng khi mở app (giãn cách tối thiểu 12 giờ, lưu timestamp vào `SettingsDataStore`, tắt được) + nút **"Kiểm tra cập nhật"** ngay trong `SettingsScreen` + Dialog/Banner hiển thị phiên bản mới, changelog, dung lượng và thanh tiến độ tải.
+> 6. **Cấu hình Ký Release & Tối ưu APK (`app/build.gradle.kts`):**
+>    - Thêm cấu hình `signingConfigs.release` đọc an toàn từ `local.properties` hoặc biến môi trường (`SMARTSCAN_RELEASE_STORE_FILE`, `SMARTSCAN_RELEASE_STORE_PASSWORD`, `SMARTSCAN_RELEASE_KEY_ALIAS`, `SMARTSCAN_RELEASE_KEY_PASSWORD`) — **không bao giờ hardcode hay commit keystore/mật khẩu lên Git**; nếu không có thì vẫn build unsigned bình thường.
+>    - Bật `splits { abi { isEnable = true; reset(); include("arm64-v8a", "armeabi-v7a"); isUniversalApk = true } }` để có bản `arm64-v8a` gọn nhẹ cài lên điện thoại đời mới (và vẫn giữ bản `universal` cho mọi máy / máy ảo).
+>    - Nâng `versionCode = 6`, `versionName = "1.1.0"`.
+> 7. **Unit Tests toàn diện:**
+>    - Viết unit test cho `AppVersionComparator`, `AppUpdateChecker` (parse GitHub JSON & chọn đúng ABI asset), `SmartTitleGenerator`, `GeminiClient.listAvailableModels` & fallback 404, và logic điều hướng/auto-next của Read-Along.
+> 8. **Xác minh Build, Test & Phát hành GitHub Release `v1.1.0`:**
+>    ```powershell
+>    $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+>    .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :app:assembleRelease
+>    ```
+>    - Kiểm tra `app/build/outputs/apk/release/` có APK `arm64-v8a` & `universal` đã ký hợp lệ bằng `apksigner verify` (khi `local.properties` có keystore).
+>    - Cập nhật `PROJECT_PLAN.md` (đánh dấu xong Đợt 6), commit & `git push origin main`, tạo tag `v1.1.0`, push tag và tạo **GitHub Release `v1.1.0`** bằng `gh release create v1.1.0` đính kèm file APK `arm64-v8a` và `universal` đã ký (để In-App Update tải được ngay!).
+> 9. **Chỉ khi build + test + push + release thành công**, tự động khởi tạo **New Conversation cho Đợt 7 (`v1.2.0`)** bằng `ConversationService/CreateConversation` theo đúng hướng dẫn và prompt Đợt 7 trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 7 (v1.2.0) — Tự Động OCR Nền, Tìm Kiếm Toàn Văn, Shadowing & Giọng Đọc AI
+
+- **Title:** `Đợt 7 (v1.2.0): SmartScan Reader — Auto OCR, Full-Text Search, Shadowing & AI Voice`
+- **Tag:** `SmartScanReader`, `phase-7`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 7 (v1.2.0)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md`, và rà soát code từ Đợt 6 (`v1.1.0`) trước khi bắt đầu.
+>
+> **Phạm vi Đợt 7 (`v1.2.0`, `versionCode = 7`):**
+> 1. **Tự động OCR nền sau Scan / Import PDF:**
+>    - Thêm tùy chọn `autoOcrAfterImport: Boolean = true` trong `SettingsDataStore` & `SettingsScreen`.
+>    - Khi người dùng scan xong hoặc import PDF xong (và tùy chọn đang bật), tự động khởi chạy OCR Offline (ML Kit) chạy nền bằng `CoroutineScope` ở tầng ứng dụng/repository (không làm đóng băng UI, hiển thị badge tiến trình nhỏ hoặc cập nhật trạng thái trang theo thời gian thực khi người dùng mở tài liệu).
+>    - Tránh chạy trùng lặp OCR nếu người dùng bấm OCR thủ công trên cùng tài liệu/trang.
+> 2. **Tìm kiếm toàn văn (Full-Text Search) trong Thư viện (`LibraryScreen`):**
+>    - Mở rộng `OcrDao` / `DocumentDao` với truy vấn tìm kiếm chuỗi trong `paragraphs.text` và `paragraphs.translatedText` (kèm `documentId`, `pageIndex`, và đoạn trích ngữ cảnh ngắn chứa từ khóa).
+>    - Khi người dùng gõ từ khóa ở ô tìm kiếm `LibraryScreen`, hiển thị kết quả khớp theo tên/thư mục VÀ phần **"Khớp trong nội dung tài liệu"** (hiển thị tên tài liệu, `Trang X`, đoạn trích nổi bật từ khóa).
+>    - Chạm vào một kết quả khớp nội dung → mở `DocumentDetailScreen` và **nhảy thẳng tới đúng `initialPageIndex`** (mở rộng route `document/{documentId}?page={pageIndex}`).
+> 3. **Chế độ Luyện Shadowing / Lặp câu (A–B Repeat):**
+>    - Bổ sung bộ điều khiển lặp trong `EnglishTtsManager` & `DocumentDetailViewModel` cho cả chế độ **Nghe trực tiếp (Read-Along)** và **Reader / SentenceActionSheet**:
+>      - Chọn số lần lặp câu/khổ: `1x` (bình thường) | `2x` | `3x` | `∞` (lặp liên tục).
+>      - Chọn khoảng nghỉ giữa các lần lặp để người học kịp đọc đuổi theo (`0.8s` / `1.5s` / `2.5s`).
+>      - Hiển thị rõ tiến trình lặp (ví dụ `Lần 2/3 • Nghỉ đọc theo...`) và dừng sạch khi đổi câu/rời màn hình.
+> 4. **Tùy chọn Giọng đọc AI tự nhiên (AI Voice Fallback & Audio Cache):**
+>    - Tạo `AiVoiceTtsManager` (trong `domain/tts/`):
+>      - Hỗ trợ tổng hợp giọng đọc tiếng Anh tự nhiên qua Gemini API (audio output khi model hỗ trợ, hoặc cấu hình endpoint audio) kèm **bộ nhớ đệm file âm thanh cục bộ** (`cacheDir/tts_audio/<sha256>.wav`) để phát lại tức thì không tốn API và dùng được offline.
+>      - Cho phép chọn trong `SettingsScreen`: **Giọng đọc thiết bị (Offline)** | **Giọng đọc AI (Ưu tiên AI, tự về Offline nếu mất mạng/không có key)** + hiển thị dung lượng & nút dọn cache audio trong mục Bộ nhớ.
+>      - Nếu giọng AI không khả dụng (không có key, mất mạng, hoặc model hiện tại không trả audio) → tự fallback mượt mà về `EnglishTtsManager` trên máy mà không làm gián đoạn trải nghiệm học.
+> 5. **Unit Tests toàn diện:**
+>    - Viết unit tests cho tìm kiếm toàn văn & tạo snippet trích đoạn, logic Shadowing repeat/pause controller, cache key & quản lý bộ nhớ đệm `AiVoiceTtsManager`, và chống chạy trùng Auto-OCR.
+> 6. **Xác minh Build, Test & Phát hành GitHub Release `v1.2.0`:**
+>    - Nâng `versionCode = 7`, `versionName = "1.2.0"`.
+>    - Chạy:
+>      ```powershell
+>      $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+>      .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :app:assembleRelease
+>      ```
+>    - Cập nhật `PROJECT_PLAN.md` (đánh dấu xong Đợt 7), commit & `git push origin main`, tạo tag `v1.2.0`, push tag và tạo **GitHub Release `v1.2.0`** kèm APK `arm64-v8a` & `universal` đã ký bằng `gh release create` (giúp người dùng đang cài `v1.1.0` nhận thông báo cập nhật ngay trong app!).
+> 7. **Chỉ khi build + test + push + release thành công**, tự động khởi tạo **New Conversation cho Đợt 8 (`v1.3.0`)** bằng `ConversationService/CreateConversation` theo đúng hướng dẫn và prompt Đợt 8 trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 8 (v1.3.0) — Quản Lý Trang Nâng Cao, Sáng/Tối/Sepia, Sao Lưu `.zip` & Kiểm Thử E2E Máy Ảo
+
+- **Title:** `Đợt 8 (v1.3.0): SmartScan Reader — Quản Lý Trang, Theme/Sepia, Backup/Restore & E2E v1.3.0`
+- **Tag:** `SmartScanReader`, `phase-8`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 8 (v1.3.0)** — chặng hoàn thiện quản lý tài liệu, cá nhân hóa giao diện, sao lưu dữ liệu và kiểm thử End-to-End toàn diện trên máy ảo của dự án **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md`, và rà soát code từ Đợt 6–7 (`v1.1.0`–`v1.2.0`) trước khi bắt đầu.
+>
+> **Phạm vi Đợt 8 (`v1.3.0`, `versionCode = 8`):**
+> 1. **Quản lý trang nâng cao & tối ưu dung lượng Import PDF:**
+>    - Cho phép **sắp xếp lại thứ tự trang** trong `DocumentDetailScreen` (nút/sheet "Sắp xếp trang": di chuyển trang lên/xuống hoặc đổi vị trí, cập nhật `pageIndex` trong Room + cover ảnh trang 1 + tự tái tạo `document.pdf`).
+>    - Tối ưu `PdfImportHelper`: lưu ảnh trang import dạng JPEG chất lượng cao (`92%`) thay vì PNG nặng cho các trang sách thông thường, giúp giảm ~60% dung lượng lưu trữ mà vẫn giữ chữ cực sắc nét cho OCR.
+> 2. **Tùy chọn Giao diện thủ công (Sáng / Tối / Theo hệ thống) & Chế độ Giấy vàng Sepia cho Reader:**
+>    - Thêm `themeMode` (`SYSTEM`, `LIGHT`, `DARK`) và `readerTheme` (`DEFAULT`, `SEPIA`) vào `SettingsDataStore`, áp dụng ngay ở `MainActivity` (`SmartScanReaderTheme`) và `ReaderPane` (nền giấy ấm `#FBF4E4`, chữ mực nâu trầm dịu mắt cho đọc sách lâu).
+>    - Thêm mục chọn nhanh trong `SettingsScreen` và nút chuyển nhanh Sepia ngay trên thanh công cụ của `ReaderPane`.
+> 3. **Sao lưu & Khôi phục dữ liệu (`domain/backup/BackupRestoreManager.kt`):**
+>    - Cho phép xuất gói sao lưu `.zip` qua SAF (`ActivityResultContracts.CreateDocument`) gồm: toàn bộ sổ tay từ vựng Flashcard + lịch ôn tập, bản dịch cache, cấu hình ứng dụng (mặc định **không** xuất Gemini API Key để đảm bảo bảo mật!).
+>    - Cho phép khôi phục từ file `.zip` qua SAF (`ActivityResultContracts.OpenDocument`) với chế độ gộp thông minh (không ghi đè mất từ vựng hiện có, kiểm tra tính toàn vẹn file JSON và báo rõ số mục đã khôi phục).
+>    - Tích hợp thẻ **Sao lưu & Khôi phục** gọn gàng trong `SettingsScreen`.
+> 4. **Unit Tests + Kiểm thử thực tế End-to-End trên máy ảo Android (`SmartScan_API34`):**
+>    - Viết unit tests cho `reorderPages` trong `DocumentRepository`, `BackupRestoreManager` (round-trip export/import & loại trừ API Key), và `themeMode`/`readerTheme`.
+>    - Khởi động AVD `SmartScan_API34`, chạy toàn bộ Unit Tests (`:app:testDebugUnitTest`), cập nhật và chạy Instrumented E2E Tests kiểm chứng các tính năng mới của `v1.1.0`–`v1.3.0` (TTS `<queries>` & engine detection, Smart Title sau tạo tài liệu mẫu, Read-Along trên trang gốc, Full-Text Search nhảy đúng trang, Theme/Sepia, Backup/Restore, In-App Update check).
+>    - Kiểm tra `adb logcat` đảm bảo **0 crash / 0 ANR / 0 FATAL EXCEPTION**, lưu báo cáo vào `docs/TEST_REPORT_v1.3.0.md`, đóng máy ảo gọn gàng.
+> 5. **Đóng gói & Phát hành GitHub Release `v1.3.0`:**
+>    - Nâng `versionCode = 8`, `versionName = "1.3.0"`.
+>    - Build cả `assembleDebug` và `assembleRelease` (xác minh APK `arm64-v8a` & `universal` đã ký hợp lệ bằng `apksigner verify`, kiểm tra R8/ProGuard không thiếu rule).
+>    - Cập nhật `PROJECT_PLAN.md` (đánh dấu hoàn thành Đợt 8), cập nhật `README.md` (bổ sung tính năng `v1.1.0`–`v1.3.0` & hướng dẫn cập nhật trực tiếp trong app).
+>    - Commit & `git push origin main`, tạo tag `v1.3.0`, push tag và tạo **GitHub Release `v1.3.0`** kèm file APK đã ký bằng `gh release create`.
+>    - Báo cáo tóm tắt toàn bộ quá trình nâng cấp, kết quả test và link GitHub Release `v1.3.0` cho người dùng.
