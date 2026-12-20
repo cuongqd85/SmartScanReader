@@ -1,0 +1,55 @@
+package com.smartscan.reader.data.repository
+
+import com.smartscan.reader.domain.scanner.ImageFilterProcessor
+import com.smartscan.reader.domain.scanner.ImageSize
+import com.smartscan.reader.domain.scanner.PageFilter
+import java.io.File
+
+data class RenderedPageData(
+    val pageId: String,
+    val pageIndex: Int,
+    val imagePath: String,
+    val originalImagePath: String,
+    val width: Int,
+    val height: Int
+)
+
+data class ImportedPdfResult(
+    val documentId: String,
+    val title: String,
+    val pdfPath: String,
+    val pages: List<RenderedPageData>
+)
+
+data class StorageStats(
+    val documentCount: Int,
+    val totalBytes: Long
+)
+
+interface PageImageProcessor {
+    fun renderFilteredPage(originalFile: File, outputFile: File, filter: PageFilter): ImageSize
+    fun rotateImageFile(sourceFile: File, destinationFile: File, clockwise: Boolean): ImageSize
+    fun readImageSize(file: File): ImageSize
+}
+
+object DefaultPageImageProcessor : PageImageProcessor {
+    override fun renderFilteredPage(
+        originalFile: File,
+        outputFile: File,
+        filter: PageFilter
+    ): ImageSize {
+        return ImageFilterProcessor.renderFilteredPage(originalFile, outputFile, filter)
+    }
+
+    override fun rotateImageFile(
+        sourceFile: File,
+        destinationFile: File,
+        clockwise: Boolean
+    ): ImageSize {
+        return ImageFilterProcessor.rotateImageFile(sourceFile, destinationFile, clockwise)
+    }
+
+    override fun readImageSize(file: File): ImageSize {
+        return ImageFilterProcessor.readImageSize(file)
+    }
+}

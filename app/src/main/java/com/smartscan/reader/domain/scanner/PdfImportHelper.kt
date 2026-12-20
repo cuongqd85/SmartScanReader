@@ -1,0 +1,151 @@
+package com.smartscan.reader.domain.scanner
+
+import android.content.ContentResolver
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
+import com.smartscan.reader.data.repository.ImportedPdfResult
+import com.smartscan.reader.data.repository.RenderedPageData
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+class PdfImportHelper(
+    private val context: Context
+) {
+    /**
+     * Sao chép PDF từ SAF Uri vào bộ nhớ nội bộ `files/documents/<docId>/document.pdf`,
+     * sau đó dùng PdfRenderer render từng trang ra file PNG sắc nét trong `pages/`.
+     */
+    suspend fun importPdf(
+        sourceUri: Uri,
+        documentId: String,
+        documentDir: File,
+        maxRenderDimension: Int = 1800,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): ImportedPdfResult = withContext(Dispatchers.IO) {
+        val pagesDir = File(documentDir, "pages").apply { mkdirs() }
+        val originalsDir = File(pagesDir, "originals").apply { mkdirs() }
+        val targetPdf = File(documentDir, "document.pdf")
+
+        try {
+            val resolvedTitle = resolveDisplayName(context.contentResolver, sourceUri)
+                ?.removeSuffixIgnoreCase(".pdf")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: "Tài liệu PDF"
+
+            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                FileOutputStream(targetPdf).use { output ->
+                    input.copyTo(output)
+                    output.flush()
+                }
+            } ?: error("Không thể mở file PDF đã chọn")
+
+            check(targetPdf.exists() && targetPdf.length() > 0L) {
+                "File PDF đã chọn rỗng hoặc không hợp lệ"
+            }
+
+            val renderedPages = mutableListOf<RenderedPageData>()
+            ParcelFileDescriptor.open(targetPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    val total = renderer.pageCount
+                    check(total > 0) { "File PDF không có trang nào" }
+
+                    for (index in 0 until total) {
+                        onProgress(index + 1, total)
+                        renderer.openPage(index).use { pdfPage ->
+                            val scale = calculateRenderScale(
+                                width = pdfPage.width,
+                                height = pdfPage.height,
+                                maxDimension = maxRenderDimension
+                            )
+                            val targetW = (pdfPage.width * scale).roundToInt().coerceAtLeast(1)
+                            val targetH = (pdfPage.height * scale).roundToInt().coerceAtLeast(1)
+                            val bitmap = Bitmap.createBitmap(
+                                targetW,
+                                targetH,
+                                Bitmap.Config.ARGB_8888
+                            )
+                            try {
+                                // Tô nền trắng trước khi render để vùng trong suốt của PDF không bị đen.
+                                Canvas(bitmap).drawColor(Color.WHITE)
+                                pdfPage.render(
+                                    bitmap,
+                                    null,
+                                    null,
+                                    PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
+                                )
+
+                                val pageId = UUID.randomUUID().toString()
+                                val originalFile = File(originalsDir, "$pageId.png")
+                                val displayFile = File(pagesDir, "$pageId.png")
+                                ImageFilterProcessor.writeBitmapAtomically(bitmap, originalFile)
+                                originalFile.copyTo(displayFile, overwrite = true)
+
+                                renderedPages += RenderedPageData(
+                                    pageId = pageId,
+                                    pageIndex = index,
+                                    imagePath = displayFile.absolutePath,
+                                    originalImagePath = originalFile.absolutePath,
+                                    width = targetW,
+                                    height = targetH
+                                )
+                            } finally {
+                                if (!bitmap.isRecycled) bitmap.recycle()
+                            }
+                        }
+                    }
+                }
+            }
+
+            ImportedPdfResult(
+                documentId = documentId,
+                title = resolvedTitle,
+                pdfPath = targetPdf.absolutePath,
+                pages = renderedPages
+            )
+        } catch (e: Throwable) {
+            documentDir.deleteRecursively()
+            throw e
+        }
+    }
+
+    private fun calculateRenderScale(width: Int, height: Int, maxDimension: Int): Float {
+        val longest = max(width, height).coerceAtLeast(1)
+        // Phóng to các PDF chuẩn 72dpi lên độ phân giải phù hợp đọc/OCR nhưng vẫn giới hạn RAM.
+        return maxDimension.toFloat() / longest.toFloat()
+    }
+
+    private fun resolveDisplayName(resolver: ContentResolver, uri: Uri): String? {
+        return try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun String.removeSuffixIgnoreCase(suffix: String): String {
+        return if (endsWith(suffix, ignoreCase = true)) {
+            dropLast(suffix.length)
+        } else {
+            this
+        }
+    }
+}

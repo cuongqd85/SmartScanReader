@@ -1,0 +1,52 @@
+package com.smartscan.reader.data.local.dao
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import com.smartscan.reader.data.local.entity.ParagraphEntity
+import com.smartscan.reader.data.local.entity.SentenceEntity
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface OcrDao {
+
+    @Query("SELECT * FROM paragraphs WHERE pageId = :pageId ORDER BY orderIndex ASC")
+    fun observeParagraphs(pageId: String): Flow<List<ParagraphEntity>>
+
+    @Query("SELECT * FROM paragraphs WHERE pageId = :pageId ORDER BY orderIndex ASC")
+    suspend fun getParagraphsForPage(pageId: String): List<ParagraphEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertParagraphs(paragraphs: List<ParagraphEntity>)
+
+    @Query("DELETE FROM paragraphs WHERE pageId = :pageId")
+    suspend fun deleteParagraphsForPage(pageId: String)
+
+    @Query("UPDATE paragraphs SET text = :text WHERE id = :paragraphId")
+    suspend fun updateParagraphText(paragraphId: String, text: String)
+
+    @Query("UPDATE paragraphs SET translatedText = :translatedText WHERE id = :paragraphId")
+    suspend fun updateParagraphTranslation(paragraphId: String, translatedText: String?)
+
+    @Query("SELECT * FROM sentences WHERE paragraphId = :paragraphId ORDER BY orderIndex ASC")
+    fun observeSentences(paragraphId: String): Flow<List<SentenceEntity>>
+
+    @Query("SELECT * FROM sentences WHERE paragraphId = :paragraphId ORDER BY orderIndex ASC")
+    suspend fun getSentencesForParagraph(paragraphId: String): List<SentenceEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSentences(sentences: List<SentenceEntity>)
+
+    @Query("DELETE FROM sentences WHERE paragraphId = :paragraphId")
+    suspend fun deleteSentencesForParagraph(paragraphId: String)
+
+    @Query("UPDATE sentences SET translatedText = :translatedText WHERE id = :sentenceId")
+    suspend fun updateSentenceTranslation(sentenceId: String, translatedText: String?)
+
+    @Query("UPDATE sentences SET explanationJson = :explanationJson WHERE id = :sentenceId")
+    suspend fun updateSentenceExplanation(sentenceId: String, explanationJson: String?)
+
+    @Query("UPDATE pages SET ocrStatus = :status, ocrSource = :source WHERE id = :pageId")
+    suspend fun updatePageOcrStatus(pageId: String, status: String, source: String)
+}

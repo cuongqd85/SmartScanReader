@@ -1,0 +1,486 @@
+package com.smartscan.reader.data.repository
+
+import com.smartscan.reader.data.local.dao.DocumentDao
+import com.smartscan.reader.data.local.entity.DocumentEntity
+import com.smartscan.reader.data.local.entity.PageEntity
+import com.smartscan.reader.data.local.entity.SourceType
+import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PdfBuilder
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.InputStream
+import java.util.UUID
+
+class DocumentRepository(
+    private val documentDao: DocumentDao,
+    val documentsRootDir: File,
+    private val pdfBuilder: PdfBuilder = PdfBuilder(),
+    private val imageProcessor: PageImageProcessor = DefaultPageImageProcessor,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val idGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+) {
+    fun observeAllDocuments(): Flow<List<DocumentEntity>> = documentDao.observeAllDocuments()
+
+    fun observeDocument(documentId: String): Flow<DocumentEntity?> =
+        documentDao.observeDocument(documentId)
+
+    fun observeFolders(): Flow<List<String>> = documentDao.observeFolders()
+
+    fun observePages(documentId: String): Flow<List<PageEntity>> =
+        documentDao.observePages(documentId)
+
+    suspend fun getDocumentById(documentId: String): DocumentEntity? = withContext(ioDispatcher) {
+        documentDao.getDocumentById(documentId)
+    }
+
+    suspend fun getPages(documentId: String): List<PageEntity> = withContext(ioDispatcher) {
+        documentDao.getPagesByDocument(documentId)
+    }
+
+    fun documentDirectory(documentId: String): File = File(documentsRootDir, documentId)
+
+    fun newDocumentId(): String = idGenerator()
+
+    suspend fun saveScannedDocument(
+        title: String,
+        pageStreamProviders: List<() -> InputStream?>,
+        pdfStreamProvider: (() -> InputStream?)? = null,
+        folderName: String = "",
+        initialFilter: PageFilter = PageFilter.ORIGINAL,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<DocumentEntity> = withContext(ioDispatcher) {
+        runCatching {
+            require(pageStreamProviders.isNotEmpty()) { "Không có trang ảnh nào từ máy quét" }
+            val documentId = idGenerator()
+            val docDir = documentDirectory(documentId)
+            val pagesDir = File(docDir, "pages").apply { mkdirs() }
+            val originalsDir = File(pagesDir, "originals").apply { mkdirs() }
+            val pdfFile = File(docDir, "document.pdf")
+            val now = clock()
+            val total = pageStreamProviders.size
+
+            try {
+                val pages = mutableListOf<PageEntity>()
+                pageStreamProviders.forEachIndexed { index, openStream ->
+                    onProgress(index + 1, total)
+                    val pageId = idGenerator()
+                    val originalFile = File(originalsDir, "$pageId.jpg")
+                    openStream()?.use { input ->
+                        originalFile.outputStream().use { output ->
+                            input.copyTo(output)
+                            output.flush()
+                        }
+                    } ?: error("Không thể đọc ảnh trang ${index + 1}")
+
+                    val displayFile = File(pagesDir, "${pageId}_v$now.jpg")
+                    val imageSize = if (initialFilter == PageFilter.ORIGINAL) {
+                        originalFile.copyTo(displayFile, overwrite = true)
+                        imageProcessor.readImageSize(displayFile)
+                    } else {
+                        imageProcessor.renderFilteredPage(originalFile, displayFile, initialFilter)
+                    }
+
+                    pages += PageEntity(
+                        id = pageId,
+                        documentId = documentId,
+                        pageIndex = index,
+                        imagePath = displayFile.absolutePath,
+                        originalImagePath = originalFile.absolutePath,
+                        filterType = initialFilter.name,
+                        rotationDegrees = 0,
+                        imageWidth = imageSize.width,
+                        imageHeight = imageSize.height
+                    )
+                }
+
+                // Nếu giữ nguyên ảnh gốc và ML Kit đã tạo PDF sẵn thì sao chép thẳng cho nhanh.
+                var copiedScannerPdf = false
+                if (initialFilter == PageFilter.ORIGINAL && pdfStreamProvider != null) {
+                    val stream = pdfStreamProvider()
+                    if (stream != null) {
+                        stream.use { input ->
+                            pdfFile.outputStream().use { output ->
+                                input.copyTo(output)
+                                output.flush()
+                            }
+                        }
+                        copiedScannerPdf = pdfFile.exists() && pdfFile.length() > 0L
+                    }
+                }
+                if (!copiedScannerPdf) {
+                    pdfBuilder.buildPdf(pages.map { File(it.imagePath) }, pdfFile).getOrThrow()
+                }
+
+                val cleanTitle = title.trim().ifEmpty { "Tài liệu scan" }
+                val document = DocumentEntity(
+                    id = documentId,
+                    title = cleanTitle,
+                    pdfPath = pdfFile.absolutePath,
+                    coverImagePath = pages.first().imagePath,
+                    pageCount = pages.size,
+                    sourceType = SourceType.SCAN,
+                    folderName = folderName.trim(),
+                    createdAt = now,
+                    updatedAt = now
+                )
+                documentDao.insertDocumentWithPages(document, pages)
+                document
+            } catch (e: Throwable) {
+                docDir.deleteRecursively()
+                throw e
+            }
+        }
+    }
+
+    suspend fun saveImportedPdf(
+        imported: ImportedPdfResult,
+        folderName: String = ""
+    ): Result<DocumentEntity> = withContext(ioDispatcher) {
+        runCatching {
+            require(imported.pages.isNotEmpty()) { "File PDF không chứa trang nào" }
+            val now = clock()
+            val pages = imported.pages.map { data ->
+                PageEntity(
+                    id = data.pageId,
+                    documentId = imported.documentId,
+                    pageIndex = data.pageIndex,
+                    imagePath = data.imagePath,
+                    originalImagePath = data.originalImagePath,
+                    filterType = PageFilter.ORIGINAL.name,
+                    rotationDegrees = 0,
+                    imageWidth = data.width,
+                    imageHeight = data.height
+                )
+            }
+            val document = DocumentEntity(
+                id = imported.documentId,
+                title = imported.title.trim().ifEmpty { "Tài liệu PDF" },
+                pdfPath = imported.pdfPath,
+                coverImagePath = pages.first().imagePath,
+                pageCount = pages.size,
+                sourceType = SourceType.IMPORT,
+                folderName = folderName.trim(),
+                createdAt = now,
+                updatedAt = now
+            )
+            documentDao.insertDocumentWithPages(document, pages)
+            document
+        }
+    }
+
+    suspend fun appendScannedPages(
+        documentId: String,
+        pageStreamProviders: List<() -> InputStream?>,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<List<PageEntity>> = withContext(ioDispatcher) {
+        runCatching {
+            require(pageStreamProviders.isNotEmpty()) { "Không có trang ảnh mới để thêm" }
+            val document = documentDao.getDocumentById(documentId)
+                ?: error("Không tìm thấy tài liệu")
+            val existingPages = documentDao.getPagesByDocument(documentId)
+            val docDir = documentDirectory(documentId)
+            val pagesDir = File(docDir, "pages").apply { mkdirs() }
+            val originalsDir = File(pagesDir, "originals").apply { mkdirs() }
+            val pdfFile = File(document.pdfPath.ifEmpty { File(docDir, "document.pdf").absolutePath })
+            val now = clock()
+            val startIndex = existingPages.size
+            val newPages = mutableListOf<PageEntity>()
+
+            try {
+                pageStreamProviders.forEachIndexed { idx, openStream ->
+                    onProgress(idx + 1, pageStreamProviders.size)
+                    val pageId = idGenerator()
+                    val originalFile = File(originalsDir, "$pageId.jpg")
+                    openStream()?.use { input ->
+                        originalFile.outputStream().use { output ->
+                            input.copyTo(output)
+                            output.flush()
+                        }
+                    } ?: error("Không thể đọc ảnh trang mới ${idx + 1}")
+
+                    val displayFile = File(pagesDir, "${pageId}_v$now.jpg")
+                    originalFile.copyTo(displayFile, overwrite = true)
+                    val size = imageProcessor.readImageSize(displayFile)
+                    newPages += PageEntity(
+                        id = pageId,
+                        documentId = documentId,
+                        pageIndex = startIndex + idx,
+                        imagePath = displayFile.absolutePath,
+                        originalImagePath = originalFile.absolutePath,
+                        filterType = PageFilter.ORIGINAL.name,
+                        rotationDegrees = 0,
+                        imageWidth = size.width,
+                        imageHeight = size.height
+                    )
+                }
+
+                val allPages = existingPages + newPages
+                pdfBuilder.buildPdf(allPages.map { File(it.imagePath) }, pdfFile).getOrThrow()
+                documentDao.upsertPages(newPages)
+                documentDao.updateDocumentMeta(
+                    documentId = documentId,
+                    pdfPath = pdfFile.absolutePath,
+                    coverImagePath = allPages.first().imagePath,
+                    pageCount = allPages.size,
+                    updatedAt = now
+                )
+                allPages
+            } catch (e: Throwable) {
+                newPages.forEach {
+                    File(it.imagePath).delete()
+                    File(it.originalImagePath).delete()
+                }
+                throw e
+            }
+        }
+    }
+
+    suspend fun applyPageFilter(
+        pageId: String,
+        filter: PageFilter,
+        rebuildPdfNow: Boolean = true
+    ): Result<PageEntity> = withContext(ioDispatcher) {
+        runCatching {
+            val page = documentDao.getPageById(pageId) ?: error("Không tìm thấy trang tài liệu")
+            val updatedPage = renderPageWithFilter(page, filter)
+            if (rebuildPdfNow) {
+                rebuildDocumentPdf(page.documentId).getOrThrow()
+            }
+            updatedPage
+        }
+    }
+
+    suspend fun applyFilterToAllPages(
+        documentId: String,
+        filter: PageFilter,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<Unit> = withContext(ioDispatcher) {
+        runCatching {
+            val pages = documentDao.getPagesByDocument(documentId)
+            require(pages.isNotEmpty()) { "Tài liệu chưa có trang nào" }
+            pages.forEachIndexed { index, page ->
+                onProgress(index + 1, pages.size)
+                if (page.filterType != filter.name) {
+                    renderPageWithFilter(page, filter)
+                }
+            }
+            rebuildDocumentPdf(documentId).getOrThrow()
+            Unit
+        }
+    }
+
+    private suspend fun renderPageWithFilter(
+        page: PageEntity,
+        filter: PageFilter
+    ): PageEntity {
+        val originalPath = page.originalImagePath.ifEmpty { page.imagePath }
+        val originalFile = File(originalPath)
+        require(originalFile.exists()) { "Không tìm thấy ảnh gốc của trang ${page.pageIndex + 1}" }
+
+        val pagesDir = File(documentDirectory(page.documentId), "pages").apply { mkdirs() }
+        val ext = if (filter == PageFilter.ORIGINAL && originalFile.extension.equals("png", true)) {
+            "png"
+        } else {
+            "jpg"
+        }
+        val stamp = clock()
+        val newDisplayFile = File(pagesDir, "${page.id}_${filter.name.lowercase()}_$stamp.$ext")
+        val size = imageProcessor.renderFilteredPage(originalFile, newDisplayFile, filter)
+
+        val oldDisplayFile = File(page.imagePath)
+        documentDao.updatePageImageAndFilter(
+            pageId = page.id,
+            imagePath = newDisplayFile.absolutePath,
+            originalImagePath = originalPath,
+            filterType = filter.name,
+            rotationDegrees = page.rotationDegrees,
+            width = size.width,
+            height = size.height
+        )
+        if (page.pageIndex == 0) {
+            val doc = documentDao.getDocumentById(page.documentId)
+            if (doc != null) {
+                documentDao.updateDocumentMeta(
+                    documentId = doc.id,
+                    pdfPath = doc.pdfPath,
+                    coverImagePath = newDisplayFile.absolutePath,
+                    pageCount = doc.pageCount,
+                    updatedAt = stamp
+                )
+            }
+        }
+        if (oldDisplayFile.absolutePath != originalFile.absolutePath &&
+            oldDisplayFile.absolutePath != newDisplayFile.absolutePath
+        ) {
+            oldDisplayFile.delete()
+        }
+        return page.copy(
+            imagePath = newDisplayFile.absolutePath,
+            originalImagePath = originalPath,
+            filterType = filter.name,
+            imageWidth = size.width,
+            imageHeight = size.height
+        )
+    }
+
+    suspend fun rotatePage(
+        pageId: String,
+        clockwise: Boolean = true,
+        rebuildPdfNow: Boolean = true
+    ): Result<PageEntity> = withContext(ioDispatcher) {
+        runCatching {
+            val page = documentDao.getPageById(pageId) ?: error("Không tìm thấy trang tài liệu")
+            val originalPath = page.originalImagePath.ifEmpty { page.imagePath }
+            val originalFile = File(originalPath)
+            require(originalFile.exists()) { "Không tìm thấy ảnh gốc để xoay" }
+
+            // Xoay ảnh gốc trước, sau đó render lại đúng bộ lọc hiện tại để không giảm chất lượng.
+            imageProcessor.rotateImageFile(originalFile, originalFile, clockwise)
+            val newRotation = ((page.rotationDegrees + if (clockwise) 90 else -90) % 360 + 360) % 360
+            val currentFilter = PageFilter.fromName(page.filterType)
+            val pagesDir = File(documentDirectory(page.documentId), "pages").apply { mkdirs() }
+            val ext = if (currentFilter == PageFilter.ORIGINAL && originalFile.extension.equals("png", true)) {
+                "png"
+            } else {
+                "jpg"
+            }
+            val stamp = clock()
+            val newDisplayFile = File(pagesDir, "${page.id}_r${newRotation}_$stamp.$ext")
+            val size = imageProcessor.renderFilteredPage(originalFile, newDisplayFile, currentFilter)
+
+            val oldDisplayFile = File(page.imagePath)
+            documentDao.updatePageImageAndFilter(
+                pageId = page.id,
+                imagePath = newDisplayFile.absolutePath,
+                originalImagePath = originalPath,
+                filterType = currentFilter.name,
+                rotationDegrees = newRotation,
+                width = size.width,
+                height = size.height
+            )
+            if (page.pageIndex == 0) {
+                val doc = documentDao.getDocumentById(page.documentId)
+                if (doc != null) {
+                    documentDao.updateDocumentMeta(
+                        documentId = doc.id,
+                        pdfPath = doc.pdfPath,
+                        coverImagePath = newDisplayFile.absolutePath,
+                        pageCount = doc.pageCount,
+                        updatedAt = stamp
+                    )
+                }
+            }
+            if (oldDisplayFile.absolutePath != originalFile.absolutePath &&
+                oldDisplayFile.absolutePath != newDisplayFile.absolutePath
+            ) {
+                oldDisplayFile.delete()
+            }
+            if (rebuildPdfNow) {
+                rebuildDocumentPdf(page.documentId).getOrThrow()
+            }
+            page.copy(
+                imagePath = newDisplayFile.absolutePath,
+                originalImagePath = originalPath,
+                rotationDegrees = newRotation,
+                imageWidth = size.width,
+                imageHeight = size.height
+            )
+        }
+    }
+
+    suspend fun deletePage(documentId: String, pageId: String): Result<List<PageEntity>> =
+        withContext(ioDispatcher) {
+            runCatching {
+                val document = documentDao.getDocumentById(documentId)
+                    ?: error("Không tìm thấy tài liệu")
+                val pages = documentDao.getPagesByDocument(documentId)
+                require(pages.size > 1) {
+                    "Không thể xóa trang cuối cùng. Hãy xóa cả tài liệu nếu bạn muốn."
+                }
+                val target = pages.firstOrNull { it.id == pageId }
+                    ?: error("Không tìm thấy trang cần xóa")
+                val remaining = pages.filterNot { it.id == pageId }
+                val pdfFile = File(
+                    document.pdfPath.ifEmpty { File(documentDirectory(documentId), "document.pdf").absolutePath }
+                )
+                pdfBuilder.buildPdf(remaining.map { File(it.imagePath) }, pdfFile).getOrThrow()
+
+                val reindexed = documentDao.deletePageAndReindex(
+                    documentId = documentId,
+                    pageId = pageId,
+                    pdfPath = pdfFile.absolutePath,
+                    updatedAt = clock()
+                )
+                File(target.imagePath).delete()
+                if (target.originalImagePath.isNotEmpty()) {
+                    File(target.originalImagePath).delete()
+                }
+                reindexed
+            }
+        }
+
+    suspend fun rebuildDocumentPdf(documentId: String): Result<File> = withContext(ioDispatcher) {
+        runCatching {
+            val document = documentDao.getDocumentById(documentId)
+                ?: error("Không tìm thấy tài liệu")
+            val pages = documentDao.getPagesByDocument(documentId)
+            require(pages.isNotEmpty()) { "Tài liệu không có trang ảnh nào" }
+            val pdfFile = File(
+                document.pdfPath.ifEmpty { File(documentDirectory(documentId), "document.pdf").absolutePath }
+            )
+            val built = pdfBuilder.buildPdf(pages.map { File(it.imagePath) }, pdfFile).getOrThrow()
+            documentDao.updateDocumentMeta(
+                documentId = documentId,
+                pdfPath = built.absolutePath,
+                coverImagePath = pages.first().imagePath,
+                pageCount = pages.size,
+                updatedAt = clock()
+            )
+            built
+        }
+    }
+
+    suspend fun renameDocument(documentId: String, newTitle: String): Result<Unit> =
+        withContext(ioDispatcher) {
+            runCatching {
+                val cleaned = newTitle.trim()
+                require(cleaned.isNotEmpty()) { "Tên tài liệu không được để trống" }
+                documentDao.updateDocumentTitle(documentId, cleaned, clock())
+            }
+        }
+
+    suspend fun moveDocumentToFolder(documentId: String, folderName: String): Result<Unit> =
+        withContext(ioDispatcher) {
+            runCatching {
+                documentDao.updateDocumentFolder(documentId, folderName.trim(), clock())
+            }
+        }
+
+    suspend fun deleteDocument(documentId: String): Result<Unit> = withContext(ioDispatcher) {
+        runCatching {
+            documentDao.deleteDocumentById(documentId)
+            val dir = documentDirectory(documentId)
+            if (dir.exists()) {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    suspend fun getStorageStats(): StorageStats = withContext(ioDispatcher) {
+        val totalBytes = if (documentsRootDir.exists()) {
+            documentsRootDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        } else {
+            0L
+        }
+        val count = if (documentsRootDir.exists()) {
+            documentsRootDir.listFiles()?.count { it.isDirectory } ?: 0
+        } else {
+            0
+        }
+        StorageStats(documentCount = count, totalBytes = totalBytes)
+    }
+}

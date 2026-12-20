@@ -1,0 +1,220 @@
+package com.smartscan.reader.ui.library
+
+import android.content.ContentResolver
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.smartscan.reader.data.local.entity.DocumentEntity
+import com.smartscan.reader.data.repository.DocumentRepository
+import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PdfImportHelper
+import com.smartscan.reader.domain.scanner.ScanResultData
+import com.smartscan.reader.ui.common.FormatUtils
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+/** Giá trị đặc biệt cho bộ lọc thư mục "Chung" (tài liệu chưa gắn thư mục). */
+const val FOLDER_FILTER_UNCATEGORIZED = "__UNCATEGORIZED__"
+
+data class LibraryUiState(
+    val documents: List<DocumentEntity> = emptyList(),
+    val totalDocumentCount: Int = 0,
+    val folders: List<String> = emptyList(),
+    val searchQuery: String = "",
+    val selectedFolder: String? = null,
+    val isGridView: Boolean = true,
+    val busyMessage: String? = null
+)
+
+sealed interface LibraryEvent {
+    data class OpenDocument(val documentId: String) : LibraryEvent
+    data class ShowMessage(val message: String) : LibraryEvent
+}
+
+class LibraryViewModel(
+    private val repository: DocumentRepository,
+    private val pdfImportHelper: PdfImportHelper
+) : ViewModel() {
+
+    private val searchQuery = MutableStateFlow("")
+    private val selectedFolder = MutableStateFlow<String?>(null)
+    private val isGridView = MutableStateFlow(true)
+    private val busyMessage = MutableStateFlow<String?>(null)
+
+    private val _events = MutableSharedFlow<LibraryEvent>()
+    val events: SharedFlow<LibraryEvent> = _events.asSharedFlow()
+
+    val uiState: StateFlow<LibraryUiState> = combine(
+        repository.observeAllDocuments(),
+        repository.observeFolders(),
+        searchQuery,
+        selectedFolder,
+        isGridView
+    ) { docs, folders, query, folder, grid ->
+        val trimmedQuery = query.trim()
+        val filtered = docs.filter { doc ->
+            val matchesFolder = when (folder) {
+                null -> true
+                FOLDER_FILTER_UNCATEGORIZED -> doc.folderName.isBlank()
+                else -> doc.folderName.equals(folder, ignoreCase = true)
+            }
+            val matchesQuery = trimmedQuery.isEmpty() ||
+                doc.title.contains(trimmedQuery, ignoreCase = true) ||
+                doc.folderName.contains(trimmedQuery, ignoreCase = true)
+            matchesFolder && matchesQuery
+        }
+        LibraryUiState(
+            documents = filtered,
+            totalDocumentCount = docs.size,
+            folders = folders,
+            searchQuery = query,
+            selectedFolder = folder,
+            isGridView = grid,
+            busyMessage = busyMessage.value
+        )
+    }.combine(busyMessage) { state, busy ->
+        state.copy(busyMessage = busy)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = LibraryUiState()
+    )
+
+    fun updateSearchQuery(query: String) {
+        searchQuery.value = query
+    }
+
+    fun selectFolder(folder: String?) {
+        selectedFolder.value = folder
+    }
+
+    fun toggleViewMode() {
+        isGridView.value = !isGridView.value
+    }
+
+    fun saveScanResult(
+        contentResolver: ContentResolver,
+        scanResult: ScanResultData,
+        initialFilter: PageFilter = PageFilter.ORIGINAL
+    ) {
+        if (busyMessage.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang lưu tài liệu..."
+            val targetFolder = selectedFolder.value
+                ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
+                .orEmpty()
+
+            val result = repository.saveScannedDocument(
+                title = FormatUtils.formatDateTimeTitle("Scan"),
+                pageStreamProviders = scanResult.pageUris.map { uri ->
+                    { contentResolver.openInputStream(uri) }
+                },
+                pdfStreamProvider = scanResult.pdfUri?.let { pdfUri ->
+                    { contentResolver.openInputStream(pdfUri) }
+                },
+                folderName = targetFolder,
+                initialFilter = initialFilter,
+                onProgress = { current, total ->
+                    busyMessage.value = "Đang lưu trang $current/$total..."
+                }
+            )
+            busyMessage.value = null
+            result.onSuccess { doc ->
+                _events.emit(LibraryEvent.ShowMessage("Đã lưu \"${doc.title}\" (${doc.pageCount} trang)"))
+                _events.emit(LibraryEvent.OpenDocument(doc.id))
+            }.onFailure { err ->
+                _events.emit(LibraryEvent.ShowMessage("Lỗi khi lưu bản quét: ${err.message ?: "Không rõ"}"))
+            }
+        }
+    }
+
+    fun importPdf(uri: Uri) {
+        if (busyMessage.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang đọc file PDF..."
+            val docId = repository.newDocumentId()
+            val targetFolder = selectedFolder.value
+                ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
+                .orEmpty()
+            try {
+                val imported = pdfImportHelper.importPdf(
+                    sourceUri = uri,
+                    documentId = docId,
+                    documentDir = repository.documentDirectory(docId),
+                    onProgress = { current, total ->
+                        busyMessage.value = "Đang chuyển trang PDF $current/$total..."
+                    }
+                )
+                val saved = repository.saveImportedPdf(imported, folderName = targetFolder)
+                busyMessage.value = null
+                saved.onSuccess { doc ->
+                    _events.emit(
+                        LibraryEvent.ShowMessage("Đã nhập \"${doc.title}\" (${doc.pageCount} trang)")
+                    )
+                    _events.emit(LibraryEvent.OpenDocument(doc.id))
+                }.onFailure { err ->
+                    repository.documentDirectory(docId).deleteRecursively()
+                    _events.emit(LibraryEvent.ShowMessage("Lỗi lưu PDF: ${err.message ?: "Không rõ"}"))
+                }
+            } catch (e: Throwable) {
+                busyMessage.value = null
+                repository.documentDirectory(docId).deleteRecursively()
+                _events.emit(LibraryEvent.ShowMessage("Không thể nhập PDF: ${e.message ?: "Không rõ"}"))
+            }
+        }
+    }
+
+    fun renameDocument(documentId: String, newTitle: String) {
+        viewModelScope.launch {
+            repository.renameDocument(documentId, newTitle)
+                .onSuccess { _events.emit(LibraryEvent.ShowMessage("Đã đổi tên tài liệu")) }
+                .onFailure { _events.emit(LibraryEvent.ShowMessage(it.message ?: "Không thể đổi tên")) }
+        }
+    }
+
+    fun moveDocumentToFolder(documentId: String, folderName: String) {
+        viewModelScope.launch {
+            repository.moveDocumentToFolder(documentId, folderName)
+                .onSuccess {
+                    val label = folderName.ifBlank { "Chung" }
+                    _events.emit(LibraryEvent.ShowMessage("Đã chuyển vào thư mục \"$label\""))
+                }
+                .onFailure { _events.emit(LibraryEvent.ShowMessage(it.message ?: "Không thể chuyển thư mục")) }
+        }
+    }
+
+    fun deleteDocument(documentId: String) {
+        viewModelScope.launch {
+            repository.deleteDocument(documentId)
+                .onSuccess { _events.emit(LibraryEvent.ShowMessage("Đã xóa tài liệu")) }
+                .onFailure { _events.emit(LibraryEvent.ShowMessage(it.message ?: "Không thể xóa tài liệu")) }
+        }
+    }
+
+    fun notifyMessage(message: String) {
+        viewModelScope.launch {
+            _events.emit(LibraryEvent.ShowMessage(message))
+        }
+    }
+
+    companion object {
+        fun factory(
+            repository: DocumentRepository,
+            pdfImportHelper: PdfImportHelper
+        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return LibraryViewModel(repository, pdfImportHelper) as T
+            }
+        }
+    }
+}
