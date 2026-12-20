@@ -23,7 +23,9 @@ data class ImportedPdfResult(
 
 data class StorageStats(
     val documentCount: Int,
-    val totalBytes: Long
+    val totalBytes: Long,
+    val exportCacheFileCount: Int = 0,
+    val exportCacheBytes: Long = 0L
 )
 
 interface PageImageProcessor {

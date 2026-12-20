@@ -27,6 +27,16 @@ object ShareHelper {
         )
     }
 
+    fun shareText(context: Context, textPath: String, title: String): Result<Unit> {
+        return shareFile(
+            context = context,
+            filePath = textPath,
+            mimeType = "text/plain",
+            subject = title,
+            chooserTitle = "Chia sẻ file văn bản: $title"
+        )
+    }
+
     fun shareFile(
         context: Context,
         filePath: String,

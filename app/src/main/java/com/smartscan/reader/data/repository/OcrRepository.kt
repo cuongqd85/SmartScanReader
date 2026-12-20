@@ -8,6 +8,7 @@ import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.ParagraphEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
+import com.smartscan.reader.domain.export.ExportPageData
 import com.smartscan.reader.domain.ocr.OcrRunner
 import com.smartscan.reader.domain.ocr.SentenceSplitter
 import com.smartscan.reader.domain.ocr.TextNormalizer
@@ -71,6 +72,32 @@ class OcrRepository(
             }
         }
     }
+
+    suspend fun getPageParagraphs(pageId: String): List<ParagraphWithSentences> =
+        withContext(Dispatchers.IO) {
+            val paragraphs = ocrDao.getParagraphsForPage(pageId)
+            val sentencesByParagraph = ocrDao.getSentencesForPage(pageId).groupBy { it.paragraphId }
+            paragraphs.sortedBy { it.orderIndex }.map { paragraph ->
+                ParagraphWithSentences(
+                    paragraph = paragraph,
+                    sentences = sentencesByParagraph[paragraph.id]
+                        .orEmpty()
+                        .sortedBy { it.orderIndex }
+                )
+            }
+        }
+
+    suspend fun getDocumentExportPages(documentId: String): List<ExportPageData> =
+        withContext(Dispatchers.IO) {
+            documentDao.getPagesByDocument(documentId)
+                .sortedBy { it.pageIndex }
+                .map { page ->
+                    ExportPageData(
+                        page = page,
+                        paragraphs = getPageParagraphs(page.id)
+                    )
+                }
+        }
 
     suspend fun runOcrForPage(
         pageId: String,

@@ -100,7 +100,9 @@ fun AppNavGraph(container: AppContainer) {
                     val vm: LibraryViewModel = viewModel(
                         factory = LibraryViewModel.factory(
                             repository = container.documentRepository,
-                            pdfImportHelper = container.pdfImportHelper
+                            pdfImportHelper = container.pdfImportHelper,
+                            settingsDataStore = container.settingsDataStore,
+                            sampleDocumentGenerator = container.sampleDocumentGenerator
                         )
                     )
                     LibraryScreen(
@@ -131,7 +133,9 @@ fun AppNavGraph(container: AppContainer) {
                             documentRepository = container.documentRepository,
                             translationRepository = container.translationRepository,
                             offlineTranslator = container.mlKitTranslator,
-                            geminiApi = container.geminiClient
+                            geminiApi = container.geminiClient,
+                            exportsDir = container.exportsCacheDir,
+                            sampleDocumentGenerator = container.sampleDocumentGenerator
                         )
                     )
                     SettingsScreen(viewModel = vm)
@@ -153,7 +157,10 @@ fun AppNavGraph(container: AppContainer) {
                             translationRepository = container.translationRepository,
                             vocabRepository = container.vocabRepository,
                             ttsManager = container.ttsManager,
-                            settingsDataStore = container.settingsDataStore
+                            settingsDataStore = container.settingsDataStore,
+                            exportsDir = container.exportsCacheDir,
+                            searchablePdfExporter = container.searchablePdfExporter,
+                            bilingualPdfExporter = container.bilingualPdfExporter
                         )
                     )
                     DocumentDetailScreen(

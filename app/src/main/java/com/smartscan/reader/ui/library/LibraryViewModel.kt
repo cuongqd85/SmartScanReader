@@ -5,19 +5,23 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.repository.DocumentRepository
+import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.ScanResultData
 import com.smartscan.reader.ui.common.FormatUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -32,6 +36,7 @@ data class LibraryUiState(
     val searchQuery: String = "",
     val selectedFolder: String? = null,
     val isGridView: Boolean = true,
+    val isLoading: Boolean = true,
     val busyMessage: String? = null
 )
 
@@ -42,7 +47,9 @@ sealed interface LibraryEvent {
 
 class LibraryViewModel(
     private val repository: DocumentRepository,
-    private val pdfImportHelper: PdfImportHelper
+    private val pdfImportHelper: PdfImportHelper,
+    private val settingsDataStore: SettingsDataStore? = null,
+    private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator()
 ) : ViewModel() {
 
     private val searchQuery = MutableStateFlow("")
@@ -79,6 +86,7 @@ class LibraryViewModel(
             searchQuery = query,
             selectedFolder = folder,
             isGridView = grid,
+            isLoading = false,
             busyMessage = busyMessage.value
         )
     }.combine(busyMessage) { state, busy ->
@@ -104,11 +112,14 @@ class LibraryViewModel(
     fun saveScanResult(
         contentResolver: ContentResolver,
         scanResult: ScanResultData,
-        initialFilter: PageFilter = PageFilter.ORIGINAL
+        initialFilter: PageFilter? = null
     ) {
         if (busyMessage.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang lưu tài liệu..."
+            val targetFilter = initialFilter
+                ?: settingsDataStore?.getSettings()?.defaultPageFilter
+                ?: PageFilter.ORIGINAL
             val targetFolder = selectedFolder.value
                 ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
                 .orEmpty()
@@ -122,7 +133,7 @@ class LibraryViewModel(
                     { contentResolver.openInputStream(pdfUri) }
                 },
                 folderName = targetFolder,
-                initialFilter = initialFilter,
+                initialFilter = targetFilter,
                 onProgress = { current, total ->
                     busyMessage.value = "Đang lưu trang $current/$total..."
                 }
@@ -133,6 +144,40 @@ class LibraryViewModel(
                 _events.emit(LibraryEvent.OpenDocument(doc.id))
             }.onFailure { err ->
                 _events.emit(LibraryEvent.ShowMessage("Lỗi khi lưu bản quét: ${err.message ?: "Không rõ"}"))
+            }
+        }
+    }
+
+    fun createSampleDocument() {
+        if (busyMessage.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang tạo tài liệu tiếng Anh mẫu..."
+            val result = runCatching {
+                val bundle = withContext(Dispatchers.Default) {
+                    sampleDocumentGenerator.generateSampleEnglishDocument()
+                }
+                repository.saveScannedDocument(
+                    title = bundle.title,
+                    pageStreamProviders = bundle.pages.map { page ->
+                        { ByteArrayInputStream(page.jpegBytes) }
+                    },
+                    folderName = bundle.folderName,
+                    initialFilter = PageFilter.ORIGINAL,
+                    onProgress = { current, total ->
+                        busyMessage.value = "Đang tạo trang mẫu $current/$total..."
+                    }
+                ).getOrThrow()
+            }
+            busyMessage.value = null
+            result.onSuccess { doc ->
+                _events.emit(
+                    LibraryEvent.ShowMessage("Đã tạo tài liệu mẫu \"${doc.title}\" (${doc.pageCount} trang)")
+                )
+                _events.emit(LibraryEvent.OpenDocument(doc.id))
+            }.onFailure { err ->
+                _events.emit(
+                    LibraryEvent.ShowMessage("Không thể tạo tài liệu mẫu: ${err.message ?: "Không rõ"}")
+                )
             }
         }
     }
@@ -209,11 +254,18 @@ class LibraryViewModel(
     companion object {
         fun factory(
             repository: DocumentRepository,
-            pdfImportHelper: PdfImportHelper
+            pdfImportHelper: PdfImportHelper,
+            settingsDataStore: SettingsDataStore,
+            sampleDocumentGenerator: SampleDocumentGenerator
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return LibraryViewModel(repository, pdfImportHelper) as T
+                return LibraryViewModel(
+                    repository = repository,
+                    pdfImportHelper = pdfImportHelper,
+                    settingsDataStore = settingsDataStore,
+                    sampleDocumentGenerator = sampleDocumentGenerator
+                ) as T
             }
         }
     }

@@ -18,6 +18,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
@@ -60,13 +62,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartscan.reader.BuildConfig
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.translate.OfflineModelState
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.ui.common.FormatUtils
@@ -354,6 +359,25 @@ fun SettingsScreen(
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
 
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Xem trước: \"Reading daily helps learners build vocabulary naturally.\"",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = FontFamily.Serif,
+                            fontSize = state.settings.readerFontSizeSp.sp,
+                            lineHeight = (state.settings.readerFontSizeSp * 1.45f).sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
                 Text(
                     text = "Tốc độ phát âm mặc định (TTS)",
                     style = MaterialTheme.typography.bodyMedium
@@ -381,6 +405,26 @@ fun SettingsScreen(
                             selected = state.settings.ttsAccent == accent,
                             onClick = { viewModel.setTtsAccent(accent) },
                             label = { Text(accent.displayName) }
+                        )
+                    }
+                }
+            }
+
+            // 2b. Chế độ màu lọc mặc định khi quét
+            SettingsCard(
+                icon = Icons.Rounded.AutoFixHigh,
+                title = "Chế độ lọc ảnh mặc định",
+                subtitle = "Áp dụng tự động cho các trang tài liệu mới quét (có thể đổi lại bất kỳ lúc nào)"
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PageFilter.entries.forEach { filter ->
+                        FilterChip(
+                            selected = state.settings.defaultPageFilter == filter,
+                            onClick = { viewModel.setDefaultPageFilter(filter) },
+                            label = { Text(filter.displayName) }
                         )
                     }
                 }
@@ -505,19 +549,71 @@ fun SettingsScreen(
                     label = "Bản dịch lưu trong Cache",
                     value = "${state.translationCacheCount} mục"
                 )
-                if (state.translationCacheCount > 0) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                InfoRow(
+                    label = "Cache xuất file PDF/CSV/TXT",
+                    value = "${state.storageStats.exportCacheFileCount} file • ${FormatUtils.formatBytes(state.storageStats.exportCacheBytes)}"
+                )
+                if (state.translationCacheCount > 0 || state.storageStats.exportCacheFileCount > 0) {
                     Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = { viewModel.clearTranslationCache() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
+                    if (state.translationCacheCount > 0) {
+                        OutlinedButton(
+                            onClick = { viewModel.clearTranslationCache() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Xóa bộ nhớ đệm bản dịch")
+                        }
+                    }
+                    if (state.storageStats.exportCacheFileCount > 0) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = { viewModel.clearExportCache() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Dọn cache xuất file")
+                        }
+                    }
+                }
+            }
+
+            // 5. Dữ liệu mẫu thử nhanh
+            SettingsCard(
+                icon = Icons.Rounded.AutoStories,
+                title = "Dữ liệu mẫu thử nhanh",
+                subtitle = "Tạo tài liệu tiếng Anh mẫu (2 trang PDF sắc nét) để kiểm thử OCR, Overlay, dịch và xuất file khi không có camera."
+            ) {
+                OutlinedButton(
+                    onClick = { viewModel.createSampleDocument() },
+                    enabled = !state.isCreatingSample,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (state.isCreatingSample) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Đang tạo tài liệu mẫu...")
+                    } else {
                         Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
+                            imageVector = Icons.Rounded.AutoStories,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Xóa bộ nhớ đệm bản dịch")
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Tạo tài liệu tiếng Anh mẫu")
                     }
                 }
             }

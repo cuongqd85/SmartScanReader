@@ -8,9 +8,12 @@ import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.TranslationRepository
 import com.smartscan.reader.data.repository.VocabRepository
+import com.smartscan.reader.domain.export.BilingualPdfExporter
+import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.ocr.GeminiOcrEngine
 import com.smartscan.reader.domain.ocr.HybridOcrCoordinator
 import com.smartscan.reader.domain.ocr.MlKitOcrEngine
+import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfImportHelper
@@ -67,6 +70,12 @@ class AppContainer(application: Application) {
     }
 
     val ttsManager: EnglishTtsManager by lazy { EnglishTtsManager(application) }
+
+    val searchablePdfExporter: SearchablePdfExporter by lazy { SearchablePdfExporter() }
+
+    val bilingualPdfExporter: BilingualPdfExporter by lazy { BilingualPdfExporter() }
+
+    val sampleDocumentGenerator: SampleDocumentGenerator by lazy { SampleDocumentGenerator() }
 
     val documentRepository: DocumentRepository by lazy {
         DocumentRepository(

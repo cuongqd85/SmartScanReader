@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -64,7 +65,6 @@ import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.ParagraphWithSentences
-import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.TtsPlaybackState
 import com.smartscan.reader.ui.viewer.ReaderLearningState
 import kotlin.math.roundToInt
@@ -91,17 +91,8 @@ fun ReaderPane(
     onTranslateParagraph: (paragraphId: String, text: String) -> Unit,
     onTranslatePage: () -> Unit,
     onOpenSentenceSheet: (SentenceEntity, ParagraphWithSentences) -> Unit,
-    onDismissSentenceSheet: () -> Unit,
-    onRetrySentenceTranslation: () -> Unit,
-    onExplainSentence: () -> Unit,
-    onLookupWord: (String) -> Unit,
-    onClearWordLookup: () -> Unit,
-    onSpeakSentence: (SentenceEntity, String, Boolean) -> Unit,
     onToggleSpeakParagraph: (ParagraphWithSentences) -> Unit,
-    onSpeakWord: (String) -> Unit,
     onStopTts: () -> Unit,
-    onSelectTtsAccent: (TtsAccent) -> Unit,
-    onSaveVocab: (word: String, meaning: String, ipa: String, contextSentence: String) -> Unit,
     onNotify: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -343,7 +334,9 @@ fun ReaderPane(
                             bottom = 32.dp
                         ),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .navigationBarsPadding()
                     ) {
                         item(key = "ocr_source_header") {
                             Row(
@@ -418,39 +411,6 @@ fun ReaderPane(
                 }
             }
         }
-    }
-
-    if (activeSheet != null) {
-        SentenceActionSheet(
-            sheetState = activeSheet,
-            ttsState = ttsState,
-            savedWordsLower = learningState.savedWordsLower,
-            hasGeminiApiKey = hasGeminiApiKey,
-            onDismiss = onDismissSentenceSheet,
-            onCopyOriginal = { text ->
-                copyTextToClipboard(context, "Câu tiếng Anh", text)
-                onNotify("Đã copy câu tiếng Anh")
-            },
-            onCopyTranslation = { vi ->
-                copyTextToClipboard(context, "Bản dịch tiếng Việt", vi)
-                onNotify("Đã copy bản dịch tiếng Việt")
-            },
-            onCopyBilingual = { en, vi ->
-                copyTextToClipboard(context, "Song ngữ Anh - Việt", "$en\n$vi")
-                onNotify("Đã copy song ngữ Anh – Việt")
-            },
-            onRetryTranslate = onRetrySentenceTranslation,
-            onExplainSentence = onExplainSentence,
-            onWordClick = onLookupWord,
-            onClearWordLookup = onClearWordLookup,
-            onSpeakSentence = { slow ->
-                onSpeakSentence(activeSheet.sentence, activeSheet.paragraphId, slow)
-            },
-            onSpeakWord = onSpeakWord,
-            onStopTts = onStopTts,
-            onSelectAccent = onSelectTtsAccent,
-            onSaveVocab = onSaveVocab
-        )
     }
 
     editingTarget?.let { (idx, target) ->

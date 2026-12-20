@@ -1,12 +1,15 @@
 package com.smartscan.reader.ui.viewer
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,9 +49,11 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -78,16 +83,21 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -99,15 +109,19 @@ import coil.request.ImageRequest
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
+import com.smartscan.reader.data.local.entity.ParagraphEntity
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
+import com.smartscan.reader.domain.viewer.ZoomTransform
 import com.smartscan.reader.ui.common.BusyProgressDialog
 import com.smartscan.reader.ui.common.ConfirmDeleteDialog
 import com.smartscan.reader.ui.common.MoveFolderDialog
 import com.smartscan.reader.ui.common.RenameDocumentDialog
 import com.smartscan.reader.ui.common.ShareHelper
 import com.smartscan.reader.ui.reader.ReaderPane
+import com.smartscan.reader.ui.reader.SentenceActionSheet
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -130,6 +144,7 @@ fun DocumentDetailScreen(
 
     var viewerMode by remember { mutableStateOf(ViewerMode.PDF) }
     var menuExpanded by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showFolderDialog by remember { mutableStateOf(false) }
     var showDeleteDocDialog by remember { mutableStateOf(false) }
@@ -145,6 +160,17 @@ fun DocumentDetailScreen(
         viewModel.events.collect { event ->
             when (event) {
                 is DocumentDetailEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is DocumentDetailEvent.ShareExportedFile -> {
+                    ShareHelper.shareFile(
+                        context = context,
+                        filePath = event.filePath,
+                        mimeType = event.mimeType,
+                        subject = event.subject,
+                        chooserTitle = event.chooserTitle
+                    ).onFailure { err ->
+                        snackbarHostState.showSnackbar(err.message ?: "Không thể chia sẻ file.")
+                    }
+                }
                 DocumentDetailEvent.DocumentDeleted -> onBack()
             }
         }
@@ -230,14 +256,10 @@ fun DocumentDetailScreen(
                         Icon(Icons.Rounded.AddAPhoto, contentDescription = "Thêm trang")
                     }
                     IconButton(
-                        onClick = {
-                            val doc = state.document ?: return@IconButton
-                            ShareHelper.sharePdf(context, doc.pdfPath, doc.title)
-                                .onFailure { viewModel.notifyMessage(it.message ?: "Không thể chia sẻ PDF") }
-                        },
+                        onClick = { showExportSheet = true },
                         enabled = state.document != null
                     ) {
-                        Icon(Icons.Rounded.Share, contentDescription = "Chia sẻ PDF")
+                        Icon(Icons.Rounded.Share, contentDescription = "Xuất / Chia sẻ")
                     }
                     Box {
                         IconButton(onClick = { menuExpanded = true }) {
@@ -435,25 +457,18 @@ fun DocumentDetailScreen(
                             onOpenSentenceSheet = { sentence, paragraph ->
                                 viewModel.openSentenceSheet(sentence, paragraph)
                             },
-                            onDismissSentenceSheet = { viewModel.dismissSentenceSheet() },
-                            onRetrySentenceTranslation = { viewModel.translateSelectedSentence(forceRefresh = true) },
-                            onExplainSentence = { viewModel.explainSelectedSentence(forceRefresh = false) },
-                            onLookupWord = { word -> viewModel.lookupWordInSelectedSentence(word) },
-                            onClearWordLookup = { viewModel.clearWordLookup() },
-                            onSpeakSentence = { sentence, paragraphId, slow ->
-                                viewModel.speakSentence(sentence, paragraphId, slow)
-                            },
                             onToggleSpeakParagraph = { item -> viewModel.toggleSpeakParagraph(item) },
-                            onSpeakWord = { word -> viewModel.speakWord(word) },
                             onStopTts = { viewModel.stopTts() },
-                            onSelectTtsAccent = { accent -> viewModel.setTtsAccent(accent) },
-                            onSaveVocab = { word, meaning, ipa, contextSentence ->
-                                viewModel.saveVocabWord(word, meaning, ipa, contextSentence)
-                            },
                             onNotify = { viewModel.notifyMessage(it) },
                             modifier = Modifier.weight(1f)
                         )
                     } else {
+                        val currentPageParagraphEntities = remember(state.currentPageParagraphs) {
+                            state.currentPageParagraphs.map { it.paragraph }
+                        }
+                        val currentHasValidBbox = remember(currentPageParagraphEntities) {
+                            OverlayCoordinateCalculator.hasAnyValidBbox(currentPageParagraphEntities)
+                        }
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -465,30 +480,116 @@ fun DocumentDetailScreen(
                                 modifier = Modifier.fillMaxSize()
                             ) { pageIndex ->
                                 val page = pages.getOrNull(pageIndex) ?: return@HorizontalPager
+                                val isActivePage = pageIndex == safeCurrentIndex
+                                val pageParagraphs = if (isActivePage) currentPageParagraphEntities else emptyList()
                                 ZoomablePageImage(
                                     imagePath = page.imagePath,
                                     contentDescription = "Trang ${pageIndex + 1}",
-                                    isCurrentPage = pageIndex == pagerState.currentPage
+                                    isCurrentPage = pageIndex == pagerState.currentPage,
+                                    knownImageWidth = page.imageWidth,
+                                    knownImageHeight = page.imageHeight,
+                                    overlayEnabled = isActivePage && state.overlayEnabled && currentHasValidBbox,
+                                    paragraphs = pageParagraphs,
+                                    selectedParagraphId = if (isActivePage) state.overlayParagraphId else null,
+                                    onParagraphTap = { paragraph ->
+                                        viewModel.openOverlayParagraph(paragraph.id)
+                                    }
                                 )
                             }
 
-                            // Badge nổi hiển thị bộ lọc, trạng thái OCR & chỉ số trang
+                            // Thanh nổi: chỉ số trang/bộ lọc/OCR và nút bật/tắt Chế độ Tương tác (Overlay)
                             currentPage?.let { page ->
                                 val filter = PageFilter.fromName(page.filterType)
                                 val ocrBadge = if (page.ocrStatus == OcrStatus.DONE) " • Đã OCR" else ""
-                                Surface(
-                                    color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f),
-                                    shape = RoundedCornerShape(20.dp),
+                                Row(
                                     modifier = Modifier
                                         .align(Alignment.TopCenter)
-                                        .padding(top = 12.dp)
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "${safeCurrentIndex + 1}/${pages.size} • ${filter.shortLabel}$ocrBadge",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.surface,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                                    )
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.62f),
+                                        shape = RoundedCornerShape(20.dp)
+                                    ) {
+                                        Text(
+                                            text = "${safeCurrentIndex + 1}/${pages.size} • ${filter.shortLabel}$ocrBadge",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.surface,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                        )
+                                    }
+
+                                    val overlayActive = state.overlayEnabled && currentHasValidBbox
+                                    Surface(
+                                        color = if (overlayActive) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+                                        },
+                                        shape = RoundedCornerShape(20.dp),
+                                        tonalElevation = 2.dp,
+                                        border = if (!overlayActive) {
+                                            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                        } else {
+                                            null
+                                        },
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(20.dp))
+                                            .clickable { viewModel.toggleOverlayMode() }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (overlayActive) {
+                                                    Icons.Rounded.TouchApp
+                                                } else {
+                                                    Icons.Rounded.Layers
+                                                },
+                                                contentDescription = null,
+                                                tint = if (overlayActive) {
+                                                    MaterialTheme.colorScheme.onPrimary
+                                                } else if (currentHasValidBbox) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = if (overlayActive) "Đang tương tác" else "Overlay",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (overlayActive) {
+                                                    MaterialTheme.colorScheme.onPrimary
+                                                } else if (currentHasValidBbox) {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (state.overlayEnabled && currentHasValidBbox && state.overlayParagraphId == null) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.62f),
+                                        shape = RoundedCornerShape(16.dp),
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .padding(bottom = 12.dp)
+                                    ) {
+                                        Text(
+                                            text = "Chạm vào khung chữ để dịch, copy & phân tích",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.surface,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -639,6 +740,90 @@ fun DocumentDetailScreen(
         }
     }
 
+    // BottomSheet khi chạm vào 1 khổ văn trong Chế độ Tương tác (Overlay)
+    val overlayTargetPair = state.overlayParagraphId?.let { targetId ->
+        val idx = state.currentPageParagraphs.indexOfFirst { it.paragraph.id == targetId }
+        if (idx >= 0) idx to state.currentPageParagraphs[idx] else null
+    }
+    overlayTargetPair?.let { (idx, target) ->
+        ParagraphOverlaySheet(
+            paragraphIndex = idx,
+            item = target,
+            isTranslating = state.learningState.translatingParagraphIds.contains(target.paragraph.id),
+            ttsState = state.ttsState,
+            onDismiss = { viewModel.dismissOverlaySheet() },
+            onTranslateParagraph = { forceRefresh ->
+                viewModel.translateParagraph(
+                    paragraphId = target.paragraph.id,
+                    text = target.paragraph.text,
+                    forceRefresh = forceRefresh
+                )
+            },
+            onToggleSpeakParagraph = { viewModel.toggleSpeakParagraph(target) },
+            onSpeakSentence = { sentence ->
+                viewModel.speakSentence(sentence, target.paragraph.id, slow = false)
+            },
+            onStopTts = { viewModel.stopTts() },
+            onCopyText = { label, text, msg ->
+                copyPlainText(context, label, text)
+                viewModel.notifyMessage(msg)
+            },
+            onOpenSentenceAnalysis = { sentence, autoExplain ->
+                viewModel.openSentenceFromOverlay(sentence, target, autoExplain)
+            }
+        )
+    }
+
+    // SentenceActionSheet dùng chung cho cả tab Reader và chế độ Overlay
+    state.learningState.sentenceSheet?.let { activeSheet ->
+        SentenceActionSheet(
+            sheetState = activeSheet,
+            ttsState = state.ttsState,
+            savedWordsLower = state.learningState.savedWordsLower,
+            hasGeminiApiKey = state.settings.hasGeminiApiKey,
+            onDismiss = { viewModel.dismissSentenceSheet() },
+            onCopyOriginal = { text ->
+                copyPlainText(context, "Câu tiếng Anh", text)
+                viewModel.notifyMessage("Đã copy câu tiếng Anh")
+            },
+            onCopyTranslation = { vi ->
+                copyPlainText(context, "Bản dịch tiếng Việt", vi)
+                viewModel.notifyMessage("Đã copy bản dịch tiếng Việt")
+            },
+            onCopyBilingual = { en, vi ->
+                copyPlainText(context, "Song ngữ Anh - Việt", "$en\n$vi")
+                viewModel.notifyMessage("Đã copy song ngữ Anh – Việt")
+            },
+            onRetryTranslate = { viewModel.translateSelectedSentence(forceRefresh = true) },
+            onExplainSentence = { viewModel.explainSelectedSentence(forceRefresh = false) },
+            onWordClick = { word -> viewModel.lookupWordInSelectedSentence(word) },
+            onClearWordLookup = { viewModel.clearWordLookup() },
+            onSpeakSentence = { slow ->
+                viewModel.speakSentence(activeSheet.sentence, activeSheet.paragraphId, slow)
+            },
+            onSpeakWord = { word -> viewModel.speakWord(word) },
+            onStopTts = { viewModel.stopTts() },
+            onSelectAccent = { accent -> viewModel.setTtsAccent(accent) },
+            onSaveVocab = { word, meaning, ipa, contextSentence ->
+                viewModel.saveVocabWord(word, meaning, ipa, contextSentence)
+            }
+        )
+    }
+
+    if (showExportSheet && state.document != null) {
+        val hasAnyOcr = state.pages.any { it.ocrStatus == OcrStatus.DONE } ||
+            state.currentPageParagraphs.isNotEmpty()
+        ExportDocumentSheet(
+            documentTitle = state.document!!.title,
+            hasAnyOcr = hasAnyOcr,
+            onSelectFormat = { format ->
+                showExportSheet = false
+                viewModel.exportDocument(format)
+            },
+            onDismiss = { showExportSheet = false }
+        )
+    }
+
     state.ocrProgress?.let { progress ->
         OcrProgressDialog(
             progress = progress,
@@ -702,12 +887,38 @@ fun DocumentDetailScreen(
 private fun ZoomablePageImage(
     imagePath: String,
     contentDescription: String,
-    isCurrentPage: Boolean
+    isCurrentPage: Boolean,
+    knownImageWidth: Int,
+    knownImageHeight: Int,
+    overlayEnabled: Boolean,
+    paragraphs: List<ParagraphEntity>,
+    selectedParagraphId: String?,
+    onParagraphTap: (ParagraphEntity) -> Unit
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val paddingDp = 8.dp
+    val paddingPx = with(density) { paddingDp.toPx() }
+    val hitSlopPx = with(density) { 6.dp.toPx() }
+
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var loadedImageWidth by remember(imagePath) { mutableFloatStateOf(knownImageWidth.toFloat()) }
+    var loadedImageHeight by remember(imagePath) { mutableFloatStateOf(knownImageHeight.toFloat()) }
+
+    val latestOverlayEnabled by rememberUpdatedState(overlayEnabled)
+    val latestParagraphs by rememberUpdatedState(paragraphs)
+    val latestImgW by rememberUpdatedState(loadedImageWidth)
+    val latestImgH by rememberUpdatedState(loadedImageHeight)
+    val latestOnParagraphTap by rememberUpdatedState(onParagraphTap)
+
+    val overlayFillColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+    val overlayBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+    val overlayTranslatedFill = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
+    val overlayTranslatedBorder = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.65f)
+    val overlaySelectedFill = MaterialTheme.colorScheme.primary.copy(alpha = 0.30f)
+    val overlaySelectedBorder = MaterialTheme.colorScheme.primary
 
     LaunchedEffect(isCurrentPage, imagePath) {
         if (!isCurrentPage) {
@@ -729,6 +940,30 @@ private fun ZoomablePageImage(
                         } else {
                             scale = 2.5f
                         }
+                    },
+                    onTap = { tapOffset ->
+                        if (!latestOverlayEnabled || containerSize.width <= 0 || containerSize.height <= 0) {
+                            return@detectTapGestures
+                        }
+                        val hit = OverlayCoordinateCalculator.hitTestParagraph(
+                            screenX = tapOffset.x,
+                            screenY = tapOffset.y,
+                            containerWidth = containerSize.width.toFloat(),
+                            containerHeight = containerSize.height.toFloat(),
+                            imageWidth = latestImgW,
+                            imageHeight = latestImgH,
+                            paragraphs = latestParagraphs,
+                            transform = ZoomTransform(
+                                scale = scale,
+                                offsetX = offset.x,
+                                offsetY = offset.y
+                            ),
+                            paddingPx = paddingPx,
+                            hitSlopPx = hitSlopPx
+                        )
+                        if (hit != null) {
+                            latestOnParagraphTap(hit.paragraph)
+                        }
                     }
                 )
             }
@@ -743,17 +978,15 @@ private fun ZoomablePageImage(
 
                         if (pointerCount >= 2 || scale > 1.01f) {
                             val newScale = (scale * zoomChange).coerceIn(1f, 4f)
-                            val maxOffsetX = (containerSize.width * (newScale - 1f)) / 2f
-                            val maxOffsetY = (containerSize.height * (newScale - 1f)) / 2f
+                            val (clampedX, clampedY) = OverlayCoordinateCalculator.clampOffset(
+                                offsetX = offset.x + panChange.x,
+                                offsetY = offset.y + panChange.y,
+                                containerWidth = containerSize.width.toFloat(),
+                                containerHeight = containerSize.height.toFloat(),
+                                scale = newScale
+                            )
                             scale = newScale
-                            offset = if (newScale <= 1.01f) {
-                                Offset.Zero
-                            } else {
-                                Offset(
-                                    x = (offset.x + panChange.x).coerceIn(-maxOffsetX, maxOffsetX),
-                                    y = (offset.y + panChange.y).coerceIn(-maxOffsetY, maxOffsetY)
-                                )
-                            }
+                            offset = Offset(clampedX, clampedY)
                             if (pointerCount >= 2 || newScale > 1.01f) {
                                 event.changes.forEach { change -> change.consume() }
                             }
@@ -763,24 +996,90 @@ private fun ZoomablePageImage(
             },
         contentAlignment = Alignment.Center
     ) {
-        AsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(File(imagePath))
-                .crossfade(true)
-                .build(),
-            contentDescription = contentDescription,
-            contentScale = ContentScale.Fit,
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(8.dp)
+                .padding(paddingDp)
                 .graphicsLayer(
                     scaleX = scale,
                     scaleY = scale,
                     translationX = offset.x,
                     translationY = offset.y
                 )
-        )
+        ) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(File(imagePath))
+                    .crossfade(true)
+                    .build(),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Fit,
+                onSuccess = { success ->
+                    val intrinsic = success.painter.intrinsicSize
+                    if (intrinsic.width > 0f && intrinsic.height > 0f &&
+                        intrinsic.width.isFinite() && intrinsic.height.isFinite()
+                    ) {
+                        loadedImageWidth = intrinsic.width
+                        loadedImageHeight = intrinsic.height
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            if (overlayEnabled && paragraphs.isNotEmpty()) {
+                val cornerRadiusPx = with(density) { 4.dp.toPx() }
+                val strokeNormalPx = with(density) { 1.25.dp.toPx() }
+                val strokeSelectedPx = with(density) { 2.25.dp.toPx() }
+
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val regions = OverlayCoordinateCalculator.computeRegions(
+                        containerWidth = size.width,
+                        containerHeight = size.height,
+                        imageWidth = loadedImageWidth,
+                        imageHeight = loadedImageHeight,
+                        paragraphs = paragraphs,
+                        paddingPx = 0f
+                    )
+                    val radius = CornerRadius(cornerRadiusPx / scale.coerceAtLeast(1f))
+                    regions.forEach { region ->
+                        val isSelected = region.paragraph.id == selectedParagraphId
+                        val fill = when {
+                            isSelected -> overlaySelectedFill
+                            region.hasTranslation -> overlayTranslatedFill
+                            else -> overlayFillColor
+                        }
+                        val border = when {
+                            isSelected -> overlaySelectedBorder
+                            region.hasTranslation -> overlayTranslatedBorder
+                            else -> overlayBorderColor
+                        }
+                        val strokeWidth = (if (isSelected) strokeSelectedPx else strokeNormalPx) /
+                            scale.coerceAtLeast(1f)
+                        val topLeft = Offset(region.rect.left, region.rect.top)
+                        val boxSize = Size(region.rect.width, region.rect.height)
+                        drawRoundRect(
+                            color = fill,
+                            topLeft = topLeft,
+                            size = boxSize,
+                            cornerRadius = radius
+                        )
+                        drawRoundRect(
+                            color = border,
+                            topLeft = topLeft,
+                            size = boxSize,
+                            cornerRadius = radius,
+                            style = Stroke(width = strokeWidth)
+                        )
+                    }
+                }
+            }
+        }
     }
+}
+
+private fun copyPlainText(context: Context, label: String, text: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
 }
 
 @Composable

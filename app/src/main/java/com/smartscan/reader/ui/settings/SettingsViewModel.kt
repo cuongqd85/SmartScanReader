@@ -10,14 +10,20 @@ import com.smartscan.reader.data.remote.GeminiOcrApi
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.StorageStats
 import com.smartscan.reader.data.repository.TranslationRepository
+import com.smartscan.reader.domain.sample.SampleDocumentGenerator
+import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.translate.OfflineModelState
 import com.smartscan.reader.domain.translate.OfflineTranslator
 import com.smartscan.reader.domain.tts.TtsAccent
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.File
 
 sealed interface KeyCheckStatus {
     data object Idle : KeyCheckStatus
@@ -33,6 +39,7 @@ data class SettingsUiState(
     val offlineModelState: OfflineModelState = OfflineModelState.UNKNOWN,
     val offlineModelError: String? = null,
     val keyCheckStatus: KeyCheckStatus = KeyCheckStatus.Idle,
+    val isCreatingSample: Boolean = false,
     val statusMessage: String? = null
 )
 
@@ -41,7 +48,9 @@ class SettingsViewModel(
     private val documentRepository: DocumentRepository,
     private val translationRepository: TranslationRepository,
     private val offlineTranslator: OfflineTranslator,
-    private val geminiApi: GeminiOcrApi
+    private val geminiApi: GeminiOcrApi,
+    private val exportsDir: File? = null,
+    private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator()
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SettingsUiState())
@@ -60,12 +69,74 @@ class SettingsViewModel(
     fun refreshStorageStats() {
         viewModelScope.launch {
             val stats = documentRepository.getStorageStats()
+            val (cacheFileCount, cacheBytes) = withContext(Dispatchers.IO) {
+                val dir = exportsDir
+                if (dir != null && dir.exists()) {
+                    val files = dir.walkTopDown().filter { it.isFile }.toList()
+                    files.size to files.sumOf { it.length() }
+                } else {
+                    0 to 0L
+                }
+            }
             val cacheCount = translationRepository.getCacheCount()
             _uiState.update {
                 it.copy(
-                    storageStats = stats,
+                    storageStats = stats.copy(
+                        exportCacheFileCount = cacheFileCount,
+                        exportCacheBytes = cacheBytes
+                    ),
                     translationCacheCount = cacheCount
                 )
+            }
+        }
+    }
+
+    fun clearExportCache() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                exportsDir?.let { dir ->
+                    if (dir.exists()) {
+                        dir.listFiles()?.forEach { child -> child.deleteRecursively() }
+                    }
+                }
+            }
+            refreshStorageStats()
+            _uiState.update { it.copy(statusMessage = "Đã dọn sạch bộ nhớ đệm xuất file") }
+        }
+    }
+
+    fun createSampleDocument() {
+        if (_uiState.value.isCreatingSample) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCreatingSample = true) }
+            val result = runCatching {
+                val bundle = withContext(Dispatchers.Default) {
+                    sampleDocumentGenerator.generateSampleEnglishDocument()
+                }
+                documentRepository.saveScannedDocument(
+                    title = bundle.title,
+                    pageStreamProviders = bundle.pages.map { page ->
+                        { ByteArrayInputStream(page.jpegBytes) }
+                    },
+                    folderName = bundle.folderName,
+                    initialFilter = PageFilter.ORIGINAL
+                ).getOrThrow()
+            }
+            refreshStorageStats()
+            result.onSuccess { doc ->
+                _uiState.update {
+                    it.copy(
+                        isCreatingSample = false,
+                        statusMessage = "Đã tạo tài liệu mẫu \"${doc.title}\" trong Thư viện!"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isCreatingSample = false,
+                        statusMessage = "Không thể tạo tài liệu mẫu: ${err.message ?: "Không rõ"}"
+                    )
+                }
             }
         }
     }
@@ -226,6 +297,12 @@ class SettingsViewModel(
         }
     }
 
+    fun setDefaultPageFilter(filter: PageFilter) {
+        viewModelScope.launch {
+            settingsDataStore.setDefaultPageFilter(filter)
+        }
+    }
+
     fun setReaderFontSize(sizeSp: Float) {
         viewModelScope.launch {
             settingsDataStore.setReaderFontSizeSp(sizeSp)
@@ -254,7 +331,9 @@ class SettingsViewModel(
             documentRepository: DocumentRepository,
             translationRepository: TranslationRepository,
             offlineTranslator: OfflineTranslator,
-            geminiApi: GeminiOcrApi
+            geminiApi: GeminiOcrApi,
+            exportsDir: File,
+            sampleDocumentGenerator: SampleDocumentGenerator
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -263,7 +342,9 @@ class SettingsViewModel(
                     documentRepository = documentRepository,
                     translationRepository = translationRepository,
                     offlineTranslator = offlineTranslator,
-                    geminiApi = geminiApi
+                    geminiApi = geminiApi,
+                    exportsDir = exportsDir,
+                    sampleDocumentGenerator = sampleDocumentGenerator
                 ) as T
             }
         }

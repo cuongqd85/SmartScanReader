@@ -27,10 +27,13 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.ViewList
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
@@ -46,6 +49,7 @@ import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -109,6 +113,7 @@ fun LibraryScreen(
     var renameTarget by remember { mutableStateOf<DocumentEntity?>(null) }
     var folderTarget by remember { mutableStateOf<DocumentEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<DocumentEntity?>(null) }
+    var headerMenuExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
@@ -206,6 +211,39 @@ fun LibraryScreen(
                             contentDescription = if (state.isGridView) "Xem danh sách" else "Xem lưới"
                         )
                     }
+                    Box {
+                        IconButton(onClick = { headerMenuExpanded = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "Tùy chọn thư viện"
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = headerMenuExpanded,
+                            onDismissRequest = { headerMenuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Tạo tài liệu mẫu (English)") },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.AutoStories, contentDescription = null)
+                                },
+                                onClick = {
+                                    headerMenuExpanded = false
+                                    viewModel.createSampleDocument()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Import file PDF") },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.UploadFile, contentDescription = null)
+                                },
+                                onClick = {
+                                    headerMenuExpanded = false
+                                    startImportPdf()
+                                }
+                            )
+                        }
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
@@ -292,10 +330,20 @@ fun LibraryScreen(
             }
 
             when {
+                state.isLoading -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                }
+
                 state.totalDocumentCount == 0 -> {
                     EmptyLibraryState(
                         onScanClick = startScan,
-                        onImportClick = startImportPdf
+                        onImportClick = startImportPdf,
+                        onCreateSampleClick = viewModel::createSampleDocument
                     )
                 }
 
@@ -411,11 +459,13 @@ fun LibraryScreen(
 @Composable
 private fun EmptyLibraryState(
     onScanClick: () -> Unit,
-    onImportClick: () -> Unit
+    onImportClick: () -> Unit,
+    onCreateSampleClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 32.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
@@ -441,7 +491,7 @@ private fun EmptyLibraryState(
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "Quét trang sách/tài liệu bằng camera hoặc nhập file PDF có sẵn để bắt đầu lưu trữ và đọc.",
+            text = "Quét trang sách/tài liệu bằng camera, nhập file PDF có sẵn, hoặc tạo nhanh tài liệu tiếng Anh mẫu để dùng thử.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
@@ -463,6 +513,15 @@ private fun EmptyLibraryState(
             Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(8.dp))
             Text("Import file PDF")
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onCreateSampleClick,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Rounded.AutoStories, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Tạo tài liệu mẫu (English)")
         }
     }
 }

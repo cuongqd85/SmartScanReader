@@ -16,6 +16,10 @@ import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.ParagraphWithSentences
 import com.smartscan.reader.data.repository.TranslationRepository
 import com.smartscan.reader.data.repository.VocabRepository
+import com.smartscan.reader.domain.export.BilingualPdfExporter
+import com.smartscan.reader.domain.export.ExportFormat
+import com.smartscan.reader.domain.export.PlainTextExporter
+import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.ScanResultData
 import com.smartscan.reader.domain.translate.SentenceExplanation
@@ -23,7 +27,11 @@ import com.smartscan.reader.domain.translate.WordLookupResult
 import com.smartscan.reader.domain.tts.EnglishTtsManager
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.TtsPlaybackState
+import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -75,11 +83,19 @@ data class DocumentDetailUiState(
     val busyMessage: String? = null,
     val ocrProgress: OcrProgress? = null,
     val ttsState: TtsPlaybackState = TtsPlaybackState(),
-    val learningState: ReaderLearningState = ReaderLearningState()
+    val learningState: ReaderLearningState = ReaderLearningState(),
+    val overlayEnabled: Boolean = false,
+    val overlayParagraphId: String? = null
 )
 
 sealed interface DocumentDetailEvent {
     data class ShowMessage(val message: String) : DocumentDetailEvent
+    data class ShareExportedFile(
+        val filePath: String,
+        val mimeType: String,
+        val subject: String,
+        val chooserTitle: String
+    ) : DocumentDetailEvent
     data object DocumentDeleted : DocumentDetailEvent
 }
 
@@ -91,13 +107,18 @@ class DocumentDetailViewModel(
     private val translationRepository: TranslationRepository,
     private val vocabRepository: VocabRepository,
     private val ttsManager: EnglishTtsManager,
-    private val settingsDataStore: SettingsDataStore
+    private val settingsDataStore: SettingsDataStore,
+    private val exportsDir: File,
+    private val searchablePdfExporter: SearchablePdfExporter = SearchablePdfExporter(),
+    private val bilingualPdfExporter: BilingualPdfExporter = BilingualPdfExporter()
 ) : ViewModel() {
 
     private val busyMessage = MutableStateFlow<String?>(null)
     private val ocrProgress = MutableStateFlow<OcrProgress?>(null)
     private val selectedPageIndex = MutableStateFlow(0)
     private val learningState = MutableStateFlow(ReaderLearningState())
+    private val overlayEnabled = MutableStateFlow(false)
+    private val overlayParagraphId = MutableStateFlow<String?>(null)
 
     private var activeOcrJob: Job? = null
     private var activePageTranslateJob: Job? = null
@@ -162,9 +183,10 @@ class DocumentDetailViewModel(
         busyMessage,
         ocrProgress,
         ttsManager.state,
-        learningState
-    ) { busy, progress, tts, learning ->
-        Quad(busy, progress, tts, learning)
+        learningState,
+        combine(overlayEnabled, overlayParagraphId) { enabled, pId -> enabled to pId }
+    ) { busy, progress, tts, learning, overlay ->
+        Quint(busy, progress, tts, learning, overlay)
     }
 
     val uiState: StateFlow<DocumentDetailUiState> = combine(
@@ -177,7 +199,9 @@ class DocumentDetailViewModel(
             busyMessage = status.first,
             ocrProgress = status.second,
             ttsState = status.third,
-            learningState = status.fourth
+            learningState = status.fourth,
+            overlayEnabled = status.fifth.first,
+            overlayParagraphId = status.fifth.second
         )
     }.stateIn(
         scope = viewModelScope,
@@ -188,8 +212,113 @@ class DocumentDetailViewModel(
     fun selectPage(index: Int) {
         if (index >= 0 && selectedPageIndex.value != index) {
             selectedPageIndex.value = index
+            overlayParagraphId.value = null
             dismissSentenceSheet()
             ttsManager.stop()
+        }
+    }
+
+    fun toggleOverlayMode() {
+        val currentEnabled = overlayEnabled.value
+        if (currentEnabled) {
+            overlayEnabled.value = false
+            overlayParagraphId.value = null
+            return
+        }
+        val paragraphs = uiState.value.currentPageParagraphs.map { it.paragraph }
+        when {
+            paragraphs.isEmpty() -> {
+                notifyMessage("Trang này chưa có OCR. Hãy chạy OCR trước để bật chế độ Tương tác.")
+            }
+            !OverlayCoordinateCalculator.hasAnyValidBbox(paragraphs) -> {
+                notifyMessage("Trang này chưa có tọa độ vùng chữ. Hãy chạy lại OCR Offline để dùng Overlay.")
+            }
+            else -> {
+                overlayEnabled.value = true
+            }
+        }
+    }
+
+    fun openOverlayParagraph(paragraphId: String) {
+        overlayParagraphId.value = paragraphId
+    }
+
+    fun dismissOverlaySheet() {
+        overlayParagraphId.value = null
+    }
+
+    fun openSentenceFromOverlay(
+        sentence: SentenceEntity,
+        paragraph: ParagraphWithSentences,
+        autoExplain: Boolean
+    ) {
+        overlayParagraphId.value = null
+        openSentenceSheet(sentence, paragraph)
+        if (autoExplain && translationRepository.parseExplanationJson(sentence.explanationJson) == null) {
+            explainSelectedSentence(forceRefresh = false)
+        }
+    }
+
+    fun exportDocument(format: ExportFormat) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        val doc = uiState.value.document ?: return
+
+        if (format == ExportFormat.ORIGINAL_PDF) {
+            viewModelScope.launch {
+                _events.emit(
+                    DocumentDetailEvent.ShareExportedFile(
+                        filePath = doc.pdfPath,
+                        mimeType = format.mimeType,
+                        subject = doc.title,
+                        chooserTitle = "Chia sẻ PDF: ${doc.title}"
+                    )
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            busyMessage.value = when (format) {
+                ExportFormat.SEARCHABLE_PDF -> "Đang tạo Searchable PDF..."
+                ExportFormat.BILINGUAL_PDF -> "Đang tạo PDF Song ngữ Anh – Việt..."
+                ExportFormat.PLAIN_TEXT -> "Đang xuất file văn bản (.txt)..."
+                ExportFormat.ORIGINAL_PDF -> "Đang chuẩn bị PDF..."
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val exportPages = ocrRepository.getDocumentExportPages(documentId)
+                    val totalParagraphs = exportPages.sumOf { it.paragraphs.size }
+                    require(totalParagraphs > 0) {
+                        "Tài liệu chưa có văn bản OCR. Hãy chạy OCR trước khi xuất ${format.displayName}."
+                    }
+                    when (format) {
+                        ExportFormat.SEARCHABLE_PDF ->
+                            searchablePdfExporter.export(doc.title, exportPages, exportsDir).getOrThrow()
+                        ExportFormat.BILINGUAL_PDF ->
+                            bilingualPdfExporter.export(doc.title, exportPages, exportsDir).getOrThrow()
+                        ExportFormat.PLAIN_TEXT ->
+                            PlainTextExporter.exportToFile(doc.title, exportPages, exportsDir).getOrThrow()
+                        ExportFormat.ORIGINAL_PDF -> File(doc.pdfPath)
+                    }
+                }
+            }
+            busyMessage.value = null
+            result.onSuccess { outFile ->
+                _events.emit(
+                    DocumentDetailEvent.ShareExportedFile(
+                        filePath = outFile.absolutePath,
+                        mimeType = format.mimeType,
+                        subject = "${doc.title} (${format.displayName})",
+                        chooserTitle = "Chia sẻ ${format.displayName}"
+                    )
+                )
+            }.onFailure { err ->
+                _events.emit(
+                    DocumentDetailEvent.ShowMessage(
+                        err.message ?: "Không thể xuất ${format.displayName}."
+                    )
+                )
+            }
         }
     }
 
@@ -766,11 +895,12 @@ class DocumentDetailViewModel(
         super.onCleared()
     }
 
-    private data class Quad<A, B, C, D>(
+    private data class Quint<A, B, C, D, E>(
         val first: A,
         val second: B,
         val third: C,
-        val fourth: D
+        val fourth: D,
+        val fifth: E
     )
 
     companion object {
@@ -781,7 +911,10 @@ class DocumentDetailViewModel(
             translationRepository: TranslationRepository,
             vocabRepository: VocabRepository,
             ttsManager: EnglishTtsManager,
-            settingsDataStore: SettingsDataStore
+            settingsDataStore: SettingsDataStore,
+            exportsDir: File,
+            searchablePdfExporter: SearchablePdfExporter = SearchablePdfExporter(),
+            bilingualPdfExporter: BilingualPdfExporter = BilingualPdfExporter()
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -792,7 +925,10 @@ class DocumentDetailViewModel(
                     translationRepository = translationRepository,
                     vocabRepository = vocabRepository,
                     ttsManager = ttsManager,
-                    settingsDataStore = settingsDataStore
+                    settingsDataStore = settingsDataStore,
+                    exportsDir = exportsDir,
+                    searchablePdfExporter = searchablePdfExporter,
+                    bilingualPdfExporter = bilingualPdfExporter
                 ) as T
             }
         }

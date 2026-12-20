@@ -38,7 +38,8 @@ data class VocabUiState(
     val flashcardFilter: FlashcardFilter = FlashcardFilter.DUE,
     val reviewQueue: List<VocabEntity> = emptyList(),
     val reviewedInSession: Int = 0,
-    val rememberedInSession: Int = 0
+    val rememberedInSession: Int = 0,
+    val isLoading: Boolean = true
 )
 
 sealed interface VocabEvent {
@@ -116,7 +117,8 @@ class VocabViewModel(
             flashcardFilter = filterState.flashcardFilter,
             reviewQueue = queue,
             reviewedInSession = filterState.reviewedCount,
-            rememberedInSession = filterState.rememberedCount
+            rememberedInSession = filterState.rememberedCount,
+            isLoading = false
         )
     }.stateIn(
         scope = viewModelScope,

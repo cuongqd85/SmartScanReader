@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.tts.TtsAccent
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -46,6 +47,7 @@ data class AppSettings(
     val geminiApiKey: String = "",
     val geminiModel: String = SettingsDataStore.DEFAULT_GEMINI_MODEL,
     val defaultOcrMode: OcrMode = OcrMode.MLKIT_OFFLINE,
+    val defaultPageFilter: PageFilter = PageFilter.ORIGINAL,
     val ttsSpeed: Float = SettingsDataStore.DEFAULT_TTS_SPEED,
     val ttsAccent: TtsAccent = TtsAccent.US,
     val readerFontSizeSp: Float = SettingsDataStore.DEFAULT_READER_FONT_SIZE_SP
@@ -67,6 +69,7 @@ class SettingsDataStore(
                 geminiApiKey = prefs[KEY_GEMINI_API_KEY].orEmpty().trim(),
                 geminiModel = sanitizeModelName(prefs[KEY_GEMINI_MODEL]),
                 defaultOcrMode = OcrMode.fromName(prefs[KEY_DEFAULT_OCR_MODE]),
+                defaultPageFilter = PageFilter.fromName(prefs[KEY_DEFAULT_PAGE_FILTER]),
                 ttsSpeed = (prefs[KEY_TTS_SPEED] ?: DEFAULT_TTS_SPEED)
                     .coerceIn(MIN_TTS_SPEED, MAX_TTS_SPEED),
                 ttsAccent = TtsAccent.fromName(prefs[KEY_TTS_ACCENT]),
@@ -92,6 +95,12 @@ class SettingsDataStore(
     suspend fun setDefaultOcrMode(mode: OcrMode) {
         dataStore.edit { prefs ->
             prefs[KEY_DEFAULT_OCR_MODE] = mode.name
+        }
+    }
+
+    suspend fun setDefaultPageFilter(filter: PageFilter) {
+        dataStore.edit { prefs ->
+            prefs[KEY_DEFAULT_PAGE_FILTER] = filter.name
         }
     }
 
@@ -136,6 +145,7 @@ class SettingsDataStore(
         private val KEY_GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         private val KEY_GEMINI_MODEL = stringPreferencesKey("gemini_model")
         private val KEY_DEFAULT_OCR_MODE = stringPreferencesKey("default_ocr_mode")
+        private val KEY_DEFAULT_PAGE_FILTER = stringPreferencesKey("default_page_filter")
         private val KEY_TTS_SPEED = floatPreferencesKey("tts_speed")
         private val KEY_TTS_ACCENT = stringPreferencesKey("tts_accent")
         private val KEY_READER_FONT_SIZE_SP = floatPreferencesKey("reader_font_size_sp")
