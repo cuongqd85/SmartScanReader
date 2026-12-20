@@ -1,0 +1,9 @@
+# Copy file này thành local.properties (hoặc chạy .\scripts\setup-dev-env.ps1 để tạo tự động)
+# Windows example:
+sdk.dir=C\:\\Users\\<YOUR_USERNAME>\\AppData\\Local\\Android\\Sdk
+
+# macOS example:
+# sdk.dir=/Users/<YOUR_USERNAME>/Library/Android/sdk
+
+# Linux example:
+# sdk.dir=/home/<YOUR_USERNAME>/Android/Sdk
