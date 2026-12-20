@@ -17,9 +17,12 @@ import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfImportHelper
+import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.translate.HybridTranslationService
 import com.smartscan.reader.domain.translate.MlKitTranslator
 import com.smartscan.reader.domain.tts.EnglishTtsManager
+import com.smartscan.reader.domain.update.AppUpdateChecker
+import com.smartscan.reader.domain.update.AppUpdateDownloader
 import java.io.File
 
 class AppContainer(application: Application) {
@@ -35,6 +38,10 @@ class AppContainer(application: Application) {
         File(application.cacheDir, "exports").apply { mkdirs() }
     }
 
+    val updatesCacheDir: File by lazy {
+        File(application.cacheDir, "updates").apply { mkdirs() }
+    }
+
     val pdfBuilder: PdfBuilder by lazy { PdfBuilder() }
 
     val documentScannerHelper: DocumentScannerHelper by lazy { DocumentScannerHelper() }
@@ -44,6 +51,16 @@ class AppContainer(application: Application) {
     val geminiClient: GeminiClient by lazy { GeminiClient() }
 
     val mlKitOcrEngine: MlKitOcrEngine by lazy { MlKitOcrEngine() }
+
+    val smartTitleGenerator: SmartTitleGenerator by lazy {
+        SmartTitleGenerator(ocrEngine = mlKitOcrEngine)
+    }
+
+    val appUpdateChecker: AppUpdateChecker by lazy { AppUpdateChecker() }
+
+    val appUpdateDownloader: AppUpdateDownloader by lazy {
+        AppUpdateDownloader(updatesDir = updatesCacheDir)
+    }
 
     val geminiOcrEngine: GeminiOcrEngine by lazy {
         GeminiOcrEngine(

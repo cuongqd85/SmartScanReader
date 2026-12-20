@@ -17,7 +17,7 @@
 
 ### Giai đoạn Nâng cấp & Cải tạo (v1.1.0 → v1.3.0)
 
-- [ ] **Đợt 6 (v1.1.0):** Sửa triệt để TTS trên Android 11–16 / Xiaomi HyperOS (`<queries>` + chọn engine + cài giọng nói), Gemini Model động (`GET /v1beta/models`), Tự đặt tên file sau Scan (OCR tiêu đề + ngày tháng), Chế độ **"Nghe trực tiếp trên trang (Read-Along)"** (giữ nguyên trang gốc + phương án cũ), **Tự động cập nhật trong App (In-App Update qua GitHub Releases)** & tối ưu APK `arm64-v8a` đã ký.
+- [x] **Đợt 6 (v1.1.0):** Sửa triệt để TTS trên Android 11–16 / Xiaomi HyperOS (`<queries>` + chọn engine + cài giọng nói), Gemini Model động (`GET /v1beta/models`), Tự đặt tên file sau Scan (OCR tiêu đề + ngày tháng), Chế độ **"Nghe trực tiếp trên trang (Read-Along)"** (giữ nguyên trang gốc + phương án cũ), **Tự động cập nhật trong App (In-App Update qua GitHub Releases)** & tối ưu APK `arm64-v8a` đã ký.
 - [ ] **Đợt 7 (v1.2.0):** Tự động OCR nền sau Scan/Import, Tìm kiếm toàn văn (Full-Text Search theo nội dung OCR), Chế độ Luyện Shadowing / Lặp câu (A–B Repeat), Tùy chọn Giọng đọc AI tự nhiên (cache cục bộ) & phát hành Release `v1.2.0` (kiểm chứng In-App Update từ `v1.1.0` → `v1.2.0`).
 - [ ] **Đợt 8 (v1.3.0):** Quản lý trang nâng cao (sắp xếp lại trang + nén JPEG tối ưu Import PDF), Chọn chủ đề Sáng / Tối / Giấy vàng Sepia, Sao lưu & Khôi phục dữ liệu (`.zip` Backup/Restore), Kiểm thử E2E tổng thể trên máy ảo Android & phát hành Release `v1.3.0`.
 

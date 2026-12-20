@@ -1,11 +1,14 @@
 package com.smartscan.reader.ui.settings
 
+import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.smartscan.reader.BuildConfig
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.data.remote.GeminiModelInfo
 import com.smartscan.reader.data.remote.GeminiOcrApi
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.StorageStats
@@ -14,8 +17,16 @@ import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.translate.OfflineModelState
 import com.smartscan.reader.domain.translate.OfflineTranslator
+import com.smartscan.reader.domain.tts.EnglishTtsManager
 import com.smartscan.reader.domain.tts.TtsAccent
+import com.smartscan.reader.domain.tts.TtsPlaybackState
+import com.smartscan.reader.domain.update.AppUpdateChecker
+import com.smartscan.reader.domain.update.AppUpdateDownloader
+import com.smartscan.reader.domain.update.AppUpdateInfo
+import com.smartscan.reader.domain.update.UpdateCheckResult
+import com.smartscan.reader.domain.update.UpdateDownloadState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,8 +39,15 @@ import java.io.File
 sealed interface KeyCheckStatus {
     data object Idle : KeyCheckStatus
     data object Checking : KeyCheckStatus
-    data class Success(val message: String) : KeyCheckStatus
+    data class Success(val message: String, val resolvedModel: String? = null) : KeyCheckStatus
     data class Error(val message: String) : KeyCheckStatus
+}
+
+sealed interface UpdateStatusMessage {
+    data object Idle : UpdateStatusMessage
+    data object Checking : UpdateStatusMessage
+    data class UpToDate(val message: String) : UpdateStatusMessage
+    data class Error(val message: String) : UpdateStatusMessage
 }
 
 data class SettingsUiState(
@@ -39,7 +57,14 @@ data class SettingsUiState(
     val offlineModelState: OfflineModelState = OfflineModelState.UNKNOWN,
     val offlineModelError: String? = null,
     val keyCheckStatus: KeyCheckStatus = KeyCheckStatus.Idle,
+    val availableModels: List<GeminiModelInfo> = emptyList(),
+    val isLoadingModels: Boolean = false,
+    val modelsLoadError: String? = null,
+    val ttsState: TtsPlaybackState = TtsPlaybackState(),
     val isCreatingSample: Boolean = false,
+    val updateStatus: UpdateStatusMessage = UpdateStatusMessage.Idle,
+    val availableUpdate: AppUpdateInfo? = null,
+    val updateDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
     val statusMessage: String? = null
 )
 
@@ -49,6 +74,9 @@ class SettingsViewModel(
     private val translationRepository: TranslationRepository,
     private val offlineTranslator: OfflineTranslator,
     private val geminiApi: GeminiOcrApi,
+    private val ttsManager: EnglishTtsManager? = null,
+    private val updateChecker: AppUpdateChecker? = null,
+    private val updateDownloader: AppUpdateDownloader? = null,
     private val exportsDir: File? = null,
     private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator()
 ) : ViewModel() {
@@ -56,14 +84,57 @@ class SettingsViewModel(
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
+    private var downloadJob: Job? = null
+
     init {
         viewModelScope.launch {
             settingsDataStore.settingsFlow.collect { settings ->
                 _uiState.update { it.copy(settings = settings) }
             }
         }
+        ttsManager?.let { manager ->
+            viewModelScope.launch {
+                manager.state.collect { tts ->
+                    _uiState.update { it.copy(ttsState = tts) }
+                }
+            }
+        }
         refreshStorageStats()
         refreshOfflineModelStatus()
+        refreshTtsStatus()
+    }
+
+    fun refreshTtsStatus() {
+        val manager = ttsManager ?: return
+        manager.refreshEngines()
+        manager.ensureInitialized()
+    }
+
+    fun setPreferredTtsEngine(enginePackage: String) {
+        viewModelScope.launch {
+            settingsDataStore.setPreferredTtsEngine(enginePackage)
+            ttsManager?.setPreferredEngine(enginePackage, forceReinit = true)
+            _uiState.update {
+                it.copy(
+                    statusMessage = if (enginePackage.isBlank()) {
+                        "Đã chuyển sang tự động chọn TTS Engine tốt nhất"
+                    } else {
+                        val label = it.ttsState.availableEngines
+                            .firstOrNull { engine -> engine.packageName == enginePackage }
+                            ?.label ?: enginePackage
+                        "Đã chọn TTS Engine: $label"
+                    }
+                )
+            }
+        }
+    }
+
+    fun testSpeakTts() {
+        ttsManager?.speakText(
+            text = "Hello! SmartScan Reader text to speech is ready.",
+            rateOverride = _uiState.value.settings.ttsSpeed,
+            accentOverride = _uiState.value.settings.ttsAccent
+        )
     }
 
     fun refreshStorageStats() {
@@ -247,9 +318,45 @@ class SettingsViewModel(
             _uiState.update {
                 it.copy(
                     keyCheckStatus = KeyCheckStatus.Idle,
+                    availableModels = emptyList(),
+                    modelsLoadError = null,
                     statusMessage = "Đã xóa Gemini API Key"
                 )
             }
+        }
+    }
+
+    fun loadAvailableModels(apiKey: String) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            _uiState.update {
+                it.copy(modelsLoadError = "Vui lòng nhập Gemini API Key trước khi tải danh sách model.")
+            }
+            return
+        }
+        if (_uiState.value.isLoadingModels) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingModels = true, modelsLoadError = null) }
+            geminiApi.listAvailableModels(cleanKey)
+                .onSuccess { models ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingModels = false,
+                            availableModels = models,
+                            modelsLoadError = null,
+                            statusMessage = "Đã tải ${models.size} model Gemini còn hoạt động"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingModels = false,
+                            modelsLoadError = err.message ?: "Không thể tải danh sách model."
+                        )
+                    }
+                }
         }
     }
 
@@ -266,15 +373,22 @@ class SettingsViewModel(
         }
 
         viewModelScope.launch {
-            _uiState.update { it.copy(keyCheckStatus = KeyCheckStatus.Checking) }
+            _uiState.update { it.copy(keyCheckStatus = KeyCheckStatus.Checking, modelsLoadError = null) }
             geminiApi.verifyApiKey(cleanKey, cleanModel)
-                .onSuccess { modelDisplayName ->
+                .onSuccess { result ->
                     settingsDataStore.setGeminiApiKey(cleanKey)
-                    settingsDataStore.setGeminiModel(cleanModel)
+                    settingsDataStore.setGeminiModel(result.resolvedModel)
+                    val message = if (result.autoSwitched) {
+                        "Key hợp lệ (${result.availableModels.size} model). Model \"${result.requestedModel}\" không khả dụng nên đã tự chuyển sang \"${result.resolvedModel}\"."
+                    } else {
+                        "Kết nối thành công (${result.availableModels.size} model). Đang dùng: ${result.resolvedModelDisplayName} (${result.resolvedModel})"
+                    }
                     _uiState.update {
                         it.copy(
+                            availableModels = result.availableModels,
                             keyCheckStatus = KeyCheckStatus.Success(
-                                "Kết nối thành công! Model sẵn sàng: $modelDisplayName"
+                                message = message,
+                                resolvedModel = result.resolvedModel
                             )
                         )
                     }
@@ -303,6 +417,83 @@ class SettingsViewModel(
         }
     }
 
+    fun setAutoNameAfterScan(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setAutoNameAfterScan(enabled)
+        }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setAutoCheckUpdates(enabled)
+        }
+    }
+
+    fun checkForUpdates() {
+        val checker = updateChecker ?: return
+        if (_uiState.value.updateStatus is UpdateStatusMessage.Checking) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    updateStatus = UpdateStatusMessage.Checking,
+                    updateDownloadState = UpdateDownloadState.Idle
+                )
+            }
+            val result = checker.checkLatestRelease(
+                currentVersion = BuildConfig.VERSION_NAME,
+                supportedAbis = Build.SUPPORTED_ABIS.toList()
+            )
+            settingsDataStore.setLastUpdateCheckMs(System.currentTimeMillis())
+            when (result) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    _uiState.update {
+                        it.copy(
+                            updateStatus = UpdateStatusMessage.Idle,
+                            availableUpdate = result.info,
+                            updateDownloadState = UpdateDownloadState.Idle
+                        )
+                    }
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    _uiState.update {
+                        it.copy(
+                            updateStatus = UpdateStatusMessage.UpToDate(
+                                "Bạn đang dùng phiên bản mới nhất (v${result.currentVersion})."
+                            ),
+                            availableUpdate = null
+                        )
+                    }
+                }
+                is UpdateCheckResult.Error -> {
+                    _uiState.update {
+                        it.copy(updateStatus = UpdateStatusMessage.Error(result.message))
+                    }
+                }
+            }
+        }
+    }
+
+    fun startUpdateDownload() {
+        val info = _uiState.value.availableUpdate ?: return
+        val downloader = updateDownloader ?: return
+        if (downloadJob?.isActive == true) return
+        downloadJob = viewModelScope.launch {
+            downloader.downloadApk(info.asset, info.versionTag).collect { state ->
+                _uiState.update { it.copy(updateDownloadState = state) }
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        if (_uiState.value.updateDownloadState is UpdateDownloadState.Downloading) return
+        _uiState.update {
+            it.copy(
+                availableUpdate = null,
+                updateDownloadState = UpdateDownloadState.Idle
+            )
+        }
+    }
+
     fun setReaderFontSize(sizeSp: Float) {
         viewModelScope.launch {
             settingsDataStore.setReaderFontSizeSp(sizeSp)
@@ -321,6 +512,10 @@ class SettingsViewModel(
         }
     }
 
+    fun showStatusMessage(message: String) {
+        _uiState.update { it.copy(statusMessage = message) }
+    }
+
     fun consumeStatusMessage() {
         _uiState.update { it.copy(statusMessage = null) }
     }
@@ -332,6 +527,9 @@ class SettingsViewModel(
             translationRepository: TranslationRepository,
             offlineTranslator: OfflineTranslator,
             geminiApi: GeminiOcrApi,
+            ttsManager: EnglishTtsManager? = null,
+            updateChecker: AppUpdateChecker? = null,
+            updateDownloader: AppUpdateDownloader? = null,
             exportsDir: File,
             sampleDocumentGenerator: SampleDocumentGenerator
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
@@ -343,6 +541,9 @@ class SettingsViewModel(
                     translationRepository = translationRepository,
                     offlineTranslator = offlineTranslator,
                     geminiApi = geminiApi,
+                    ttsManager = ttsManager,
+                    updateChecker = updateChecker,
+                    updateDownloader = updateDownloader,
                     exportsDir = exportsDir,
                     sampleDocumentGenerator = sampleDocumentGenerator
                 ) as T

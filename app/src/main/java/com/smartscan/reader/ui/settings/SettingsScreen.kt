@@ -17,6 +17,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.AutoStories
@@ -24,10 +25,13 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -49,6 +53,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -61,12 +66,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartscan.reader.BuildConfig
 import com.smartscan.reader.data.local.OcrMode
@@ -74,7 +82,10 @@ import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.translate.OfflineModelState
 import com.smartscan.reader.domain.tts.TtsAccent
+import com.smartscan.reader.domain.tts.TtsIssueType
 import com.smartscan.reader.ui.common.FormatUtils
+import com.smartscan.reader.ui.common.TtsSettingsHelper
+import com.smartscan.reader.ui.common.UpdateAvailableDialog
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -83,6 +94,7 @@ fun SettingsScreen(
     viewModel: SettingsViewModel
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
     var apiKeyDraft by remember { mutableStateOf("") }
@@ -92,6 +104,11 @@ fun SettingsScreen(
     LaunchedEffect(Unit) {
         viewModel.refreshStorageStats()
         viewModel.refreshOfflineModelStatus()
+        viewModel.refreshTtsStatus()
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshTtsStatus()
     }
 
     LaunchedEffect(state.settings.geminiApiKey, state.settings.geminiModel) {
@@ -200,17 +217,15 @@ fun SettingsScreen(
                         PasswordVisualTransformation()
                     },
                     trailingIcon = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { showApiKey = !showApiKey }) {
-                                Icon(
-                                    imageVector = if (showApiKey) {
-                                        Icons.Rounded.VisibilityOff
-                                    } else {
-                                        Icons.Rounded.Visibility
-                                    },
-                                    contentDescription = if (showApiKey) "Ẩn API Key" else "Hiện API Key"
-                                )
-                            }
+                        IconButton(onClick = { showApiKey = !showApiKey }) {
+                            Icon(
+                                imageVector = if (showApiKey) {
+                                    Icons.Rounded.VisibilityOff
+                                } else {
+                                    Icons.Rounded.Visibility
+                                },
+                                contentDescription = if (showApiKey) "Ẩn API Key" else "Hiện API Key"
+                            )
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -218,26 +233,94 @@ fun SettingsScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                OutlinedTextField(
-                    value = modelDraft,
-                    onValueChange = { modelDraft = it },
-                    label = { Text("Gemini Model") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = modelDraft,
+                        onValueChange = { modelDraft = it },
+                        label = { Text("Gemini Model") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                OutlinedButton(
+                    onClick = { viewModel.loadAvailableModels(apiKeyDraft) },
+                    enabled = !state.isLoadingModels && apiKeyDraft.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    SettingsDataStore.PRESET_GEMINI_MODELS.forEach { preset ->
-                        FilterChip(
-                            selected = SettingsDataStore.sanitizeModelName(modelDraft) == preset,
-                            onClick = { modelDraft = preset },
-                            label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
+                    if (state.isLoadingModels) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Đang tải danh sách Model...")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Tải danh sách Model")
+                    }
+                }
+
+                state.modelsLoadError?.let { err ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    StatusBanner(isError = true, message = err)
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                if (state.availableModels.isNotEmpty()) {
+                    Text(
+                        text = "Model còn hoạt động của Key (${state.availableModels.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.availableModels.take(12).forEach { modelInfo ->
+                            FilterChip(
+                                selected = SettingsDataStore.sanitizeModelName(modelDraft) == modelInfo.id,
+                                onClick = { modelDraft = modelInfo.id },
+                                label = {
+                                    Text(
+                                        text = modelInfo.id,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Gợi ý mặc định (bấm \"Tải danh sách Model\" để lấy danh sách sống từ Key)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SettingsDataStore.PRESET_GEMINI_MODELS.forEach { preset ->
+                            FilterChip(
+                                selected = SettingsDataStore.sanitizeModelName(modelDraft) == preset,
+                                onClick = { modelDraft = preset },
+                                label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
                     }
                 }
 
@@ -317,11 +400,11 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Reader & Tốc độ phát âm
+            // 2. Reader & TTS (hỗ trợ chọn Engine trên Android 11-16 / HyperOS)
             SettingsCard(
                 icon = Icons.AutoMirrored.Rounded.MenuBook,
                 title = "Hiển thị Reader & Đọc TTS",
-                subtitle = "Cỡ chữ mặc định khi đọc văn bản OCR và tốc độ phát âm tiếng Anh"
+                subtitle = "Cỡ chữ mặc định, tốc độ, giọng tiếng Anh và quản lý TTS Engine hệ thống"
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -408,14 +491,154 @@ fun SettingsScreen(
                         )
                     }
                 }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                // Trạng thái & chọn TTS Engine
+                val tts = state.ttsState
+                val hasTtsProblem = tts.issueType != TtsIssueType.NONE && tts.issueType != TtsIssueType.PLAYBACK_ERROR
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "TTS Engine trên thiết bị",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    IconButton(
+                        onClick = { viewModel.refreshTtsStatus() },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Làm mới TTS Engine",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                val engineStatusText = buildString {
+                    val activeName = tts.activeEngineLabel ?: "Chưa xác định"
+                    append("Đang dùng: $activeName")
+                    tts.englishAvailabilityLabel?.let { label ->
+                        append(" • $label")
+                    }
+                }
+                StatusBanner(
+                    isError = hasTtsProblem || !tts.hasEnglishVoice && tts.isReady,
+                    message = engineStatusText
+                )
+
+                if (tts.availableEngines.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = state.settings.preferredTtsEngine.isBlank(),
+                            onClick = { viewModel.setPreferredTtsEngine("") },
+                            label = { Text("Tự động chọn") }
+                        )
+                        tts.availableEngines.forEach { engine ->
+                            FilterChip(
+                                selected = state.settings.preferredTtsEngine == engine.packageName,
+                                onClick = { viewModel.setPreferredTtsEngine(engine.packageName) },
+                                label = {
+                                    Text(
+                                        text = if (engine.isSystemDefault) "${engine.label} (mặc định)" else engine.label,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            TtsSettingsHelper.openSystemTtsSettings(context)
+                                .onFailure { viewModel.showStatusMessage(it.message ?: "Không mở được cài đặt TTS") }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Cài đặt TTS", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val targetPkg = state.settings.preferredTtsEngine
+                                .ifBlank { tts.activeEnginePackage.orEmpty() }
+                                .ifBlank { null }
+                            TtsSettingsHelper.openInstallTtsData(context, targetPkg)
+                                .onFailure { viewModel.showStatusMessage(it.message ?: "Không mở được tải giọng đọc") }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Tải giọng EN", maxLines = 1)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                TextButton(
+                    onClick = { viewModel.testSpeakTts() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Nghe thử giọng tiếng Anh")
+                }
             }
 
-            // 2b. Chế độ màu lọc mặc định khi quét
+            // 2b. Chế độ màu lọc mặc định & tự đặt tên sau scan
             SettingsCard(
                 icon = Icons.Rounded.AutoFixHigh,
-                title = "Chế độ lọc ảnh mặc định",
-                subtitle = "Áp dụng tự động cho các trang tài liệu mới quét (có thể đổi lại bất kỳ lúc nào)"
+                title = "Quét tài liệu & Lọc ảnh mặc định",
+                subtitle = "Tùy chỉnh hành vi sau khi chụp quét trang mới"
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Tự động đặt tên file sau khi quét",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Đọc dòng tiêu đề trang 1 kèm ngày tháng (dd-MM-yyyy), có thể đổi tên lại nhanh.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = state.settings.autoNameAfterScan,
+                        onCheckedChange = viewModel::setAutoNameAfterScan
+                    )
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                Text(
+                    text = "Bộ lọc màu mặc định cho trang mới quét",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(modifier = Modifier.height(6.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -618,6 +841,74 @@ fun SettingsScreen(
                 }
             }
 
+            // 6. Cập nhật ứng dụng (In-App Update via GitHub Releases)
+            SettingsCard(
+                icon = Icons.Rounded.SystemUpdate,
+                title = "Cập nhật ứng dụng",
+                subtitle = "Cập nhật đè trực tiếp từ GitHub Releases — giữ nguyên toàn bộ tài liệu & từ vựng"
+            ) {
+                InfoRow(label = "Phiên bản hiện tại", value = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Tự kiểm tra khi mở app",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Giãn cách tối thiểu 12 giờ giữa mỗi lần kiểm tra.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = state.settings.autoCheckUpdates,
+                        onCheckedChange = viewModel::setAutoCheckUpdates
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = { viewModel.checkForUpdates() },
+                    enabled = state.updateStatus !is UpdateStatusMessage.Checking,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (state.updateStatus is UpdateStatusMessage.Checking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Đang kiểm tra cập nhật...")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.SystemUpdate,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Kiểm tra cập nhật")
+                    }
+                }
+
+                when (val uStatus = state.updateStatus) {
+                    is UpdateStatusMessage.UpToDate -> {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        StatusBanner(isError = false, message = uStatus.message)
+                    }
+                    is UpdateStatusMessage.Error -> {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        StatusBanner(isError = true, message = uStatus.message)
+                    }
+                    else -> Unit
+                }
+            }
+
             SettingsCard(
                 icon = Icons.Rounded.Info,
                 title = "Thông tin ứng dụng",
@@ -628,6 +919,16 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+
+    state.availableUpdate?.let { updateInfo ->
+        UpdateAvailableDialog(
+            updateInfo = updateInfo,
+            downloadState = state.updateDownloadState,
+            onStartDownload = { viewModel.startUpdateDownload() },
+            onDismiss = { viewModel.dismissUpdateDialog() },
+            onShowMessage = { viewModel.showStatusMessage(it) }
+        )
     }
 }
 

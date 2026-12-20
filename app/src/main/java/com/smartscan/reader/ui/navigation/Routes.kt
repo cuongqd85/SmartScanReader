@@ -7,9 +7,10 @@ object Routes {
     const val VOCAB = "vocab"
     const val SETTINGS = "settings"
     const val ARG_DOCUMENT_ID = "documentId"
-    const val DOCUMENT_DETAIL = "document_detail/{$ARG_DOCUMENT_ID}"
+    const val ARG_AUTO_TITLED = "autoTitled"
+    const val DOCUMENT_DETAIL = "document_detail/{$ARG_DOCUMENT_ID}?$ARG_AUTO_TITLED={$ARG_AUTO_TITLED}"
 
-    fun documentDetail(documentId: String): String {
-        return "document_detail/${Uri.encode(documentId)}"
+    fun documentDetail(documentId: String, autoTitled: Boolean = false): String {
+        return "document_detail/${Uri.encode(documentId)}?$ARG_AUTO_TITLED=$autoTitled"
     }
 }

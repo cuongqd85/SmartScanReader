@@ -9,6 +9,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -87,7 +88,7 @@ class GeminiClientTest {
 
         val result = client.extractParagraphsFromImage(
             apiKey = "TEST_KEY_123",
-            model = "models/gemini-2.5-flash",
+            model = "models/gemini-3-flash-preview",
             jpegBytes = byteArrayOf(1, 2, 3)
         ).getOrThrow()
 
@@ -96,32 +97,138 @@ class GeminiClientTest {
         val req = capturedRequest!!
         assertEquals("TEST_KEY_123", req.header("x-goog-api-key"))
         assertNull(req.url.queryParameter("key"))
-        assertTrue(req.url.encodedPath.endsWith("/models/gemini-2.5-flash:generateContent"))
+        assertTrue(req.url.encodedPath.endsWith("/models/gemini-3-flash-preview:generateContent"))
     }
 
     @Test
-    fun verifyApiKeyReturnsDisplayNameAndMapsHttpErrors() = runTest {
-        val okClient = GeminiClient(
-            httpClient = mockClient(200, """{"name":"models/gemini-2.5-flash","displayName":"Gemini 2.5 Flash"}""")
+    fun listAvailableModelsFiltersAndSortsNewestFlashFirst() = runTest {
+        var capturedRequest: Request? = null
+        val modelsJson = """
+            {
+              "models": [
+                {
+                  "name": "models/text-embedding-004",
+                  "displayName": "Text Embedding",
+                  "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                  "name": "models/gemini-2.0-flash",
+                  "displayName": "Gemini 2.0 Flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-pro",
+                  "displayName": "Gemini 2.5 Pro",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-3.1-pro-preview",
+                  "displayName": "Gemini 3.1 Pro Preview",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-3.1-flash-lite-preview",
+                  "displayName": "Gemini 3.1 Flash-Lite Preview",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-3-flash-preview",
+                  "displayName": "Gemini 3 Flash Preview",
+                  "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-preview-tts",
+                  "displayName": "Gemini 2.5 Flash TTS",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemma-3-27b-it",
+                  "displayName": "Gemma 3",
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val client = GeminiClient(
+            httpClient = mockClient(200, modelsJson) { capturedRequest = it }
         )
+
+        val models = client.listAvailableModels("MY_KEY").getOrThrow()
+        assertEquals("MY_KEY", capturedRequest?.header("x-goog-api-key"))
+        assertTrue(capturedRequest!!.url.encodedPath.endsWith("/models"))
+        assertFalse(models.any { it.id.contains("embedding") })
+        assertFalse(models.any { it.id.contains("tts") })
+        assertFalse(models.any { it.id.contains("gemma") })
         assertEquals(
-            "Gemini 2.5 Flash",
-            okClient.verifyApiKey("KEY", "gemini-2.5-flash").getOrThrow()
+            listOf(
+                "gemini-3.1-pro-preview",
+                "gemini-3.1-flash-lite-preview",
+                "gemini-3-flash-preview",
+                "gemini-2.5-pro",
+                "gemini-2.0-flash"
+            ),
+            models.map { it.id }
         )
+        // pickBestFlashModel ưu tiên dòng Flash đầy đủ (không phải lite) mới nhất
+        assertEquals("gemini-3-flash-preview", GeminiClient.pickBestFlashModel(models)?.id)
+    }
+
+    @Test
+    fun verifyApiKeySupportsDynamicModelsAndAutoSwitchesDeprecatedModel() = runTest {
+        val modelsJson = """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-3-flash-preview",
+                  "displayName": "Gemini 3 Flash Preview",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-3.1-pro-preview",
+                  "displayName": "Gemini 3.1 Pro Preview",
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val okClient = GeminiClient(httpClient = mockClient(200, modelsJson))
+
+        // Khi model còn hoạt động -> giữ nguyên
+        val exact = okClient.verifyApiKey("KEY", "gemini-3.1-pro-preview").getOrThrow()
+        assertTrue(exact.requestedModelAvailable)
+        assertFalse(exact.autoSwitched)
+        assertEquals("gemini-3.1-pro-preview", exact.resolvedModel)
+        assertEquals(2, exact.availableModels.size)
+
+        // Khi model cũ (gemini-2.5-flash) đã bị gỡ -> tự đề xuất/chuyển sang Flash mới nhất
+        val switched = okClient.verifyApiKey("KEY", "gemini-2.5-flash").getOrThrow()
+        assertFalse(switched.requestedModelAvailable)
+        assertTrue(switched.autoSwitched)
+        assertEquals("gemini-3-flash-preview", switched.resolvedModel)
+        assertEquals("Gemini 3 Flash Preview", switched.resolvedModelDisplayName)
 
         val unauthorizedClient = GeminiClient(
             httpClient = mockClient(403, """{"error":{"code":403,"message":"API key invalid"}}""")
         )
-        val err403 = unauthorizedClient.verifyApiKey("BAD", "gemini-2.5-flash").exceptionOrNull()
+        val err403 = unauthorizedClient.verifyApiKey("BAD", "gemini-3-flash-preview").exceptionOrNull()
         assertTrue(err403?.message?.contains("API Key") == true)
+
+        val notFoundClient = GeminiClient(
+            httpClient = mockClient(404, """{"error":{"code":404,"message":"Model not found"}}""")
+        )
+        val err404 = notFoundClient.translateSentence("KEY", "gemini-1.5-flash", "Hello", "Hello").exceptionOrNull()
+        assertTrue(err404?.message?.contains("Tải danh sách Model") == true)
+        assertTrue(err404?.message?.contains("404") == true)
 
         val rateLimitClient = GeminiClient(
             httpClient = mockClient(429, """{"error":{"code":429,"message":"Quota exceeded"}}""")
         )
-        val err429 = rateLimitClient.extractParagraphsFromImage("KEY", "gemini-2.5-flash", byteArrayOf(9)).exceptionOrNull()
+        val err429 = rateLimitClient.extractParagraphsFromImage("KEY", "gemini-3-flash-preview", byteArrayOf(9)).exceptionOrNull()
         assertTrue(err429?.message?.contains("429") == true)
 
-        val blankKeyResult = okClient.extractParagraphsFromImage("   ", "gemini-2.5-flash", byteArrayOf(1))
+        val blankKeyResult = okClient.extractParagraphsFromImage("   ", "gemini-3-flash-preview", byteArrayOf(1))
         assertTrue(blankKeyResult.isFailure)
     }
 

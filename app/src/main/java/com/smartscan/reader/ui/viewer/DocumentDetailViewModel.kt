@@ -25,7 +25,10 @@ import com.smartscan.reader.domain.scanner.ScanResultData
 import com.smartscan.reader.domain.translate.SentenceExplanation
 import com.smartscan.reader.domain.translate.WordLookupResult
 import com.smartscan.reader.domain.tts.EnglishTtsManager
+import com.smartscan.reader.domain.tts.OverlayInteractionMode
+import com.smartscan.reader.domain.tts.ReadAlongController
 import com.smartscan.reader.domain.tts.TtsAccent
+import com.smartscan.reader.domain.tts.TtsIssueType
 import com.smartscan.reader.domain.tts.TtsPlaybackState
 import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
 import kotlinx.coroutines.CancellationException
@@ -73,6 +76,13 @@ data class ReaderLearningState(
     val savedWordsLower: Set<String> = emptySet()
 )
 
+data class ReadAlongState(
+    val activeParagraphId: String? = null,
+    val lastSentenceId: String? = null,
+    val autoNext: Boolean = true,
+    val showTranslation: Boolean = true
+)
+
 data class DocumentDetailUiState(
     val document: DocumentEntity? = null,
     val pages: List<PageEntity> = emptyList(),
@@ -85,7 +95,10 @@ data class DocumentDetailUiState(
     val ttsState: TtsPlaybackState = TtsPlaybackState(),
     val learningState: ReaderLearningState = ReaderLearningState(),
     val overlayEnabled: Boolean = false,
-    val overlayParagraphId: String? = null
+    val overlayInteractionMode: OverlayInteractionMode = OverlayInteractionMode.DETAILS,
+    val overlayParagraphId: String? = null,
+    val readAlongState: ReadAlongState = ReadAlongState(),
+    val ttsErrorDialogMessage: String? = null
 )
 
 sealed interface DocumentDetailEvent {
@@ -118,7 +131,11 @@ class DocumentDetailViewModel(
     private val selectedPageIndex = MutableStateFlow(0)
     private val learningState = MutableStateFlow(ReaderLearningState())
     private val overlayEnabled = MutableStateFlow(false)
+    private val overlayInteractionMode = MutableStateFlow(OverlayInteractionMode.DETAILS)
     private val overlayParagraphId = MutableStateFlow<String?>(null)
+    private val readAlongState = MutableStateFlow(ReadAlongState())
+    private val ttsErrorDialogMessage = MutableStateFlow<String?>(null)
+    private var readAlongManuallyStopped = false
 
     private var activeOcrJob: Job? = null
     private var activePageTranslateJob: Job? = null
@@ -134,6 +151,7 @@ class DocumentDetailViewModel(
             settingsDataStore.settingsFlow.collect { settings ->
                 ttsManager.setSpeechRate(settings.ttsSpeed)
                 ttsManager.setAccent(settings.ttsAccent)
+                ttsManager.setPreferredEngine(settings.preferredTtsEngine, forceReinit = true)
             }
         }
         viewModelScope.launch {
@@ -144,9 +162,27 @@ class DocumentDetailViewModel(
         }
         viewModelScope.launch {
             ttsManager.state.collect { tts ->
+                if (!tts.activeSentenceId.isNullOrBlank() &&
+                    tts.activeParagraphId != null &&
+                    tts.activeParagraphId == readAlongState.value.activeParagraphId
+                ) {
+                    readAlongState.update { it.copy(lastSentenceId = tts.activeSentenceId) }
+                }
                 val err = tts.errorMessage ?: return@collect
-                _events.emit(DocumentDetailEvent.ShowMessage(err))
+                if (tts.issueType == TtsIssueType.NO_ENGINE ||
+                    tts.issueType == TtsIssueType.ENGINE_INIT_FAILED ||
+                    tts.issueType == TtsIssueType.MISSING_ENGLISH_DATA
+                ) {
+                    ttsErrorDialogMessage.value = err
+                } else {
+                    _events.emit(DocumentDetailEvent.ShowMessage(err))
+                }
                 ttsManager.consumeError()
+            }
+        }
+        viewModelScope.launch {
+            ttsManager.completedParagraphEvents.collect { completedParagraphId ->
+                handleReadAlongParagraphCompleted(completedParagraphId)
             }
         }
     }
@@ -179,14 +215,24 @@ class DocumentDetailViewModel(
         )
     }
 
+    private val overlayMetaFlow = combine(
+        overlayEnabled,
+        overlayInteractionMode,
+        overlayParagraphId,
+        readAlongState,
+        ttsErrorDialogMessage
+    ) { enabled, mode, pId, readAlong, ttsDialog ->
+        Quint(enabled, mode, pId, readAlong, ttsDialog)
+    }
+
     private val overlayStatusFlow = combine(
         busyMessage,
         ocrProgress,
         ttsManager.state,
         learningState,
-        combine(overlayEnabled, overlayParagraphId) { enabled, pId -> enabled to pId }
-    ) { busy, progress, tts, learning, overlay ->
-        Quint(busy, progress, tts, learning, overlay)
+        overlayMetaFlow
+    ) { busy, progress, tts, learning, meta ->
+        Quint(busy, progress, tts, learning, meta)
     }
 
     val uiState: StateFlow<DocumentDetailUiState> = combine(
@@ -194,14 +240,18 @@ class DocumentDetailViewModel(
         currentPageParagraphsFlow,
         overlayStatusFlow
     ) { base, paragraphs, status ->
+        val meta = status.fifth
         base.copy(
             currentPageParagraphs = paragraphs,
             busyMessage = status.first,
             ocrProgress = status.second,
             ttsState = status.third,
             learningState = status.fourth,
-            overlayEnabled = status.fifth.first,
-            overlayParagraphId = status.fifth.second
+            overlayEnabled = meta.first,
+            overlayInteractionMode = meta.second,
+            overlayParagraphId = meta.third,
+            readAlongState = meta.fourth,
+            ttsErrorDialogMessage = meta.fifth
         )
     }.stateIn(
         scope = viewModelScope,
@@ -213,6 +263,8 @@ class DocumentDetailViewModel(
         if (index >= 0 && selectedPageIndex.value != index) {
             selectedPageIndex.value = index
             overlayParagraphId.value = null
+            readAlongManuallyStopped = true
+            readAlongState.update { it.copy(activeParagraphId = null, lastSentenceId = null) }
             dismissSentenceSheet()
             ttsManager.stop()
         }
@@ -223,6 +275,8 @@ class DocumentDetailViewModel(
         if (currentEnabled) {
             overlayEnabled.value = false
             overlayParagraphId.value = null
+            readAlongManuallyStopped = true
+            ttsManager.stop()
             return
         }
         val paragraphs = uiState.value.currentPageParagraphs.map { it.paragraph }
@@ -236,6 +290,142 @@ class DocumentDetailViewModel(
             else -> {
                 overlayEnabled.value = true
             }
+        }
+    }
+
+    fun setOverlayInteractionMode(mode: OverlayInteractionMode) {
+        overlayInteractionMode.value = mode
+        if (mode == OverlayInteractionMode.READ_ALONG) {
+            overlayParagraphId.value = null
+        }
+    }
+
+    fun handleOverlayParagraphTap(paragraphId: String) {
+        if (overlayInteractionMode.value == OverlayInteractionMode.READ_ALONG) {
+            val item = uiState.value.currentPageParagraphs.firstOrNull { it.paragraph.id == paragraphId }
+                ?: return
+            playReadAlongParagraph(item)
+        } else {
+            overlayParagraphId.value = paragraphId
+        }
+    }
+
+    fun playReadAlongParagraph(item: ParagraphWithSentences) {
+        readAlongManuallyStopped = false
+        val firstSentenceId = item.sentences.firstOrNull { it.text.isNotBlank() }?.id
+        readAlongState.update {
+            it.copy(
+                activeParagraphId = item.paragraph.id,
+                lastSentenceId = firstSentenceId
+            )
+        }
+        ttsManager.speakParagraph(
+            paragraphId = item.paragraph.id,
+            sentences = item.sentences,
+            fallbackText = item.paragraph.text,
+            rateOverride = uiState.value.settings.ttsSpeed
+        )
+        if (readAlongState.value.showTranslation && item.paragraph.translatedText.isNullOrBlank()) {
+            translateParagraph(
+                paragraphId = item.paragraph.id,
+                text = item.paragraph.text,
+                forceRefresh = false,
+                switchToBilingual = false
+            )
+        }
+    }
+
+    fun toggleReadAlongPlayStop() {
+        val paragraphs = uiState.value.currentPageParagraphs
+        if (paragraphs.isEmpty()) return
+        val currentId = readAlongState.value.activeParagraphId
+        val tts = ttsManager.state.value
+        if (tts.isSpeaking && currentId != null && tts.activeParagraphId == currentId) {
+            readAlongManuallyStopped = true
+            ttsManager.stop()
+            return
+        }
+        val target = paragraphs.firstOrNull { it.paragraph.id == currentId }
+            ?: paragraphs.firstOrNull { it.paragraph.text.isNotBlank() }
+            ?: return
+        playReadAlongParagraph(target)
+    }
+
+    fun readAlongNextParagraph() {
+        val next = ReadAlongController.nextPlayableParagraph(
+            paragraphs = uiState.value.currentPageParagraphs,
+            currentParagraphId = readAlongState.value.activeParagraphId
+        ) ?: return
+        playReadAlongParagraph(next)
+    }
+
+    fun readAlongPreviousParagraph() {
+        val prev = ReadAlongController.previousPlayableParagraph(
+            paragraphs = uiState.value.currentPageParagraphs,
+            currentParagraphId = readAlongState.value.activeParagraphId
+        ) ?: return
+        playReadAlongParagraph(prev)
+    }
+
+    fun toggleReadAlongAutoNext() {
+        readAlongState.update { it.copy(autoNext = !it.autoNext) }
+    }
+
+    fun toggleReadAlongTranslation() {
+        val nextShow = !readAlongState.value.showTranslation
+        readAlongState.update { it.copy(showTranslation = nextShow) }
+        if (nextShow) {
+            val activeId = readAlongState.value.activeParagraphId ?: return
+            val item = uiState.value.currentPageParagraphs.firstOrNull { it.paragraph.id == activeId }
+                ?: return
+            if (item.paragraph.translatedText.isNullOrBlank()) {
+                translateParagraph(
+                    paragraphId = item.paragraph.id,
+                    text = item.paragraph.text,
+                    forceRefresh = false,
+                    switchToBilingual = false
+                )
+            }
+        }
+    }
+
+    fun toggleReadAlongSpeed() {
+        val nextSpeed = ReadAlongController.toggleReadAlongSpeed(uiState.value.settings.ttsSpeed)
+        setTtsSpeed(nextSpeed)
+    }
+
+    fun openDetailsForReadAlongParagraph() {
+        val targetId = readAlongState.value.activeParagraphId ?: return
+        overlayParagraphId.value = targetId
+    }
+
+    private fun handleReadAlongParagraphCompleted(completedParagraphId: String) {
+        val shouldAdvance = ReadAlongController.shouldAutoAdvance(
+            autoNextEnabled = readAlongState.value.autoNext,
+            isReadAlongActive = overlayEnabled.value &&
+                overlayInteractionMode.value == OverlayInteractionMode.READ_ALONG,
+            manuallyStopped = readAlongManuallyStopped,
+            completedParagraphId = completedParagraphId,
+            activeReadAlongParagraphId = readAlongState.value.activeParagraphId
+        )
+        if (!shouldAdvance) return
+        val next = ReadAlongController.nextPlayableParagraph(
+            paragraphs = uiState.value.currentPageParagraphs,
+            currentParagraphId = completedParagraphId
+        ) ?: return
+        playReadAlongParagraph(next)
+    }
+
+    fun dismissTtsErrorDialog() {
+        ttsErrorDialogMessage.value = null
+    }
+
+    fun selectTtsEngineFromDialog(enginePackage: String) {
+        viewModelScope.launch {
+            settingsDataStore.setPreferredTtsEngine(enginePackage)
+            ttsManager.setPreferredEngine(enginePackage, forceReinit = true)
+            ttsErrorDialogMessage.value = null
+            notifyMessage("Đã đổi TTS Engine. Hãy thử nghe lại!")
         }
     }
 
@@ -332,11 +522,16 @@ class DocumentDetailViewModel(
         learningState.update { it.copy(bilingualMode = !it.bilingualMode) }
     }
 
-    fun translateParagraph(paragraphId: String, text: String, forceRefresh: Boolean = false) {
+    fun translateParagraph(
+        paragraphId: String,
+        text: String,
+        forceRefresh: Boolean = false,
+        switchToBilingual: Boolean = true
+    ) {
         if (learningState.value.translatingParagraphIds.contains(paragraphId)) return
         learningState.update {
             it.copy(
-                bilingualMode = true,
+                bilingualMode = if (switchToBilingual) true else it.bilingualMode,
                 translatingParagraphIds = it.translatingParagraphIds + paragraphId
             )
         }
@@ -641,6 +836,7 @@ class DocumentDetailViewModel(
     }
 
     fun stopTts() {
+        readAlongManuallyStopped = true
         ttsManager.stop()
     }
 

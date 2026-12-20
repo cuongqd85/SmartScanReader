@@ -112,6 +112,7 @@ import com.smartscan.reader.data.local.entity.ParagraphEntity
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.tts.OverlayInteractionMode
 import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
 import com.smartscan.reader.domain.viewer.ZoomTransform
 import com.smartscan.reader.ui.common.BusyProgressDialog
@@ -119,8 +120,11 @@ import com.smartscan.reader.ui.common.ConfirmDeleteDialog
 import com.smartscan.reader.ui.common.MoveFolderDialog
 import com.smartscan.reader.ui.common.RenameDocumentDialog
 import com.smartscan.reader.ui.common.ShareHelper
+import com.smartscan.reader.ui.common.TtsFixDialog
 import com.smartscan.reader.ui.reader.ReaderPane
 import com.smartscan.reader.ui.reader.SentenceActionSheet
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -134,6 +138,7 @@ private enum class ViewerMode(val label: String) {
 fun DocumentDetailScreen(
     viewModel: DocumentDetailViewModel,
     scannerHelper: DocumentScannerHelper,
+    autoTitledOnOpen: Boolean = false,
     onBack: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -148,6 +153,22 @@ fun DocumentDetailScreen(
     var showFolderDialog by remember { mutableStateOf(false) }
     var showDeleteDocDialog by remember { mutableStateOf(false) }
     var pageToDelete by remember { mutableStateOf<PageEntity?>(null) }
+    var autoTitleNoticeShown by remember { mutableStateOf(false) }
+
+    LaunchedEffect(autoTitledOnOpen, state.document?.title) {
+        val docTitle = state.document?.title ?: return@LaunchedEffect
+        if (autoTitledOnOpen && !autoTitleNoticeShown) {
+            autoTitleNoticeShown = true
+            val res = snackbarHostState.showSnackbar(
+                message = "Đã tự đặt tên: \"$docTitle\"",
+                actionLabel = "Đổi tên",
+                duration = SnackbarDuration.Long
+            )
+            if (res == SnackbarResult.ActionPerformed) {
+                showRenameDialog = true
+            }
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -547,6 +568,37 @@ fun DocumentDetailScreen(
                             }
                         }
 
+                        val activeOverlayMode = state.overlayInteractionMode
+                        val isReadAlongOverlay = state.overlayEnabled &&
+                            currentHasValidBbox &&
+                            activeOverlayMode == OverlayInteractionMode.READ_ALONG
+
+                        // Thanh chuyển chế độ tương tác Chi tiết | Nghe trực tiếp khi bật Overlay
+                        if (state.overlayEnabled && currentHasValidBbox) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OverlayInteractionMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = activeOverlayMode == mode,
+                                        onClick = { viewModel.setOverlayInteractionMode(mode) },
+                                        label = { Text(mode.label) }
+                                    )
+                                }
+                            }
+                        }
+
+                        val highlightedParagraphId = when {
+                            isReadAlongOverlay ->
+                                state.ttsState.activeParagraphId ?: state.readAlongState.activeParagraphId
+                            else -> state.overlayParagraphId
+                        }
+
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -568,15 +620,16 @@ fun DocumentDetailScreen(
                                     knownImageHeight = page.imageHeight,
                                     overlayEnabled = isActivePage && state.overlayEnabled && currentHasValidBbox,
                                     paragraphs = pageParagraphs,
-                                    selectedParagraphId = if (isActivePage) state.overlayParagraphId else null,
+                                    selectedParagraphId = if (isActivePage) highlightedParagraphId else null,
+                                    highlightAsSpeaking = isReadAlongOverlay,
                                     onParagraphTap = { paragraph ->
-                                        viewModel.openOverlayParagraph(paragraph.id)
+                                        viewModel.handleOverlayParagraphTap(paragraph.id)
                                     }
                                 )
                             }
                         }
 
-                        if (state.overlayEnabled && currentHasValidBbox && state.overlayParagraphId == null) {
+                        if (state.overlayEnabled && currentHasValidBbox && !isReadAlongOverlay && state.overlayParagraphId == null) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -590,6 +643,42 @@ fun DocumentDetailScreen(
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                             }
+                        }
+
+                        if (isReadAlongOverlay) {
+                            val activeReadAlongIdx = state.readAlongState.activeParagraphId?.let { id ->
+                                state.currentPageParagraphs.indexOfFirst { it.paragraph.id == id }
+                            } ?: -1
+                            val activeReadAlongItem = state.currentPageParagraphs.getOrNull(activeReadAlongIdx)
+                            ReadAlongCaptionBar(
+                                paragraphs = state.currentPageParagraphs,
+                                activeParagraph = activeReadAlongItem,
+                                activeParagraphIndex = activeReadAlongIdx,
+                                lastSentenceId = state.readAlongState.lastSentenceId,
+                                ttsState = state.ttsState,
+                                autoNext = state.readAlongState.autoNext,
+                                showTranslation = state.readAlongState.showTranslation,
+                                isTranslating = activeReadAlongItem != null &&
+                                    state.learningState.translatingParagraphIds.contains(activeReadAlongItem.paragraph.id),
+                                currentSpeed = state.settings.ttsSpeed,
+                                onPrevious = viewModel::readAlongPreviousParagraph,
+                                onTogglePlayStop = viewModel::toggleReadAlongPlayStop,
+                                onNext = viewModel::readAlongNextParagraph,
+                                onToggleAutoNext = viewModel::toggleReadAlongAutoNext,
+                                onToggleTranslation = viewModel::toggleReadAlongTranslation,
+                                onToggleSpeed = viewModel::toggleReadAlongSpeed,
+                                onOpenDetails = viewModel::openDetailsForReadAlongParagraph,
+                                onRequestTranslate = {
+                                    activeReadAlongItem?.let { item ->
+                                        viewModel.translateParagraph(
+                                            paragraphId = item.paragraph.id,
+                                            text = item.paragraph.text,
+                                            forceRefresh = false,
+                                            switchToBilingual = false
+                                        )
+                                    }
+                                }
+                            )
                         }
 
                         // Dải ảnh thu nhỏ để nhảy nhanh tới bất kỳ trang nào
@@ -650,8 +739,8 @@ fun DocumentDetailScreen(
                             }
                         }
 
-                        // Thanh công cụ bộ lọc & thao tác trang
-                        currentPage?.let { page ->
+                        // Thanh công cụ bộ lọc & thao tác trang (ẩn tạm khi đang mở Live Caption Bar ở Read-Along để tối ưu diện tích trang gốc)
+                        if (!isReadAlongOverlay) currentPage?.let { page ->
                             val activeFilter = PageFilter.fromName(page.filterType)
                             Surface(
                                 color = MaterialTheme.colorScheme.surface,
@@ -878,6 +967,16 @@ fun DocumentDetailScreen(
             onDismiss = { pageToDelete = null }
         )
     }
+
+    state.ttsErrorDialogMessage?.let { message ->
+        TtsFixDialog(
+            ttsState = state.ttsState,
+            message = message,
+            onSelectEngine = { pkg -> viewModel.selectTtsEngineFromDialog(pkg) },
+            onDismiss = { viewModel.dismissTtsErrorDialog() },
+            onNotify = { viewModel.notifyMessage(it) }
+        )
+    }
 }
 
 @Composable
@@ -890,6 +989,7 @@ private fun ZoomablePageImage(
     overlayEnabled: Boolean,
     paragraphs: List<ParagraphEntity>,
     selectedParagraphId: String?,
+    highlightAsSpeaking: Boolean = false,
     onParagraphTap: (ParagraphEntity) -> Unit
 ) {
     val context = LocalContext.current
@@ -914,8 +1014,16 @@ private fun ZoomablePageImage(
     val overlayBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
     val overlayTranslatedFill = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
     val overlayTranslatedBorder = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.65f)
-    val overlaySelectedFill = MaterialTheme.colorScheme.primary.copy(alpha = 0.30f)
-    val overlaySelectedBorder = MaterialTheme.colorScheme.primary
+    val overlaySelectedFill = if (highlightAsSpeaking) {
+        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.34f)
+    } else {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.30f)
+    }
+    val overlaySelectedBorder = if (highlightAsSpeaking) {
+        MaterialTheme.colorScheme.tertiary
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
 
     LaunchedEffect(isCurrentPage, imagePath) {
         if (!isCurrentPage) {

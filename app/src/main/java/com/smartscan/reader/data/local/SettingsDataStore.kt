@@ -3,9 +3,11 @@ package com.smartscan.reader.data.local
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.smartscan.reader.domain.scanner.PageFilter
@@ -50,7 +52,12 @@ data class AppSettings(
     val defaultPageFilter: PageFilter = PageFilter.ORIGINAL,
     val ttsSpeed: Float = SettingsDataStore.DEFAULT_TTS_SPEED,
     val ttsAccent: TtsAccent = TtsAccent.US,
-    val readerFontSizeSp: Float = SettingsDataStore.DEFAULT_READER_FONT_SIZE_SP
+    val preferredTtsEngine: String = "",
+    val readerFontSizeSp: Float = SettingsDataStore.DEFAULT_READER_FONT_SIZE_SP,
+    val autoNameAfterScan: Boolean = true,
+    val autoCheckUpdates: Boolean = true,
+    val lastUpdateCheckMs: Long = 0L,
+    val skippedUpdateVersion: String = ""
 ) {
     val hasGeminiApiKey: Boolean get() = geminiApiKey.isNotBlank()
 }
@@ -73,8 +80,13 @@ class SettingsDataStore(
                 ttsSpeed = (prefs[KEY_TTS_SPEED] ?: DEFAULT_TTS_SPEED)
                     .coerceIn(MIN_TTS_SPEED, MAX_TTS_SPEED),
                 ttsAccent = TtsAccent.fromName(prefs[KEY_TTS_ACCENT]),
+                preferredTtsEngine = prefs[KEY_PREFERRED_TTS_ENGINE].orEmpty().trim(),
                 readerFontSizeSp = (prefs[KEY_READER_FONT_SIZE_SP] ?: DEFAULT_READER_FONT_SIZE_SP)
-                    .coerceIn(MIN_READER_FONT_SIZE_SP, MAX_READER_FONT_SIZE_SP)
+                    .coerceIn(MIN_READER_FONT_SIZE_SP, MAX_READER_FONT_SIZE_SP),
+                autoNameAfterScan = prefs[KEY_AUTO_NAME_AFTER_SCAN] ?: true,
+                autoCheckUpdates = prefs[KEY_AUTO_CHECK_UPDATES] ?: true,
+                lastUpdateCheckMs = prefs[KEY_LAST_UPDATE_CHECK_MS] ?: 0L,
+                skippedUpdateVersion = prefs[KEY_SKIPPED_UPDATE_VERSION].orEmpty().trim()
             )
         }
 
@@ -116,6 +128,36 @@ class SettingsDataStore(
         }
     }
 
+    suspend fun setPreferredTtsEngine(enginePackage: String) {
+        dataStore.edit { prefs ->
+            prefs[KEY_PREFERRED_TTS_ENGINE] = enginePackage.trim()
+        }
+    }
+
+    suspend fun setAutoNameAfterScan(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_AUTO_NAME_AFTER_SCAN] = enabled
+        }
+    }
+
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_AUTO_CHECK_UPDATES] = enabled
+        }
+    }
+
+    suspend fun setLastUpdateCheckMs(timestampMs: Long) {
+        dataStore.edit { prefs ->
+            prefs[KEY_LAST_UPDATE_CHECK_MS] = timestampMs
+        }
+    }
+
+    suspend fun setSkippedUpdateVersion(versionTag: String) {
+        dataStore.edit { prefs ->
+            prefs[KEY_SKIPPED_UPDATE_VERSION] = versionTag.trim()
+        }
+    }
+
     suspend fun setReaderFontSizeSp(sizeSp: Float) {
         dataStore.edit { prefs ->
             prefs[KEY_READER_FONT_SIZE_SP] = sizeSp.coerceIn(
@@ -126,18 +168,19 @@ class SettingsDataStore(
     }
 
     companion object {
-        const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
         const val DEFAULT_TTS_SPEED = 1.0f
         const val MIN_TTS_SPEED = 0.6f
         const val MAX_TTS_SPEED = 1.5f
         const val DEFAULT_READER_FONT_SIZE_SP = 17f
         const val MIN_READER_FONT_SIZE_SP = 13f
         const val MAX_READER_FONT_SIZE_SP = 26f
+        const val AUTO_UPDATE_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
 
         val PRESET_GEMINI_MODELS = listOf(
-            "gemini-2.5-flash",
-            "gemini-2.5-pro",
-            "gemini-2.0-flash"
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-3.1-pro-preview"
         )
 
         val PRESET_TTS_SPEEDS = listOf(0.6f, 0.75f, 1.0f, 1.25f)
@@ -148,7 +191,12 @@ class SettingsDataStore(
         private val KEY_DEFAULT_PAGE_FILTER = stringPreferencesKey("default_page_filter")
         private val KEY_TTS_SPEED = floatPreferencesKey("tts_speed")
         private val KEY_TTS_ACCENT = stringPreferencesKey("tts_accent")
+        private val KEY_PREFERRED_TTS_ENGINE = stringPreferencesKey("preferred_tts_engine")
         private val KEY_READER_FONT_SIZE_SP = floatPreferencesKey("reader_font_size_sp")
+        private val KEY_AUTO_NAME_AFTER_SCAN = booleanPreferencesKey("auto_name_after_scan")
+        private val KEY_AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        private val KEY_LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
+        private val KEY_SKIPPED_UPDATE_VERSION = stringPreferencesKey("skipped_update_version")
 
         fun sanitizeModelName(raw: String?): String {
             val cleaned = raw?.trim()?.removePrefix("models/")?.trim().orEmpty()

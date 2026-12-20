@@ -96,10 +96,38 @@ private data class GeminiResponsePart(
 )
 
 @Serializable
-private data class GeminiModelInfoResponse(
+data class GeminiModelInfo(
+    val id: String,
+    val displayName: String,
+    val description: String = "",
+    val inputTokenLimit: Int? = null,
+    val supportedMethods: List<String> = emptyList()
+)
+
+@Serializable
+data class ApiKeyVerificationResult(
+    val requestedModel: String,
+    val requestedModelAvailable: Boolean,
+    val resolvedModel: String,
+    val resolvedModelDisplayName: String,
+    val availableModels: List<GeminiModelInfo>,
+    val autoSwitched: Boolean
+)
+
+@Serializable
+private data class GeminiModelsListResponse(
+    val models: List<GeminiModelListItem> = emptyList(),
+    val nextPageToken: String? = null,
+    val error: GeminiApiError? = null
+)
+
+@Serializable
+private data class GeminiModelListItem(
     val name: String? = null,
     val displayName: String? = null,
-    val error: GeminiApiError? = null
+    val description: String? = null,
+    val inputTokenLimit: Int? = null,
+    val supportedGenerationMethods: List<String> = emptyList()
 )
 
 @Serializable
@@ -116,10 +144,14 @@ interface GeminiOcrApi {
         jpegBytes: ByteArray
     ): Result<List<GeminiParagraphDto>>
 
+    suspend fun listAvailableModels(
+        apiKey: String
+    ): Result<List<GeminiModelInfo>>
+
     suspend fun verifyApiKey(
         apiKey: String,
-        model: String
-    ): Result<String>
+        preferredModel: String
+    ): Result<ApiKeyVerificationResult>
 }
 
 interface GeminiTranslationApi {
@@ -335,43 +367,103 @@ class GeminiClient(
         }
     }
 
+    override suspend fun listAvailableModels(
+        apiKey: String
+    ): Result<List<GeminiModelInfo>> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Vui lòng nhập Gemini API Key trước khi tải danh sách model.")
+            )
+        }
+
+        runCatching {
+            val collected = mutableListOf<GeminiModelListItem>()
+            var pageToken: String? = null
+            var pages = 0
+            do {
+                val url = buildString {
+                    append(baseUrl.trimEnd('/'))
+                    append("/models?pageSize=200")
+                    if (!pageToken.isNullOrBlank()) {
+                        append("&pageToken=")
+                        append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
+                    }
+                }
+                val request = Request.Builder()
+                    .url(url)
+                    .header("x-goog-api-key", cleanKey)
+                    .get()
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    val responseBody = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw GeminiRequestException(
+                            code = response.code,
+                            message = mapHttpErrorMessage(response.code, "models", parseErrorDetail(responseBody))
+                        )
+                    }
+                    val parsed = json.decodeFromString<GeminiModelsListResponse>(responseBody)
+                    if (parsed.error != null) {
+                        throw GeminiRequestException(
+                            code = parsed.error.code ?: 500,
+                            message = parsed.error.message ?: "Lỗi phản hồi danh sách model từ Gemini."
+                        )
+                    }
+                    collected.addAll(parsed.models)
+                    pageToken = parsed.nextPageToken?.takeIf { it.isNotBlank() }
+                }
+                pages++
+            } while (pageToken != null && pages < 3)
+
+            filterAndSortModels(collected)
+        }.recoverCatching { err ->
+            throw when (err) {
+                is GeminiRequestException -> err
+                is IOException -> IOException("Không thể kết nối mạng để tải danh sách model Gemini.", err)
+                else -> err
+            }
+        }
+    }
+
     override suspend fun verifyApiKey(
         apiKey: String,
-        model: String
-    ): Result<String> = withContext(Dispatchers.IO) {
+        preferredModel: String
+    ): Result<ApiKeyVerificationResult> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
             return@withContext Result.failure(
                 IllegalArgumentException("Vui lòng nhập Gemini API Key trước khi kiểm tra.")
             )
         }
-        val cleanModel = SettingsDataStore.sanitizeModelName(model)
-        val url = "${baseUrl.trimEnd('/')}/models/$cleanModel"
-        val request = Request.Builder()
-            .url(url)
-            .header("x-goog-api-key", cleanKey)
-            .get()
-            .build()
-
-        runCatching {
-            httpClient.newCall(request).execute().use { response ->
-                val responseBody = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw GeminiRequestException(
-                        code = response.code,
-                        message = mapHttpErrorMessage(response.code, cleanModel, parseErrorDetail(responseBody))
-                    )
-                }
-                val info = runCatching {
-                    json.decodeFromString<GeminiModelInfoResponse>(responseBody)
-                }.getOrNull()
-                info?.displayName?.takeIf { it.isNotBlank() } ?: cleanModel
+        val cleanPreferred = SettingsDataStore.sanitizeModelName(preferredModel)
+        listAvailableModels(cleanKey).mapCatching { models ->
+            if (models.isEmpty()) {
+                throw IllegalStateException(
+                    "API Key hợp lệ nhưng chưa có model Gemini nào hỗ trợ generateContent."
+                )
             }
-        }.recoverCatching { err ->
-            throw when (err) {
-                is GeminiRequestException -> err
-                is IOException -> IOException("Không thể kết nối mạng để kiểm tra API Key.", err)
-                else -> err
+            val requestedMatch = models.firstOrNull { it.id == cleanPreferred }
+            if (requestedMatch != null) {
+                ApiKeyVerificationResult(
+                    requestedModel = cleanPreferred,
+                    requestedModelAvailable = true,
+                    resolvedModel = requestedMatch.id,
+                    resolvedModelDisplayName = requestedMatch.displayName,
+                    availableModels = models,
+                    autoSwitched = false
+                )
+            } else {
+                val fallback = pickBestFlashModel(models) ?: models.first()
+                ApiKeyVerificationResult(
+                    requestedModel = cleanPreferred,
+                    requestedModelAvailable = false,
+                    resolvedModel = fallback.id,
+                    resolvedModelDisplayName = fallback.displayName,
+                    availableModels = models,
+                    autoSwitched = true
+                )
             }
         }
     }
@@ -646,12 +738,100 @@ Rules:
             )
         }
 
+        private val EXCLUDED_MODEL_KEYWORDS = listOf(
+            "embedding", "aqa", "imagen", "veo", "tts", "audio",
+            "robotics", "computer-use", "deep-research", "nano-banana",
+            "learnlm", "gemma", "medgemma"
+        )
+        private val MODEL_VERSION_REGEX = Regex("""^gemini-(\d+)(?:\.(\d+))?""")
+
+        internal fun parseModelsListResponse(
+            responseBody: String,
+            json: Json = defaultJson()
+        ): List<GeminiModelInfo> {
+            val parsed = json.decodeFromString<GeminiModelsListResponse>(responseBody)
+            if (parsed.error != null) {
+                throw GeminiRequestException(
+                    code = parsed.error.code ?: 500,
+                    message = parsed.error.message ?: "Lỗi phản hồi danh sách model từ Gemini."
+                )
+            }
+            return filterAndSortModels(parsed.models)
+        }
+
+        private fun filterAndSortModels(items: List<GeminiModelListItem>): List<GeminiModelInfo> {
+            return items.mapNotNull { item ->
+                val rawName = item.name?.trim().orEmpty()
+                val id = rawName.removePrefix("models/").trim()
+                val lowerId = id.lowercase()
+                val supportsGenerate = item.supportedGenerationMethods.any {
+                    it.equals("generateContent", ignoreCase = true)
+                }
+                if (!supportsGenerate || !lowerId.startsWith("gemini-")) return@mapNotNull null
+                if (EXCLUDED_MODEL_KEYWORDS.any { keyword -> lowerId.contains(keyword) }) return@mapNotNull null
+
+                GeminiModelInfo(
+                    id = id,
+                    displayName = item.displayName?.trim()?.takeIf { it.isNotBlank() } ?: id,
+                    description = item.description?.trim().orEmpty(),
+                    inputTokenLimit = item.inputTokenLimit,
+                    supportedMethods = item.supportedGenerationMethods
+                )
+            }
+                .distinctBy { it.id }
+                .sortedWith(
+                    compareByDescending<GeminiModelInfo> { modelVersionScore(it.id) }
+                        .thenByDescending { modelTierScore(it.id) }
+                        .thenByDescending { modelStabilityScore(it.id) }
+                        .thenBy { it.id }
+                )
+        }
+
+        internal fun pickBestFlashModel(models: List<GeminiModelInfo>): GeminiModelInfo? {
+            return models.firstOrNull {
+                val lower = it.id.lowercase()
+                lower.contains("flash") && !lower.contains("lite") && !lower.contains("image") && !lower.contains("live")
+            } ?: models.firstOrNull {
+                val lower = it.id.lowercase()
+                lower.contains("flash") && !lower.contains("image") && !lower.contains("live")
+            } ?: models.firstOrNull()
+        }
+
+        private fun modelVersionScore(id: String): Int {
+            val match = MODEL_VERSION_REGEX.find(id.lowercase()) ?: return 0
+            val major = match.groupValues[1].toIntOrNull() ?: 0
+            val minor = match.groupValues[2].takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 0
+            return major * 100 + minor
+        }
+
+        private fun modelTierScore(id: String): Int {
+            val lower = id.lowercase()
+            return when {
+                lower.contains("image") || lower.contains("live") -> 0
+                lower.contains("flash") && !lower.contains("lite") -> 4
+                lower.contains("pro") -> 3
+                lower.contains("flash-lite") || lower.contains("lite") -> 2
+                else -> 1
+            }
+        }
+
+        private fun modelStabilityScore(id: String): Int {
+            val lower = id.lowercase()
+            return when {
+                lower.contains("exp") || lower.contains("thinking") -> 0
+                lower.contains("preview") && lower.contains("-0") -> 1
+                lower.contains("preview") -> 2
+                lower.contains("latest") -> 3
+                else -> 4
+            }
+        }
+
         internal fun mapHttpErrorMessage(code: Int, model: String, detail: String?): String {
             val hint = detail?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
             return when (code) {
                 400 -> "Yêu cầu hoặc API Key không hợp lệ$hint"
                 401, 403 -> "Gemini API Key không đúng hoặc không có quyền truy cập model $model."
-                404 -> "Không tìm thấy model \"$model\". Hãy kiểm tra lại tên model trong Cài đặt."
+                404 -> "Model \"$model\" không tồn tại hoặc đã ngừng hỗ trợ (404). Hãy vào Cài đặt → bấm \"Tải danh sách Model\" để chọn model mới nhất."
                 429 -> "Đã vượt giới hạn lượt gọi Gemini (429). Vui lòng chờ ít phút hoặc dùng chế độ Offline."
                 in 500..599 -> "Máy chủ Gemini đang tạm bận ($code). Vui lòng thử lại sau."
                 else -> "Lỗi gọi Gemini API ($code)$hint"

@@ -1,9 +1,39 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
 }
+
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+fun readSigningProperty(name: String): String? {
+    return System.getenv(name)?.takeIf { it.isNotBlank() }
+        ?: localProperties.getProperty(name)?.takeIf { it.isNotBlank() }
+}
+
+val releaseStoreFilePath = readSigningProperty("SMARTSCAN_RELEASE_STORE_FILE")
+val releaseStorePassword = readSigningProperty("SMARTSCAN_RELEASE_STORE_PASSWORD")
+val releaseKeyAlias = readSigningProperty("SMARTSCAN_RELEASE_KEY_ALIAS")
+val releaseKeyPassword = readSigningProperty("SMARTSCAN_RELEASE_KEY_PASSWORD")
+
+val releaseStoreFile = releaseStoreFilePath?.let { rawPath ->
+    val direct = File(rawPath)
+    if (direct.isAbsolute) direct else rootProject.file(rawPath)
+}?.takeIf { it.exists() && it.isFile }
+
+val hasReleaseSigning = releaseStoreFile != null &&
+    releaseStorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
 
 android {
     namespace = "com.smartscan.reader"
@@ -13,16 +43,39 @@ android {
         applicationId = "com.smartscan.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.0.0"
+        versionCode = 6
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

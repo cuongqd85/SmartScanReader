@@ -12,10 +12,12 @@ import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.ScanResultData
+import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.ui.common.FormatUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.io.File
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -41,7 +43,7 @@ data class LibraryUiState(
 )
 
 sealed interface LibraryEvent {
-    data class OpenDocument(val documentId: String) : LibraryEvent
+    data class OpenDocument(val documentId: String, val autoTitled: Boolean = false) : LibraryEvent
     data class ShowMessage(val message: String) : LibraryEvent
 }
 
@@ -49,7 +51,8 @@ class LibraryViewModel(
     private val repository: DocumentRepository,
     private val pdfImportHelper: PdfImportHelper,
     private val settingsDataStore: SettingsDataStore? = null,
-    private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator()
+    private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator(),
+    private val smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator()
 ) : ViewModel() {
 
     private val searchQuery = MutableStateFlow("")
@@ -117,9 +120,11 @@ class LibraryViewModel(
         if (busyMessage.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang lưu tài liệu..."
+            val settings = settingsDataStore?.getSettings()
             val targetFilter = initialFilter
-                ?: settingsDataStore?.getSettings()?.defaultPageFilter
+                ?: settings?.defaultPageFilter
                 ?: PageFilter.ORIGINAL
+            val autoNameEnabled = settings?.autoNameAfterScan ?: true
             val targetFolder = selectedFolder.value
                 ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
                 .orEmpty()
@@ -138,11 +143,33 @@ class LibraryViewModel(
                     busyMessage.value = "Đang lưu trang $current/$total..."
                 }
             )
-            busyMessage.value = null
             result.onSuccess { doc ->
-                _events.emit(LibraryEvent.ShowMessage("Đã lưu \"${doc.title}\" (${doc.pageCount} trang)"))
-                _events.emit(LibraryEvent.OpenDocument(doc.id))
+                var finalDoc = doc
+                var usedSmartTitle = false
+                if (autoNameEnabled && doc.coverImagePath.isNotBlank()) {
+                    busyMessage.value = "Đang đọc tiêu đề trang 1..."
+                    val smartResult = smartTitleGenerator.generateTitleFromImage(
+                        firstPageFile = File(doc.coverImagePath),
+                        timestampMillis = doc.createdAt
+                    )
+                    if (smartResult.usedDetectedHeading && smartResult.title != doc.title) {
+                        val renamed = repository.renameDocument(doc.id, smartResult.title)
+                        if (renamed.isSuccess) {
+                            finalDoc = doc.copy(title = smartResult.title)
+                            usedSmartTitle = true
+                        }
+                    }
+                }
+                busyMessage.value = null
+                val savedMsg = if (usedSmartTitle) {
+                    "Đã tự đặt tên: \"${finalDoc.title}\""
+                } else {
+                    "Đã lưu \"${finalDoc.title}\" (${finalDoc.pageCount} trang)"
+                }
+                _events.emit(LibraryEvent.ShowMessage(savedMsg))
+                _events.emit(LibraryEvent.OpenDocument(finalDoc.id, autoTitled = usedSmartTitle))
             }.onFailure { err ->
+                busyMessage.value = null
                 _events.emit(LibraryEvent.ShowMessage("Lỗi khi lưu bản quét: ${err.message ?: "Không rõ"}"))
             }
         }
@@ -256,7 +283,8 @@ class LibraryViewModel(
             repository: DocumentRepository,
             pdfImportHelper: PdfImportHelper,
             settingsDataStore: SettingsDataStore,
-            sampleDocumentGenerator: SampleDocumentGenerator
+            sampleDocumentGenerator: SampleDocumentGenerator,
+            smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator()
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -264,7 +292,8 @@ class LibraryViewModel(
                     repository = repository,
                     pdfImportHelper = pdfImportHelper,
                     settingsDataStore = settingsDataStore,
-                    sampleDocumentGenerator = sampleDocumentGenerator
+                    sampleDocumentGenerator = sampleDocumentGenerator,
+                    smartTitleGenerator = smartTitleGenerator
                 ) as T
             }
         }

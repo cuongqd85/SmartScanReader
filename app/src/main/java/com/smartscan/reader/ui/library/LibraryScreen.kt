@@ -103,7 +103,7 @@ import java.io.File
 fun LibraryScreen(
     viewModel: LibraryViewModel,
     scannerHelper: DocumentScannerHelper,
-    onOpenDocument: (String) -> Unit
+    onOpenDocument: (documentId: String, autoTitled: Boolean) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -118,7 +118,7 @@ fun LibraryScreen(
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
             when (event) {
-                is LibraryEvent.OpenDocument -> onOpenDocument(event.documentId)
+                is LibraryEvent.OpenDocument -> onOpenDocument(event.documentId, event.autoTitled)
                 is LibraryEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
             }
         }
@@ -379,7 +379,7 @@ fun LibraryScreen(
                         items(state.documents, key = { it.id }) { doc ->
                             DocumentGridCard(
                                 document = doc,
-                                onClick = { onOpenDocument(doc.id) },
+                                onClick = { onOpenDocument(doc.id, false) },
                                 onRename = { renameTarget = doc },
                                 onMoveFolder = { folderTarget = doc },
                                 onShare = { shareDocument(doc) },
@@ -403,7 +403,7 @@ fun LibraryScreen(
                         items(state.documents, key = { it.id }) { doc ->
                             DocumentListCard(
                                 document = doc,
-                                onClick = { onOpenDocument(doc.id) },
+                                onClick = { onOpenDocument(doc.id, false) },
                                 onRename = { renameTarget = doc },
                                 onMoveFolder = { folderTarget = doc },
                                 onShare = { shareDocument(doc) },
