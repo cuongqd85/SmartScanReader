@@ -1,83 +1,793 @@
 package com.smartscan.reader.ui.vocab
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Style
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.smartscan.reader.data.local.entity.VocabEntity
+import com.smartscan.reader.ui.common.ConfirmDeleteDialog
+import com.smartscan.reader.ui.common.ShareHelper
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VocabScreen() {
+fun VocabScreen(
+    viewModel: VocabViewModel
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var showAddDialog by remember { mutableStateOf(false) }
+    var vocabToDelete by remember { mutableStateOf<VocabEntity?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose { viewModel.stopTts() }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is VocabEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is VocabEvent.ShareCsvFile -> {
+                    ShareHelper.shareCsv(context, event.filePath, "SmartScan Reader Vocab")
+                        .onFailure { err ->
+                            snackbarHostState.showSnackbar(err.message ?: "Không thể chia sẻ file CSV.")
+                        }
+                }
+            }
+        }
+    }
+
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             LargeTopAppBar(
-                title = { Text("Sổ tay từ vựng") },
+                title = {
+                    Column {
+                        Text("Sổ tay từ vựng")
+                        if (state.allItems.isNotEmpty()) {
+                            Text(
+                                text = "${state.allItems.size} từ • ${state.dueCount} từ cần ôn",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = { viewModel.exportCsv() },
+                        enabled = state.allItems.isNotEmpty()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FileDownload,
+                            contentDescription = "Xuất CSV / Anki"
+                        )
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 )
             )
+        },
+        floatingActionButton = {
+            if (state.activeTab == VocabTab.LIST) {
+                FloatingActionButton(onClick = { showAddDialog = true }) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Thêm từ vựng")
+                }
+            }
         }
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 24.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                )
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(28.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Style,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(52.dp)
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Text(
-                        text = "Sẵn sàng cho Đợt 3",
-                        style = MaterialTheme.typography.titleLarge
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Tại đây bạn sẽ lưu từ vựng kèm câu ví dụ từ tài liệu đã quét, ôn tập bằng Flashcard 2 mặt, nghe phát âm TTS và xuất file CSV / Anki.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
+                VocabTab.entries.forEachIndexed { index, tab ->
+                    SegmentedButton(
+                        selected = state.activeTab == tab,
+                        onClick = { viewModel.selectTab(tab) },
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = index,
+                            count = VocabTab.entries.size
+                        )
+                    ) {
+                        Text(
+                            text = if (tab == VocabTab.FLASHCARD && state.dueCount > 0) {
+                                "${tab.label} (${state.dueCount})"
+                            } else {
+                                tab.label
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (state.allItems.isEmpty()) {
+                EmptyVocabState(onAddClick = { showAddDialog = true })
+            } else {
+                when (state.activeTab) {
+                    VocabTab.LIST -> {
+                        VocabListTab(
+                            items = state.filteredItems,
+                            searchQuery = state.searchQuery,
+                            onSearchChange = viewModel::setSearchQuery,
+                            onSpeak = viewModel::speak,
+                            onDeleteRequest = { vocabToDelete = it }
+                        )
+                    }
+
+                    VocabTab.FLASHCARD -> {
+                        FlashcardReviewTab(
+                            state = state,
+                            onSelectFilter = viewModel::setFlashcardFilter,
+                            onSpeak = viewModel::speak,
+                            onAnswer = viewModel::answerFlashcard,
+                            onRestart = viewModel::resetReviewSession
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddDialog) {
+        AddVocabDialog(
+            onConfirm = { word, meaning, ipa, sentence ->
+                showAddDialog = false
+                viewModel.addManualWord(word, meaning, ipa, sentence)
+            },
+            onDismiss = { showAddDialog = false }
+        )
+    }
+
+    vocabToDelete?.let { target ->
+        ConfirmDeleteDialog(
+            title = "Xóa từ \"${target.word}\"?",
+            message = "Từ này sẽ bị xóa khỏi Sổ tay từ vựng của bạn.",
+            onConfirm = {
+                vocabToDelete = null
+                viewModel.deleteWord(target)
+            },
+            onDismiss = { vocabToDelete = null }
+        )
+    }
+}
+
+@Composable
+private fun EmptyVocabState(onAddClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Style,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(52.dp)
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = "Chưa có từ vựng nào",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Khi đọc tài liệu trong Reader, hãy chạm vào một câu và chọn từ để lưu kèm ngữ cảnh — hoặc thêm từ mới ngay tại đây.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(18.dp))
+                Button(onClick = onAddClick) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Thêm từ đầu tiên")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VocabListTab(
+    items: List<VocabEntity>,
+    searchQuery: String,
+    onSearchChange: (String) -> Unit,
+    onSpeak: (String) -> Unit,
+    onDeleteRequest: (VocabEntity) -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = onSearchChange,
+            placeholder = { Text("Tìm từ, nghĩa hoặc câu ví dụ...") },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            trailingIcon = {
+                if (searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onSearchChange("") }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Xóa tìm kiếm")
+                    }
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+        )
+
+        if (items.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Không tìm thấy từ vựng khớp với \"$searchQuery\"",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 92.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(items = items, key = { it.id }) { item ->
+                    VocabItemCard(
+                        item = item,
+                        onSpeakWord = { onSpeak(item.word) },
+                        onSpeakSentence = {
+                            if (item.contextSentence.isNotBlank()) onSpeak(item.contextSentence)
+                        },
+                        onDelete = { onDeleteRequest(item) }
                     )
                 }
             }
         }
     }
+}
+
+@Composable
+private fun VocabItemCard(
+    item: VocabEntity,
+    onSpeakWord: () -> Unit,
+    onSpeakSentence: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.word,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (item.ipa.isNotBlank()) {
+                        Text(
+                            text = item.ipa,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            text = "Ôn ${item.reviewCount}×",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    IconButton(onClick = onSpeakWord, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = "Nghe phát âm ${item.word}",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Xóa từ",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = item.meaning,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            if (item.contextSentence.isNotBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onSpeakSentence)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "\"${item.contextSentence}\"",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Serif,
+                                fontStyle = FontStyle.Italic
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = "Nghe câu ví dụ",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FlashcardReviewTab(
+    state: VocabUiState,
+    onSelectFilter: (FlashcardFilter) -> Unit,
+    onSpeak: (String) -> Unit,
+    onAnswer: (VocabEntity, Boolean) -> Unit,
+    onRestart: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlashcardFilter.entries.forEach { filter ->
+                    FilterChip(
+                        selected = state.flashcardFilter == filter,
+                        onClick = { onSelectFilter(filter) },
+                        label = {
+                            Text(
+                                text = when (filter) {
+                                    FlashcardFilter.DUE -> "${filter.label} (${state.dueCount})"
+                                    FlashcardFilter.ALL -> "${filter.label} (${state.allItems.size})"
+                                }
+                            )
+                        }
+                    )
+                }
+            }
+            if (state.reviewQueue.isNotEmpty()) {
+                Text(
+                    text = "Còn ${state.reviewQueue.size} thẻ",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        val currentCard = state.reviewQueue.firstOrNull()
+        if (currentCard == null) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(56.dp)
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text(
+                            text = if (state.reviewedInSession > 0) {
+                                "Tuyệt vời! Đã hoàn thành phiên ôn"
+                            } else {
+                                "Không còn từ nào đến hạn hôm nay"
+                            },
+                            style = MaterialTheme.typography.titleLarge,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = if (state.reviewedInSession > 0) {
+                                "Bạn đã ôn ${state.reviewedInSession} thẻ (nhớ ${state.rememberedInSession} thẻ)."
+                            } else {
+                                "Chuyển sang \"Tất cả\" nếu bạn muốn ôn thêm toàn bộ sổ tay từ vựng."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(18.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (state.flashcardFilter == FlashcardFilter.DUE && state.allItems.isNotEmpty()) {
+                                Button(onClick = { onSelectFilter(FlashcardFilter.ALL) }) {
+                                    Text("Ôn tất cả (${state.allItems.size})")
+                                }
+                            } else {
+                                FilledTonalButton(onClick = onRestart) {
+                                    Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Ôn lại từ đầu")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            var isFlipped by remember(currentCard.id) { mutableStateOf(false) }
+            val rotation by animateFloatAsState(
+                targetValue = if (isFlipped) 180f else 0f,
+                animationSpec = tween(durationMillis = 360),
+                label = "flashcard_flip"
+            )
+            val showBack = rotation > 90f
+
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = if (showBack) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    }
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        rotationY = rotation
+                        cameraDistance = 14f * density
+                    }
+                    .clickable { isFlipped = !isFlipped }
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            if (showBack) rotationY = 180f
+                        }
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (!showBack) {
+                        // Mặt trước: Từ + Câu ví dụ
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = "MẶT TRƯỚC",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = currentCard.word,
+                                style = MaterialTheme.typography.headlineLarge,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            FilledTonalButton(onClick = { onSpeak(currentCard.word) }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Nghe phát âm")
+                            }
+                            if (currentCard.contextSentence.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(22.dp))
+                                HorizontalDivider(modifier = Modifier.fillMaxWidth(0.5f))
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Text(
+                                    text = "\"${currentCard.contextSentence}\"",
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontFamily = FontFamily.Serif,
+                                        fontStyle = FontStyle.Italic
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(24.dp))
+                            Text(
+                                text = "Chạm vào thẻ để lật xem nghĩa",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        // Mặt sau: Nghĩa + IPA + Câu ví dụ
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = "MẶT SAU",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f)
+                            )
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Text(
+                                text = currentCard.word,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            if (currentCard.ipa.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = currentCard.ipa,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = currentCard.meaning,
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                textAlign = TextAlign.Center
+                            )
+                            if (currentCard.contextSentence.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(18.dp))
+                                Text(
+                                    text = "\"${currentCard.contextSentence}\"",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontFamily = FontFamily.Serif,
+                                        fontStyle = FontStyle.Italic
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(14.dp))
+                            OutlinedButton(onClick = { onSpeak(currentCard.word) }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Nghe lại")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { onAnswer(currentCard, false) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Ôn lại")
+                }
+                Button(
+                    onClick = { onAnswer(currentCard, true) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Nhớ rồi")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddVocabDialog(
+    onConfirm: (word: String, meaning: String, ipa: String, contextSentence: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var word by remember { mutableStateOf("") }
+    var meaning by remember { mutableStateOf("") }
+    var ipa by remember { mutableStateOf("") }
+    var sentence by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Thêm từ vựng mới") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = word,
+                    onValueChange = { word = it },
+                    label = { Text("Từ / cụm từ tiếng Anh *") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = meaning,
+                    onValueChange = { meaning = it },
+                    label = { Text("Nghĩa tiếng Việt *") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = ipa,
+                    onValueChange = { ipa = it },
+                    label = { Text("Phiên âm IPA (tùy chọn)") },
+                    placeholder = { Text("/ɪɡˈzæm.pəl/") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = sentence,
+                    onValueChange = { sentence = it },
+                    label = { Text("Câu ví dụ (tùy chọn)") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(word, meaning, ipa, sentence) },
+                enabled = word.isNotBlank() && meaning.isNotBlank()
+            ) {
+                Text("Lưu từ")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Hủy")
+            }
+        }
+    )
 }

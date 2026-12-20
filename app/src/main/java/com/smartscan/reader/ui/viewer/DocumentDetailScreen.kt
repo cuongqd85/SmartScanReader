@@ -71,6 +71,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -133,6 +134,12 @@ fun DocumentDetailScreen(
     var showFolderDialog by remember { mutableStateOf(false) }
     var showDeleteDocDialog by remember { mutableStateOf(false) }
     var pageToDelete by remember { mutableStateOf<PageEntity?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            viewModel.stopTts()
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
@@ -402,6 +409,8 @@ fun DocumentDetailScreen(
                             defaultOcrMode = state.settings.defaultOcrMode,
                             hasGeminiApiKey = state.settings.hasGeminiApiKey,
                             isOcrBusy = state.ocrProgress != null || state.busyMessage != null,
+                            ttsState = state.ttsState,
+                            learningState = state.learningState,
                             onPreviousPage = {
                                 if (safeCurrentIndex > 0) {
                                     scope.launch { pagerState.animateScrollToPage(safeCurrentIndex - 1) }
@@ -417,6 +426,29 @@ fun DocumentDetailScreen(
                             onRunAllPagesOcr = { mode -> viewModel.runOcrForAllPages(mode) },
                             onEditParagraph = { paragraphId, newText ->
                                 viewModel.updateParagraphText(paragraphId, newText)
+                            },
+                            onToggleBilingualMode = { viewModel.toggleBilingualMode() },
+                            onTranslateParagraph = { paragraphId, text ->
+                                viewModel.translateParagraph(paragraphId, text)
+                            },
+                            onTranslatePage = { viewModel.translateCurrentPage() },
+                            onOpenSentenceSheet = { sentence, paragraph ->
+                                viewModel.openSentenceSheet(sentence, paragraph)
+                            },
+                            onDismissSentenceSheet = { viewModel.dismissSentenceSheet() },
+                            onRetrySentenceTranslation = { viewModel.translateSelectedSentence(forceRefresh = true) },
+                            onExplainSentence = { viewModel.explainSelectedSentence(forceRefresh = false) },
+                            onLookupWord = { word -> viewModel.lookupWordInSelectedSentence(word) },
+                            onClearWordLookup = { viewModel.clearWordLookup() },
+                            onSpeakSentence = { sentence, paragraphId, slow ->
+                                viewModel.speakSentence(sentence, paragraphId, slow)
+                            },
+                            onToggleSpeakParagraph = { item -> viewModel.toggleSpeakParagraph(item) },
+                            onSpeakWord = { word -> viewModel.speakWord(word) },
+                            onStopTts = { viewModel.stopTts() },
+                            onSelectTtsAccent = { accent -> viewModel.setTtsAccent(accent) },
+                            onSaveVocab = { word, meaning, ipa, contextSentence ->
+                                viewModel.saveVocabWord(word, meaning, ipa, contextSentence)
                             },
                             onNotify = { viewModel.notifyMessage(it) },
                             modifier = Modifier.weight(1f)

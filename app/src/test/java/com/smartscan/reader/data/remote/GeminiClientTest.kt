@@ -124,4 +124,56 @@ class GeminiClientTest {
         val blankKeyResult = okClient.extractParagraphsFromImage("   ", "gemini-2.5-flash", byteArrayOf(1))
         assertTrue(blankKeyResult.isFailure)
     }
+
+    @Test
+    fun parseExplainAndTranslationAndWordLookupResponses() {
+        val explainJson = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [
+                    { "thought": true, "text": "analyzing grammar..." },
+                    {
+                      "text": "```json\n{\"translation\":\"Mặc dù trời mưa, họ vẫn tiếp tục đi bộ.\",\"grammar_notes\":\"Cấu trúc nhượng bộ Although + S + V.\",\"key_vocabulary\":[{\"word\":\"continue\",\"part_of_speech\":\"v\",\"ipa\":\"/kənˈtɪn.juː/\",\"meaning\":\"tiếp tục\"},{\"word\":\"\",\"meaning\":\"ignore me\"}]}\n```"
+                    }
+                  ]
+                }
+              }]
+            }
+        """.trimIndent()
+
+        val explanation = GeminiClient.parseExplainResponse(explainJson)
+        assertEquals("Mặc dù trời mưa, họ vẫn tiếp tục đi bộ.", explanation.translation)
+        assertTrue(explanation.grammarNotes.contains("Although"))
+        assertEquals(1, explanation.keyVocabulary.size)
+        assertEquals("continue", explanation.keyVocabulary[0].word)
+        assertEquals("/kənˈtɪn.juː/", explanation.keyVocabulary[0].ipa)
+
+        val translateJson = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [{ "text": "{\"translation\":\"Đây là một bản dịch tự nhiên.\"}" }]
+                }
+              }]
+            }
+        """.trimIndent()
+        assertEquals("Đây là một bản dịch tự nhiên.", GeminiClient.parseTranslationResponse(translateJson))
+
+        val lookupJson = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [{ "text": "{\"word\":\"meticulous\",\"part_of_speech\":\"adj\",\"ipa\":\"/məˈtɪk.jə.ləs/\",\"meaning\":\"tỉ mỉ, kỹ lưỡng\",\"usage_note\":\"Dùng cho công việc cần độ chính xác cao\"}" }]
+                }
+              }]
+            }
+        """.trimIndent()
+        val lookup = GeminiClient.parseWordLookupResponse(lookupJson, fallbackWord = "meticulous")
+        assertEquals("meticulous", lookup.word)
+        assertEquals("adj", lookup.partOfSpeech)
+        assertEquals("/məˈtɪk.jə.ləs/", lookup.ipa)
+        assertEquals("tỉ mỉ, kỹ lưỡng", lookup.meaning)
+        assertTrue(lookup.usageNote.contains("chính xác"))
+    }
 }

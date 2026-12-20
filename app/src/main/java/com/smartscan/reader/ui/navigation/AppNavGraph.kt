@@ -33,6 +33,7 @@ import com.smartscan.reader.ui.settings.SettingsViewModel
 import com.smartscan.reader.ui.viewer.DocumentDetailScreen
 import com.smartscan.reader.ui.viewer.DocumentDetailViewModel
 import com.smartscan.reader.ui.vocab.VocabScreen
+import com.smartscan.reader.ui.vocab.VocabViewModel
 
 private data class TopLevelDestination(
     val route: String,
@@ -112,7 +113,15 @@ fun AppNavGraph(container: AppContainer) {
                 }
 
                 composable(Routes.VOCAB) {
-                    VocabScreen()
+                    val vm: VocabViewModel = viewModel(
+                        factory = VocabViewModel.factory(
+                            vocabRepository = container.vocabRepository,
+                            ttsManager = container.ttsManager,
+                            settingsDataStore = container.settingsDataStore,
+                            exportsDir = container.exportsCacheDir
+                        )
+                    )
+                    VocabScreen(viewModel = vm)
                 }
 
                 composable(Routes.SETTINGS) {
@@ -120,6 +129,8 @@ fun AppNavGraph(container: AppContainer) {
                         factory = SettingsViewModel.factory(
                             settingsDataStore = container.settingsDataStore,
                             documentRepository = container.documentRepository,
+                            translationRepository = container.translationRepository,
+                            offlineTranslator = container.mlKitTranslator,
                             geminiApi = container.geminiClient
                         )
                     )
@@ -139,6 +150,9 @@ fun AppNavGraph(container: AppContainer) {
                             documentId = documentId,
                             repository = container.documentRepository,
                             ocrRepository = container.ocrRepository,
+                            translationRepository = container.translationRepository,
+                            vocabRepository = container.vocabRepository,
+                            ttsManager = container.ttsManager,
                             settingsDataStore = container.settingsDataStore
                         )
                     )

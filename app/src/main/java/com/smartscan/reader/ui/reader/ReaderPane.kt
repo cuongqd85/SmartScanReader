@@ -3,9 +3,6 @@ package com.smartscan.reader.ui.reader
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -17,7 +14,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,13 +24,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
 import androidx.compose.material.icons.automirrored.rounded.NavigateNext
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.BookmarkAdd
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.GTranslate
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -42,7 +37,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -53,7 +47,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,7 +55,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.SettingsDataStore
@@ -72,6 +64,9 @@ import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.ParagraphWithSentences
+import com.smartscan.reader.domain.tts.TtsAccent
+import com.smartscan.reader.domain.tts.TtsPlaybackState
+import com.smartscan.reader.ui.viewer.ReaderLearningState
 import kotlin.math.roundToInt
 
 @Composable
@@ -84,38 +79,46 @@ fun ReaderPane(
     defaultOcrMode: OcrMode,
     hasGeminiApiKey: Boolean,
     isOcrBusy: Boolean,
+    ttsState: TtsPlaybackState,
+    learningState: ReaderLearningState,
     onPreviousPage: () -> Unit,
     onNextPage: () -> Unit,
     onFontSizeChange: (Float) -> Unit,
     onRunPageOcr: (OcrMode) -> Unit,
     onRunAllPagesOcr: (OcrMode) -> Unit,
     onEditParagraph: (paragraphId: String, newText: String) -> Unit,
+    onToggleBilingualMode: () -> Unit,
+    onTranslateParagraph: (paragraphId: String, text: String) -> Unit,
+    onTranslatePage: () -> Unit,
+    onOpenSentenceSheet: (SentenceEntity, ParagraphWithSentences) -> Unit,
+    onDismissSentenceSheet: () -> Unit,
+    onRetrySentenceTranslation: () -> Unit,
+    onExplainSentence: () -> Unit,
+    onLookupWord: (String) -> Unit,
+    onClearWordLookup: () -> Unit,
+    onSpeakSentence: (SentenceEntity, String, Boolean) -> Unit,
+    onToggleSpeakParagraph: (ParagraphWithSentences) -> Unit,
+    onSpeakWord: (String) -> Unit,
+    onStopTts: () -> Unit,
+    onSelectTtsAccent: (TtsAccent) -> Unit,
+    onSaveVocab: (word: String, meaning: String, ipa: String, contextSentence: String) -> Unit,
     onNotify: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var selectedSentence by remember(page.id) { mutableStateOf<SentenceEntity?>(null) }
     var editingTarget by remember { mutableStateOf<Pair<Int, ParagraphWithSentences>?>(null) }
     var selectedModeForRun by remember(defaultOcrMode) { mutableStateOf(defaultOcrMode) }
     var ocrMenuExpanded by remember { mutableStateOf(false) }
 
-    // Nếu câu đang chọn không còn tồn tại sau khi chỉnh sửa/OCR lại thì bỏ chọn.
-    LaunchedEffect(paragraphs) {
-        val currentId = selectedSentence?.id ?: return@LaunchedEffect
-        val refreshed = paragraphs.asSequence()
-            .flatMap { it.sentences.asSequence() }
-            .firstOrNull { it.id == currentId }
-        selectedSentence = refreshed
-    }
-
     val fullPageText = remember(paragraphs) { OcrRepository.buildPageText(paragraphs) }
+    val activeSheet = learningState.sentenceSheet
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
     ) {
-        // Thanh điều khiển Reader: chuyển trang, cỡ chữ A-/A+, copy trang, chạy lại OCR
+        // Thanh điều khiển Reader: chuyển trang, song ngữ, dịch trang, cỡ chữ, copy, OCR
         Surface(
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 1.dp,
@@ -154,7 +157,60 @@ fun ReaderPane(
                     )
                 }
 
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+
+                FilterChip(
+                    selected = learningState.bilingualMode,
+                    onClick = onToggleBilingualMode,
+                    enabled = paragraphs.isNotEmpty(),
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.GTranslate,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = { Text("Song ngữ") }
+                )
+
+                TextButton(
+                    onClick = onTranslatePage,
+                    enabled = paragraphs.isNotEmpty() && !learningState.isTranslatingPage,
+                    contentPadding = PaddingValues(horizontal = 10.dp)
+                ) {
+                    if (learningState.isTranslatingPage) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Đang dịch...")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Translate,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Dịch trang")
+                    }
+                }
+
+                if (ttsState.isSpeaking) {
+                    TextButton(
+                        onClick = onStopTts,
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Dừng đọc", color = MaterialTheme.colorScheme.tertiary)
+                    }
+                }
 
                 TextButton(
                     onClick = { onFontSizeChange(fontSizeSp - 1f) },
@@ -175,8 +231,6 @@ fun ReaderPane(
                 ) {
                     Text("A+")
                 }
-
-                Spacer(modifier = Modifier.width(4.dp))
 
                 TextButton(
                     onClick = {
@@ -286,7 +340,7 @@ fun ReaderPane(
                             start = 14.dp,
                             end = 14.dp,
                             top = 12.dp,
-                            bottom = if (selectedSentence != null) 20.dp else 32.dp
+                            bottom = 32.dp
                         ),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize()
@@ -316,7 +370,7 @@ fun ReaderPane(
                                     )
                                 }
                                 Text(
-                                    text = "Chạm vào câu để chọn & copy",
+                                    text = "Chạm câu để dịch, nghe & học từ",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -327,21 +381,33 @@ fun ReaderPane(
                             items = paragraphs,
                             key = { _, item -> item.paragraph.id }
                         ) { idx, item ->
+                            val isSpeakingThisParagraph = ttsState.isSpeaking &&
+                                ttsState.activeParagraphId == item.paragraph.id
                             ParagraphCard(
                                 paragraphIndex = idx,
                                 item = item,
                                 fontSizeSp = fontSizeSp,
-                                selectedSentenceId = selectedSentence?.id,
+                                selectedSentenceId = activeSheet?.sentence?.id,
+                                speakingSentenceId = if (ttsState.isSpeaking) ttsState.activeSentenceId else null,
+                                isSpeakingParagraph = isSpeakingThisParagraph,
+                                bilingualMode = learningState.bilingualMode,
+                                isTranslating = learningState.translatingParagraphIds.contains(item.paragraph.id),
                                 onSentenceClick = { sentence ->
-                                    selectedSentence = if (selectedSentence?.id == sentence.id) {
-                                        null
-                                    } else {
-                                        sentence
-                                    }
+                                    onOpenSentenceSheet(sentence, item)
                                 },
                                 onCopyParagraph = { text ->
                                     copyTextToClipboard(context, "Khổ ${idx + 1}", text)
                                     onNotify("Đã copy khổ ${idx + 1}")
+                                },
+                                onCopyTranslation = { viText ->
+                                    copyTextToClipboard(context, "Bản dịch khổ ${idx + 1}", viText)
+                                    onNotify("Đã copy bản dịch khổ ${idx + 1}")
+                                },
+                                onTranslateParagraph = {
+                                    onTranslateParagraph(item.paragraph.id, item.paragraph.text)
+                                },
+                                onToggleSpeakParagraph = {
+                                    onToggleSpeakParagraph(item)
                                 },
                                 onEditParagraph = { target ->
                                     editingTarget = idx to target
@@ -352,27 +418,39 @@ fun ReaderPane(
                 }
             }
         }
+    }
 
-        // Thanh hành động nhanh khi người dùng chạm vào 1 câu
-        AnimatedVisibility(
-            visible = selectedSentence != null,
-            enter = slideInVertically(initialOffsetY = { it }),
-            exit = slideOutVertically(targetOffsetY = { it })
-        ) {
-            selectedSentence?.let { sentence ->
-                SentenceQuickActionBar(
-                    sentenceText = sentence.text,
-                    onCopy = {
-                        copyTextToClipboard(context, "Câu tiếng Anh", sentence.text)
-                        onNotify("Đã copy câu đã chọn")
-                    },
-                    onPhase3Placeholder = { featureName ->
-                        onNotify("$featureName sẽ hoàn thiện ở Đợt 3")
-                    },
-                    onDismiss = { selectedSentence = null }
-                )
-            }
-        }
+    if (activeSheet != null) {
+        SentenceActionSheet(
+            sheetState = activeSheet,
+            ttsState = ttsState,
+            savedWordsLower = learningState.savedWordsLower,
+            hasGeminiApiKey = hasGeminiApiKey,
+            onDismiss = onDismissSentenceSheet,
+            onCopyOriginal = { text ->
+                copyTextToClipboard(context, "Câu tiếng Anh", text)
+                onNotify("Đã copy câu tiếng Anh")
+            },
+            onCopyTranslation = { vi ->
+                copyTextToClipboard(context, "Bản dịch tiếng Việt", vi)
+                onNotify("Đã copy bản dịch tiếng Việt")
+            },
+            onCopyBilingual = { en, vi ->
+                copyTextToClipboard(context, "Song ngữ Anh - Việt", "$en\n$vi")
+                onNotify("Đã copy song ngữ Anh – Việt")
+            },
+            onRetryTranslate = onRetrySentenceTranslation,
+            onExplainSentence = onExplainSentence,
+            onWordClick = onLookupWord,
+            onClearWordLookup = onClearWordLookup,
+            onSpeakSentence = { slow ->
+                onSpeakSentence(activeSheet.sentence, activeSheet.paragraphId, slow)
+            },
+            onSpeakWord = onSpeakWord,
+            onStopTts = onStopTts,
+            onSelectAccent = onSelectTtsAccent,
+            onSaveVocab = onSaveVocab
+        )
     }
 
     editingTarget?.let { (idx, target) ->
@@ -434,7 +512,7 @@ private fun ReaderEmptyState(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Chạy OCR để đọc mượt dạng sách, tự nối dòng bị ngắt và tách câu thông minh.",
+                    text = "Chạy OCR để đọc mượt dạng sách, dịch song ngữ từng câu/khổ, nghe phát âm TTS và lưu từ vựng.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
@@ -479,100 +557,6 @@ private fun ReaderEmptyState(
                     ) {
                         Text("OCR toàn bộ ($totalPages trang)")
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SentenceQuickActionBar(
-    sentenceText: String,
-    onCopy: () -> Unit,
-    onPhase3Placeholder: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 6.dp,
-        shadowElevation = 8.dp,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = sentenceText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Bỏ chọn câu",
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilledTonalButton(onClick = onCopy) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Copy câu")
-                }
-                OutlinedButton(onClick = { onPhase3Placeholder("Dịch câu") }) {
-                    Icon(
-                        imageVector = Icons.Rounded.Translate,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Dịch")
-                }
-                OutlinedButton(onClick = { onPhase3Placeholder("Đọc phát âm TTS") }) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Nghe")
-                }
-                OutlinedButton(onClick = { onPhase3Placeholder("Lưu từ vựng") }) {
-                    Icon(
-                        imageVector = Icons.Rounded.BookmarkAdd,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Lưu từ")
                 }
             }
         }

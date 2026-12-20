@@ -19,10 +19,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -64,6 +67,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartscan.reader.BuildConfig
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.domain.translate.OfflineModelState
+import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.ui.common.FormatUtils
 import kotlin.math.roundToInt
 
@@ -81,6 +86,7 @@ fun SettingsScreen(
 
     LaunchedEffect(Unit) {
         viewModel.refreshStorageStats()
+        viewModel.refreshOfflineModelStatus()
     }
 
     LaunchedEffect(state.settings.geminiApiKey, state.settings.geminiModel) {
@@ -349,7 +355,7 @@ fun SettingsScreen(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
 
                 Text(
-                    text = "Tốc độ phát âm mặc định (TTS - dùng ở Đợt 3)",
+                    text = "Tốc độ phát âm mặc định (TTS)",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Spacer(modifier = Modifier.height(6.dp))
@@ -362,27 +368,159 @@ fun SettingsScreen(
                         )
                     }
                 }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Giọng đọc tiếng Anh mặc định",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TtsAccent.entries.forEach { accent ->
+                        FilterChip(
+                            selected = state.settings.ttsAccent == accent,
+                            onClick = { viewModel.setTtsAccent(accent) },
+                            label = { Text(accent.displayName) }
+                        )
+                    }
+                }
             }
 
-            // 3. Bộ nhớ cục bộ
+            // 3. Dịch Offline Anh – Việt (ML Kit)
+            SettingsCard(
+                icon = Icons.Rounded.Translate,
+                title = "Dịch Offline Anh – Việt (ML Kit)",
+                subtitle = "Tự động dùng khi không có Gemini API Key hoặc mất kết nối mạng (~30 MB)."
+            ) {
+                val modelStatusLabel = when (state.offlineModelState) {
+                    OfflineModelState.DOWNLOADED -> "Đã tải sẵn sàng trên máy"
+                    OfflineModelState.NOT_DOWNLOADED -> "Chưa tải gói ngôn ngữ"
+                    OfflineModelState.DOWNLOADING -> "Đang tải gói Anh – Việt..."
+                    OfflineModelState.ERROR -> "Tải thất bại"
+                    OfflineModelState.UNKNOWN -> "Đang kiểm tra..."
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
+                                Icons.Rounded.CloudDone
+                            } else {
+                                Icons.Rounded.CloudDownload
+                            },
+                            contentDescription = null,
+                            tint = if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = modelStatusLabel,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    IconButton(
+                        onClick = { viewModel.refreshOfflineModelStatus() },
+                        enabled = state.offlineModelState != OfflineModelState.DOWNLOADING
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Kiểm tra lại trạng thái gói dịch"
+                        )
+                    }
+                }
+
+                state.offlineModelError?.let { err ->
+                    Spacer(modifier = Modifier.height(8.dp))
+                    StatusBanner(isError = true, message = err)
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
+                    OutlinedButton(
+                        onClick = { viewModel.deleteOfflineModel() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Xóa gói dịch Offline", color = MaterialTheme.colorScheme.error)
+                    }
+                } else {
+                    Button(
+                        onClick = { viewModel.downloadOfflineModel() },
+                        enabled = state.offlineModelState != OfflineModelState.DOWNLOADING,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (state.offlineModelState == OfflineModelState.DOWNLOADING) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Đang tải gói Anh – Việt...")
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudDownload,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Tải gói dịch Offline Anh – Việt")
+                        }
+                    }
+                }
+            }
+
+            // 4. Bộ nhớ cục bộ & Cache dịch
             SettingsCard(
                 icon = Icons.Rounded.FolderCopy,
-                title = "Bộ nhớ cục bộ",
+                title = "Bộ nhớ cục bộ & Cache",
                 subtitle = "Lưu trữ trực tiếp trong bộ nhớ riêng của ứng dụng"
             ) {
                 InfoRow(label = "Số thư mục tài liệu", value = "${state.storageStats.documentCount}")
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                 InfoRow(
-                    label = "Dung lượng đang dùng",
+                    label = "Dung lượng tài liệu",
                     value = FormatUtils.formatBytes(state.storageStats.totalBytes)
                 )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                InfoRow(
+                    label = "Bản dịch lưu trong Cache",
+                    value = "${state.translationCacheCount} mục"
+                )
+                if (state.translationCacheCount > 0) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.clearTranslationCache() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Xóa bộ nhớ đệm bản dịch")
+                    }
+                }
             }
-
-            SettingsCard(
-                icon = Icons.Rounded.Translate,
-                title = "Dịch Offline & Phát âm TTS (Đợt 3)",
-                subtitle = "Quản lý gói ngôn ngữ Anh–Việt trên máy và tích hợp nút Dịch/Nghe/Lưu từ."
-            )
 
             SettingsCard(
                 icon = Icons.Rounded.Info,

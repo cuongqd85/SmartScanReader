@@ -6,12 +6,17 @@ import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.remote.GeminiClient
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrRepository
+import com.smartscan.reader.data.repository.TranslationRepository
+import com.smartscan.reader.data.repository.VocabRepository
 import com.smartscan.reader.domain.ocr.GeminiOcrEngine
 import com.smartscan.reader.domain.ocr.HybridOcrCoordinator
 import com.smartscan.reader.domain.ocr.MlKitOcrEngine
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfImportHelper
+import com.smartscan.reader.domain.translate.HybridTranslationService
+import com.smartscan.reader.domain.translate.MlKitTranslator
+import com.smartscan.reader.domain.tts.EnglishTtsManager
 import java.io.File
 
 class AppContainer(application: Application) {
@@ -21,6 +26,10 @@ class AppContainer(application: Application) {
 
     val documentsRootDir: File by lazy {
         File(application.filesDir, "documents").apply { mkdirs() }
+    }
+
+    val exportsCacheDir: File by lazy {
+        File(application.cacheDir, "exports").apply { mkdirs() }
     }
 
     val pdfBuilder: PdfBuilder by lazy { PdfBuilder() }
@@ -47,6 +56,18 @@ class AppContainer(application: Application) {
         )
     }
 
+    val mlKitTranslator: MlKitTranslator by lazy { MlKitTranslator() }
+
+    val hybridTranslationService: HybridTranslationService by lazy {
+        HybridTranslationService(
+            geminiApi = geminiClient,
+            offlineTranslator = mlKitTranslator,
+            settingsProvider = { settingsDataStore.getSettings() }
+        )
+    }
+
+    val ttsManager: EnglishTtsManager by lazy { EnglishTtsManager(application) }
+
     val documentRepository: DocumentRepository by lazy {
         DocumentRepository(
             documentDao = database.documentDao(),
@@ -63,6 +84,18 @@ class AppContainer(application: Application) {
             settingsProvider = { settingsDataStore.getSettings() }
         )
     }
+
+    val translationRepository: TranslationRepository by lazy {
+        TranslationRepository(
+            ocrDao = database.ocrDao(),
+            translationDao = database.translationDao(),
+            translationService = hybridTranslationService
+        )
+    }
+
+    val vocabRepository: VocabRepository by lazy {
+        VocabRepository(vocabDao = database.vocabDao())
+    }
 }
 
 class SmartScanApp : Application() {
@@ -72,5 +105,13 @@ class SmartScanApp : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+    }
+
+    override fun onTerminate() {
+        if (::container.isInitialized) {
+            container.ttsManager.shutdown()
+            container.mlKitTranslator.close()
+        }
+        super.onTerminate()
     }
 }

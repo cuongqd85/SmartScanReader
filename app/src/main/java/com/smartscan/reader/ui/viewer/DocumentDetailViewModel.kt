@@ -9,12 +9,20 @@ import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.local.entity.PageEntity
+import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.ParagraphWithSentences
+import com.smartscan.reader.data.repository.TranslationRepository
+import com.smartscan.reader.data.repository.VocabRepository
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.ScanResultData
+import com.smartscan.reader.domain.translate.SentenceExplanation
+import com.smartscan.reader.domain.translate.WordLookupResult
+import com.smartscan.reader.domain.tts.EnglishTtsManager
+import com.smartscan.reader.domain.tts.TtsAccent
+import com.smartscan.reader.domain.tts.TtsPlaybackState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -29,7 +37,33 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+data class SentenceSheetUiState(
+    val sentence: SentenceEntity,
+    val paragraphId: String,
+    val paragraphText: String,
+    val translatedText: String? = null,
+    val translationProviderLabel: String? = null,
+    val isTranslating: Boolean = false,
+    val translationError: String? = null,
+    val explanation: SentenceExplanation? = null,
+    val isExplaining: Boolean = false,
+    val explainError: String? = null,
+    val selectedWord: String? = null,
+    val wordLookup: WordLookupResult? = null,
+    val isLookingUpWord: Boolean = false,
+    val wordLookupError: String? = null
+)
+
+data class ReaderLearningState(
+    val bilingualMode: Boolean = false,
+    val translatingParagraphIds: Set<String> = emptySet(),
+    val isTranslatingPage: Boolean = false,
+    val sentenceSheet: SentenceSheetUiState? = null,
+    val savedWordsLower: Set<String> = emptySet()
+)
 
 data class DocumentDetailUiState(
     val document: DocumentEntity? = null,
@@ -39,7 +73,9 @@ data class DocumentDetailUiState(
     val settings: AppSettings = AppSettings(),
     val isLoading: Boolean = true,
     val busyMessage: String? = null,
-    val ocrProgress: OcrProgress? = null
+    val ocrProgress: OcrProgress? = null,
+    val ttsState: TtsPlaybackState = TtsPlaybackState(),
+    val learningState: ReaderLearningState = ReaderLearningState()
 )
 
 sealed interface DocumentDetailEvent {
@@ -52,16 +88,47 @@ class DocumentDetailViewModel(
     private val documentId: String,
     private val repository: DocumentRepository,
     private val ocrRepository: OcrRepository,
+    private val translationRepository: TranslationRepository,
+    private val vocabRepository: VocabRepository,
+    private val ttsManager: EnglishTtsManager,
     private val settingsDataStore: SettingsDataStore
 ) : ViewModel() {
 
     private val busyMessage = MutableStateFlow<String?>(null)
     private val ocrProgress = MutableStateFlow<OcrProgress?>(null)
     private val selectedPageIndex = MutableStateFlow(0)
+    private val learningState = MutableStateFlow(ReaderLearningState())
+
     private var activeOcrJob: Job? = null
+    private var activePageTranslateJob: Job? = null
+    private var activeSentenceTranslateJob: Job? = null
+    private var activeExplainJob: Job? = null
+    private var activeWordLookupJob: Job? = null
 
     private val _events = MutableSharedFlow<DocumentDetailEvent>()
     val events: SharedFlow<DocumentDetailEvent> = _events.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            settingsDataStore.settingsFlow.collect { settings ->
+                ttsManager.setSpeechRate(settings.ttsSpeed)
+                ttsManager.setAccent(settings.ttsAccent)
+            }
+        }
+        viewModelScope.launch {
+            vocabRepository.observeAll().collect { items ->
+                val lowerSet = items.map { it.word.trim().lowercase() }.toSet()
+                learningState.update { it.copy(savedWordsLower = lowerSet) }
+            }
+        }
+        viewModelScope.launch {
+            ttsManager.state.collect { tts ->
+                val err = tts.errorMessage ?: return@collect
+                _events.emit(DocumentDetailEvent.ShowMessage(err))
+                ttsManager.consumeError()
+            }
+        }
+    }
 
     private val pagesFlow = repository.observePages(documentId)
 
@@ -91,16 +158,26 @@ class DocumentDetailViewModel(
         )
     }
 
+    private val overlayStatusFlow = combine(
+        busyMessage,
+        ocrProgress,
+        ttsManager.state,
+        learningState
+    ) { busy, progress, tts, learning ->
+        Quad(busy, progress, tts, learning)
+    }
+
     val uiState: StateFlow<DocumentDetailUiState> = combine(
         baseStateFlow,
         currentPageParagraphsFlow,
-        busyMessage,
-        ocrProgress
-    ) { base, paragraphs, busy, progress ->
+        overlayStatusFlow
+    ) { base, paragraphs, status ->
         base.copy(
             currentPageParagraphs = paragraphs,
-            busyMessage = busy,
-            ocrProgress = progress
+            busyMessage = status.first,
+            ocrProgress = status.second,
+            ttsState = status.third,
+            learningState = status.fourth
         )
     }.stateIn(
         scope = viewModelScope,
@@ -111,12 +188,342 @@ class DocumentDetailViewModel(
     fun selectPage(index: Int) {
         if (index >= 0 && selectedPageIndex.value != index) {
             selectedPageIndex.value = index
+            dismissSentenceSheet()
+            ttsManager.stop()
         }
     }
 
     fun setReaderFontSize(sizeSp: Float) {
         viewModelScope.launch {
             settingsDataStore.setReaderFontSizeSp(sizeSp)
+        }
+    }
+
+    fun toggleBilingualMode() {
+        learningState.update { it.copy(bilingualMode = !it.bilingualMode) }
+    }
+
+    fun translateParagraph(paragraphId: String, text: String, forceRefresh: Boolean = false) {
+        if (learningState.value.translatingParagraphIds.contains(paragraphId)) return
+        learningState.update {
+            it.copy(
+                bilingualMode = true,
+                translatingParagraphIds = it.translatingParagraphIds + paragraphId
+            )
+        }
+        viewModelScope.launch {
+            try {
+                translationRepository.translateParagraph(
+                    paragraphId = paragraphId,
+                    paragraphText = text,
+                    forceRefresh = forceRefresh
+                ).onFailure { err ->
+                    _events.emit(
+                        DocumentDetailEvent.ShowMessage(err.message ?: "Không thể dịch khổ văn này.")
+                    )
+                }
+            } finally {
+                learningState.update {
+                    it.copy(translatingParagraphIds = it.translatingParagraphIds - paragraphId)
+                }
+            }
+        }
+    }
+
+    fun translateCurrentPage(forceRefresh: Boolean = false) {
+        if (learningState.value.isTranslatingPage) return
+        val paragraphs = uiState.value.currentPageParagraphs
+        if (paragraphs.isEmpty()) return
+
+        activePageTranslateJob?.cancel()
+        learningState.update { it.copy(bilingualMode = true, isTranslatingPage = true) }
+        activePageTranslateJob = viewModelScope.launch {
+            try {
+                translationRepository.translatePageParagraphs(
+                    paragraphs = paragraphs,
+                    skipAlreadyTranslated = !forceRefresh
+                ).onSuccess { summary ->
+                    val message = when {
+                        summary.translatedCount == 0 && summary.failedCount == 0 ->
+                            "Tất cả khổ văn trên trang này đã có bản dịch"
+                        summary.failedCount > 0 ->
+                            "Đã dịch ${summary.translatedCount} khổ (${summary.failedCount} khổ lỗi: ${summary.firstErrorMessage.orEmpty()})"
+                        else ->
+                            "Đã dịch xong ${summary.translatedCount} khổ trên trang này"
+                    }
+                    _events.emit(DocumentDetailEvent.ShowMessage(message))
+                }.onFailure { err ->
+                    _events.emit(
+                        DocumentDetailEvent.ShowMessage(err.message ?: "Không thể dịch trang này.")
+                    )
+                }
+            } catch (_: CancellationException) {
+                // Hủy gọn
+            } finally {
+                learningState.update { it.copy(isTranslatingPage = false) }
+            }
+        }
+    }
+
+    fun openSentenceSheet(sentence: SentenceEntity, paragraph: ParagraphWithSentences) {
+        activeSentenceTranslateJob?.cancel()
+        activeExplainJob?.cancel()
+        activeWordLookupJob?.cancel()
+
+        val parsedExplanation = translationRepository.parseExplanationJson(sentence.explanationJson)
+        val initialTranslation = sentence.translatedText?.takeIf { it.isNotBlank() }
+            ?: parsedExplanation?.translation?.takeIf { it.isNotBlank() }
+
+        learningState.update {
+            it.copy(
+                sentenceSheet = SentenceSheetUiState(
+                    sentence = sentence,
+                    paragraphId = paragraph.paragraph.id,
+                    paragraphText = paragraph.paragraph.text,
+                    translatedText = initialTranslation,
+                    translationProviderLabel = if (initialTranslation != null) "Đã lưu" else null,
+                    isTranslating = initialTranslation == null,
+                    explanation = parsedExplanation
+                )
+            )
+        }
+
+        if (initialTranslation == null) {
+            translateSelectedSentence(forceRefresh = false)
+        }
+    }
+
+    fun dismissSentenceSheet() {
+        activeSentenceTranslateJob?.cancel()
+        activeExplainJob?.cancel()
+        activeWordLookupJob?.cancel()
+        learningState.update { it.copy(sentenceSheet = null) }
+    }
+
+    fun translateSelectedSentence(forceRefresh: Boolean = true) {
+        val current = learningState.value.sentenceSheet ?: return
+        activeSentenceTranslateJob?.cancel()
+        learningState.update { state ->
+            state.copy(
+                sentenceSheet = state.sentenceSheet?.copy(
+                    isTranslating = true,
+                    translationError = null
+                )
+            )
+        }
+        activeSentenceTranslateJob = viewModelScope.launch {
+            translationRepository.translateSentence(
+                sentenceId = current.sentence.id,
+                sentence = current.sentence.text,
+                paragraphContext = current.paragraphText,
+                forceRefresh = forceRefresh
+            ).onSuccess { result ->
+                learningState.update { state ->
+                    val sheet = state.sentenceSheet
+                    if (sheet?.sentence?.id != current.sentence.id) state
+                    else state.copy(
+                        sentenceSheet = sheet.copy(
+                            translatedText = result.translatedText,
+                            translationProviderLabel = result.providerLabel,
+                            isTranslating = false,
+                            translationError = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                learningState.update { state ->
+                    val sheet = state.sentenceSheet
+                    if (sheet?.sentence?.id != current.sentence.id) state
+                    else state.copy(
+                        sentenceSheet = sheet.copy(
+                            isTranslating = false,
+                            translationError = err.message ?: "Không thể dịch câu này."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun explainSelectedSentence(forceRefresh: Boolean = false) {
+        val current = learningState.value.sentenceSheet ?: return
+        if (current.isExplaining) return
+        activeExplainJob?.cancel()
+        learningState.update { state ->
+            state.copy(
+                sentenceSheet = state.sentenceSheet?.copy(
+                    isExplaining = true,
+                    explainError = null
+                )
+            )
+        }
+        activeExplainJob = viewModelScope.launch {
+            translationRepository.explainSentence(
+                sentenceId = current.sentence.id,
+                sentence = current.sentence.text,
+                paragraphContext = current.paragraphText,
+                forceRefresh = forceRefresh
+            ).onSuccess { explanation ->
+                learningState.update { state ->
+                    val sheet = state.sentenceSheet
+                    if (sheet?.sentence?.id != current.sentence.id) state
+                    else state.copy(
+                        sentenceSheet = sheet.copy(
+                            translatedText = sheet.translatedText
+                                ?: explanation.translation.takeIf { it.isNotBlank() },
+                            translationProviderLabel = sheet.translationProviderLabel ?: "Gemini AI",
+                            explanation = explanation,
+                            isExplaining = false,
+                            explainError = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                learningState.update { state ->
+                    val sheet = state.sentenceSheet
+                    if (sheet?.sentence?.id != current.sentence.id) state
+                    else state.copy(
+                        sentenceSheet = sheet.copy(
+                            isExplaining = false,
+                            explainError = err.message ?: "Không thể phân tích câu này."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun lookupWordInSelectedSentence(rawWord: String) {
+        val current = learningState.value.sentenceSheet ?: return
+        val cleanWord = rawWord.trim().trim { !it.isLetterOrDigit() && it != '-' && it != '\'' }
+        if (cleanWord.isEmpty()) return
+
+        activeWordLookupJob?.cancel()
+        learningState.update { state ->
+            val sheet = state.sentenceSheet ?: return@update state
+            state.copy(
+                sentenceSheet = sheet.copy(
+                    selectedWord = cleanWord,
+                    wordLookup = null,
+                    isLookingUpWord = true,
+                    wordLookupError = null
+                )
+            )
+        }
+        activeWordLookupJob = viewModelScope.launch {
+            translationRepository.lookupWordInContext(
+                word = cleanWord,
+                sentence = current.sentence.text
+            ).onSuccess { result ->
+                learningState.update { state ->
+                    val sheet = state.sentenceSheet
+                    if (sheet?.sentence?.id != current.sentence.id) state
+                    else state.copy(
+                        sentenceSheet = sheet.copy(
+                            wordLookup = result,
+                            isLookingUpWord = false,
+                            wordLookupError = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                learningState.update { state ->
+                    val sheet = state.sentenceSheet
+                    if (sheet?.sentence?.id != current.sentence.id) state
+                    else state.copy(
+                        sentenceSheet = sheet.copy(
+                            isLookingUpWord = false,
+                            wordLookupError = err.message ?: "Không tra được từ \"$cleanWord\"."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearWordLookup() {
+        activeWordLookupJob?.cancel()
+        learningState.update { state ->
+            state.copy(
+                sentenceSheet = state.sentenceSheet?.copy(
+                    selectedWord = null,
+                    wordLookup = null,
+                    isLookingUpWord = false,
+                    wordLookupError = null
+                )
+            )
+        }
+    }
+
+    fun saveVocabWord(
+        word: String,
+        meaning: String,
+        ipa: String,
+        contextSentence: String
+    ) {
+        viewModelScope.launch {
+            vocabRepository.saveWord(
+                word = word,
+                meaning = meaning,
+                ipa = ipa,
+                contextSentence = contextSentence,
+                documentId = documentId
+            ).onSuccess { saved ->
+                _events.emit(DocumentDetailEvent.ShowMessage("Đã lưu \"${saved.word}\" vào Sổ tay từ vựng"))
+            }.onFailure { err ->
+                _events.emit(DocumentDetailEvent.ShowMessage(err.message ?: "Không thể lưu từ vựng."))
+            }
+        }
+    }
+
+    fun speakSentence(sentence: SentenceEntity, paragraphId: String, slow: Boolean = false) {
+        val currentTts = ttsManager.state.value
+        if (!slow && currentTts.isSpeaking && currentTts.activeSentenceId == sentence.id &&
+            currentTts.activeParagraphId == paragraphId
+        ) {
+            ttsManager.stop()
+            return
+        }
+        val rate = if (slow) 0.75f else uiState.value.settings.ttsSpeed
+        ttsManager.speakSentence(
+            sentenceId = sentence.id,
+            text = sentence.text,
+            paragraphId = paragraphId,
+            rateOverride = rate
+        )
+    }
+
+    fun toggleSpeakParagraph(item: ParagraphWithSentences) {
+        val currentTts = ttsManager.state.value
+        if (currentTts.isSpeaking && currentTts.activeParagraphId == item.paragraph.id) {
+            ttsManager.stop()
+        } else {
+            ttsManager.speakParagraph(
+                paragraphId = item.paragraph.id,
+                sentences = item.sentences,
+                fallbackText = item.paragraph.text,
+                rateOverride = uiState.value.settings.ttsSpeed
+            )
+        }
+    }
+
+    fun speakWord(word: String) {
+        ttsManager.speakText(text = word, rateOverride = uiState.value.settings.ttsSpeed)
+    }
+
+    fun stopTts() {
+        ttsManager.stop()
+    }
+
+    fun setTtsAccent(accent: TtsAccent) {
+        viewModelScope.launch {
+            settingsDataStore.setTtsAccent(accent)
+        }
+    }
+
+    fun setTtsSpeed(speed: Float) {
+        viewModelScope.launch {
+            settingsDataStore.setTtsSpeed(speed)
         }
     }
 
@@ -354,11 +761,26 @@ class DocumentDetailViewModel(
         }
     }
 
+    override fun onCleared() {
+        ttsManager.stop()
+        super.onCleared()
+    }
+
+    private data class Quad<A, B, C, D>(
+        val first: A,
+        val second: B,
+        val third: C,
+        val fourth: D
+    )
+
     companion object {
         fun factory(
             documentId: String,
             repository: DocumentRepository,
             ocrRepository: OcrRepository,
+            translationRepository: TranslationRepository,
+            vocabRepository: VocabRepository,
+            ttsManager: EnglishTtsManager,
             settingsDataStore: SettingsDataStore
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -367,6 +789,9 @@ class DocumentDetailViewModel(
                     documentId = documentId,
                     repository = repository,
                     ocrRepository = ocrRepository,
+                    translationRepository = translationRepository,
+                    vocabRepository = vocabRepository,
+                    ttsManager = ttsManager,
                     settingsDataStore = settingsDataStore
                 ) as T
             }

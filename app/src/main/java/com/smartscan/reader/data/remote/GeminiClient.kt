@@ -1,6 +1,9 @@
 package com.smartscan.reader.data.remote
 
 import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.domain.translate.SentenceExplanation
+import com.smartscan.reader.domain.translate.VocabSuggestion
+import com.smartscan.reader.domain.translate.WordLookupResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -24,6 +27,11 @@ data class GeminiParagraphDto(
 @Serializable
 data class GeminiOcrPayloadDto(
     val paragraphs: List<GeminiParagraphDto> = emptyList()
+)
+
+@Serializable
+data class GeminiTranslationPayloadDto(
+    val translation: String = ""
 )
 
 @Serializable
@@ -114,32 +122,52 @@ interface GeminiOcrApi {
     ): Result<String>
 }
 
+interface GeminiTranslationApi {
+    suspend fun translateSentence(
+        apiKey: String,
+        model: String,
+        sentence: String,
+        paragraphContext: String
+    ): Result<String>
+
+    suspend fun translateParagraph(
+        apiKey: String,
+        model: String,
+        paragraph: String
+    ): Result<String>
+
+    suspend fun explainSentenceForLearner(
+        apiKey: String,
+        model: String,
+        sentence: String,
+        paragraphContext: String
+    ): Result<SentenceExplanation>
+
+    suspend fun lookupWordInContext(
+        apiKey: String,
+        model: String,
+        word: String,
+        sentence: String
+    ): Result<WordLookupResult>
+}
+
 class GeminiClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val baseUrl: String = DEFAULT_BASE_URL,
     private val json: Json = defaultJson()
-) : GeminiOcrApi {
+) : GeminiOcrApi, GeminiTranslationApi {
 
     override suspend fun extractParagraphsFromImage(
         apiKey: String,
         model: String,
         jpegBytes: ByteArray
     ): Result<List<GeminiParagraphDto>> = withContext(Dispatchers.IO) {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty()) {
-            return@withContext Result.failure(
-                IllegalArgumentException("Chưa cấu hình Gemini API Key. Hãy nhập key trong mục Cài đặt.")
-            )
-        }
         if (jpegBytes.isEmpty()) {
             return@withContext Result.failure(
                 IllegalArgumentException("Dữ liệu ảnh trống, không thể gửi OCR.")
             )
         }
-
-        val cleanModel = SettingsDataStore.sanitizeModelName(model)
         val encodedImage = Base64.getEncoder().encodeToString(jpegBytes)
-
         val requestPayload = GeminiGenerateRequest(
             contents = listOf(
                 GeminiContent(
@@ -160,32 +188,150 @@ class GeminiClient(
                 responseSchema = ocrResponseSchema()
             )
         )
+        executeGenerateContent(apiKey, model, requestPayload).mapCatching { body ->
+            parseOcrResponse(body, json)
+        }
+    }
 
-        val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent"
-        val body = json.encodeToString(requestPayload).toRequestBody(JSON_MEDIA_TYPE)
-        val request = Request.Builder()
-            .url(url)
-            .header("x-goog-api-key", cleanKey)
-            .post(body)
-            .build()
+    override suspend fun translateSentence(
+        apiKey: String,
+        model: String,
+        sentence: String,
+        paragraphContext: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanSentence = sentence.trim()
+        if (cleanSentence.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Câu cần dịch đang trống."))
+        }
+        val prompt = buildString {
+            appendLine("You are an expert English-to-Vietnamese translator for books, articles, and academic documents.")
+            appendLine("Translate ONLY the target sentence into natural, accurate Vietnamese, using the surrounding paragraph purely as context to disambiguate pronouns, terms, and tone.")
+            appendLine("Do not translate the rest of the paragraph. Do not add notes or quotes unless present in the sentence.")
+            if (paragraphContext.isNotBlank() && paragraphContext.trim() != cleanSentence) {
+                appendLine()
+                appendLine("Paragraph context:")
+                appendLine(paragraphContext.trim())
+            }
+            appendLine()
+            appendLine("Target sentence to translate:")
+            appendLine(cleanSentence)
+        }
+        val requestPayload = GeminiGenerateRequest(
+            contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
+            generationConfig = GeminiGenerationConfig(
+                temperature = 0.2,
+                responseMimeType = "application/json",
+                responseSchema = translationResponseSchema()
+            )
+        )
+        executeGenerateContent(apiKey, model, requestPayload).mapCatching { body ->
+            parseTranslationResponse(body, json)
+        }
+    }
 
-        runCatching {
-            httpClient.newCall(request).execute().use { response ->
-                val responseBody = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw GeminiRequestException(
-                        code = response.code,
-                        message = mapHttpErrorMessage(response.code, cleanModel, parseErrorDetail(responseBody))
-                    )
-                }
-                parseOcrResponse(responseBody, json)
+    override suspend fun translateParagraph(
+        apiKey: String,
+        model: String,
+        paragraph: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanParagraph = paragraph.trim()
+        if (cleanParagraph.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Khổ văn cần dịch đang trống."))
+        }
+        val prompt = buildString {
+            appendLine("You are an expert English-to-Vietnamese translator for books and documents.")
+            appendLine("Translate the following English paragraph into smooth, natural, faithful Vietnamese.")
+            appendLine("Preserve the meaning, tone, numbers, and proper nouns accurately. Return only the Vietnamese translation in JSON.")
+            appendLine()
+            appendLine("Paragraph:")
+            appendLine(cleanParagraph)
+        }
+        val requestPayload = GeminiGenerateRequest(
+            contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
+            generationConfig = GeminiGenerationConfig(
+                temperature = 0.2,
+                responseMimeType = "application/json",
+                responseSchema = translationResponseSchema()
+            )
+        )
+        executeGenerateContent(apiKey, model, requestPayload).mapCatching { body ->
+            parseTranslationResponse(body, json)
+        }
+    }
+
+    override suspend fun explainSentenceForLearner(
+        apiKey: String,
+        model: String,
+        sentence: String,
+        paragraphContext: String
+    ): Result<SentenceExplanation> = withContext(Dispatchers.IO) {
+        val cleanSentence = sentence.trim()
+        if (cleanSentence.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Câu cần phân tích đang trống."))
+        }
+        val prompt = buildString {
+            appendLine("You are a helpful English teacher for Vietnamese learners.")
+            appendLine("Analyze the target English sentence in context and respond in Vietnamese inside the JSON schema:")
+            appendLine("1. \"translation\": Natural Vietnamese translation of the target sentence.")
+            appendLine("2. \"grammar_notes\": Concise Vietnamese explanation of the key grammar structures, tense, clauses, or idioms (2-4 short bullet-style sentences separated by newlines).")
+            appendLine("3. \"key_vocabulary\": 2 to 5 useful words or phrases from the sentence, each with \"word\", \"part_of_speech\" (e.g. n, v, adj, phrase), \"ipa\" (e.g. /ɪɡˈzæm.pəl/), and \"meaning\" (Vietnamese meaning in this exact context).")
+            if (paragraphContext.isNotBlank() && paragraphContext.trim() != cleanSentence) {
+                appendLine()
+                appendLine("Paragraph context:")
+                appendLine(paragraphContext.trim())
             }
-        }.recoverCatching { err ->
-            throw when (err) {
-                is GeminiRequestException -> err
-                is IOException -> IOException("Không thể kết nối tới Gemini API. Hãy kiểm tra mạng và thử lại.", err)
-                else -> err
+            appendLine()
+            appendLine("Target sentence:")
+            appendLine(cleanSentence)
+        }
+        val requestPayload = GeminiGenerateRequest(
+            contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
+            generationConfig = GeminiGenerationConfig(
+                temperature = 0.2,
+                responseMimeType = "application/json",
+                responseSchema = explainResponseSchema()
+            )
+        )
+        executeGenerateContent(apiKey, model, requestPayload).mapCatching { body ->
+            parseExplainResponse(body, json)
+        }
+    }
+
+    override suspend fun lookupWordInContext(
+        apiKey: String,
+        model: String,
+        word: String,
+        sentence: String
+    ): Result<WordLookupResult> = withContext(Dispatchers.IO) {
+        val cleanWord = word.trim()
+        if (cleanWord.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Từ cần tra đang trống."))
+        }
+        val prompt = buildString {
+            appendLine("You are an English-Vietnamese learner dictionary.")
+            appendLine("Explain the target English word/phrase based on how it is used in the given sentence.")
+            appendLine("Return JSON with:")
+            appendLine("- \"word\": base form or exact phrase")
+            appendLine("- \"part_of_speech\": concise label (n, v, adj, adv, prep, phrase...)")
+            appendLine("- \"ipa\": standard US IPA transcription enclosed in slashes, e.g. /ˈriː.dər/")
+            appendLine("- \"meaning\": clear Vietnamese meaning in this context")
+            appendLine("- \"usage_note\": 1 short Vietnamese note on nuance, collocation, or tense form (optional)")
+            appendLine()
+            appendLine("Target word: $cleanWord")
+            if (sentence.isNotBlank()) {
+                appendLine("Sentence: ${sentence.trim()}")
             }
+        }
+        val requestPayload = GeminiGenerateRequest(
+            contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
+            generationConfig = GeminiGenerationConfig(
+                temperature = 0.15,
+                responseMimeType = "application/json",
+                responseSchema = wordLookupResponseSchema()
+            )
+        )
+        executeGenerateContent(apiKey, model, requestPayload).mapCatching { body ->
+            parseWordLookupResponse(body, fallbackWord = cleanWord, json = json)
         }
     }
 
@@ -225,6 +371,46 @@ class GeminiClient(
             throw when (err) {
                 is GeminiRequestException -> err
                 is IOException -> IOException("Không thể kết nối mạng để kiểm tra API Key.", err)
+                else -> err
+            }
+        }
+    }
+
+    private fun executeGenerateContent(
+        apiKey: String,
+        model: String,
+        requestPayload: GeminiGenerateRequest
+    ): Result<String> {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return Result.failure(
+                IllegalArgumentException("Chưa cấu hình Gemini API Key. Hãy nhập key trong mục Cài đặt.")
+            )
+        }
+        val cleanModel = SettingsDataStore.sanitizeModelName(model)
+        val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent"
+        val body = json.encodeToString(requestPayload).toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", cleanKey)
+            .post(body)
+            .build()
+
+        return runCatching {
+            httpClient.newCall(request).execute().use { response ->
+                val responseBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw GeminiRequestException(
+                        code = response.code,
+                        message = mapHttpErrorMessage(response.code, cleanModel, parseErrorDetail(responseBody))
+                    )
+                }
+                responseBody
+            }
+        }.recoverCatching { err ->
+            throw when (err) {
+                is GeminiRequestException -> err
+                is IOException -> IOException("Không thể kết nối tới Gemini API. Hãy kiểm tra mạng và thử lại.", err)
                 else -> err
             }
         }
@@ -291,10 +477,53 @@ Rules:
             required = listOf("paragraphs")
         )
 
-        internal fun parseOcrResponse(
+        private fun translationResponseSchema(): GeminiSchema = GeminiSchema(
+            type = "OBJECT",
+            properties = mapOf(
+                "translation" to GeminiSchema(type = "STRING")
+            ),
+            required = listOf("translation")
+        )
+
+        private fun explainResponseSchema(): GeminiSchema = GeminiSchema(
+            type = "OBJECT",
+            properties = mapOf(
+                "translation" to GeminiSchema(type = "STRING"),
+                "grammar_notes" to GeminiSchema(type = "STRING"),
+                "key_vocabulary" to GeminiSchema(
+                    type = "ARRAY",
+                    items = GeminiSchema(
+                        type = "OBJECT",
+                        properties = mapOf(
+                            "word" to GeminiSchema(type = "STRING"),
+                            "part_of_speech" to GeminiSchema(type = "STRING"),
+                            "ipa" to GeminiSchema(type = "STRING"),
+                            "meaning" to GeminiSchema(type = "STRING")
+                        ),
+                        required = listOf("word", "meaning")
+                    )
+                )
+            ),
+            required = listOf("translation", "grammar_notes", "key_vocabulary")
+        )
+
+        private fun wordLookupResponseSchema(): GeminiSchema = GeminiSchema(
+            type = "OBJECT",
+            properties = mapOf(
+                "word" to GeminiSchema(type = "STRING"),
+                "part_of_speech" to GeminiSchema(type = "STRING"),
+                "ipa" to GeminiSchema(type = "STRING"),
+                "meaning" to GeminiSchema(type = "STRING"),
+                "usage_note" to GeminiSchema(type = "STRING")
+            ),
+            required = listOf("word", "meaning")
+        )
+
+        private fun extractCandidateJsonText(
             responseBody: String,
-            json: Json = defaultJson()
-        ): List<GeminiParagraphDto> {
+            json: Json,
+            emptyErrorMessage: String
+        ): String {
             val envelope = json.decodeFromString<GeminiGenerateResponse>(responseBody)
             if (envelope.error != null) {
                 throw GeminiRequestException(
@@ -303,7 +532,7 @@ Rules:
                 )
             }
             val candidate = envelope.candidates.firstOrNull()
-                ?: throw IllegalStateException("Gemini không trả về kết quả OCR cho trang này.")
+                ?: throw IllegalStateException(emptyErrorMessage)
 
             val rawText = candidate.content?.parts
                 .orEmpty()
@@ -312,13 +541,109 @@ Rules:
                 .joinToString("\n")
                 .trim()
 
-            if (rawText.isEmpty()) {
-                return emptyList()
-            }
+            if (rawText.isEmpty()) return ""
+            return CODE_FENCE_REGEX.matchEntire(rawText)?.groupValues?.get(1)?.trim() ?: rawText
+        }
 
-            val unwrappedJson = CODE_FENCE_REGEX.matchEntire(rawText)?.groupValues?.get(1)?.trim() ?: rawText
+        internal fun parseOcrResponse(
+            responseBody: String,
+            json: Json = defaultJson()
+        ): List<GeminiParagraphDto> {
+            val unwrappedJson = extractCandidateJsonText(
+                responseBody = responseBody,
+                json = json,
+                emptyErrorMessage = "Gemini không trả về kết quả OCR cho trang này."
+            )
+            if (unwrappedJson.isEmpty()) return emptyList()
             val payload = json.decodeFromString<GeminiOcrPayloadDto>(unwrappedJson)
             return payload.paragraphs.filter { it.text.isNotBlank() }
+        }
+
+        internal fun parseTranslationResponse(
+            responseBody: String,
+            json: Json = defaultJson()
+        ): String {
+            val unwrappedJson = extractCandidateJsonText(
+                responseBody = responseBody,
+                json = json,
+                emptyErrorMessage = "Gemini không trả về bản dịch."
+            )
+            if (unwrappedJson.isEmpty()) {
+                throw IllegalStateException("Gemini trả về bản dịch trống.")
+            }
+            val translated = runCatching {
+                json.decodeFromString<GeminiTranslationPayloadDto>(unwrappedJson).translation
+            }.getOrElse {
+                // Fallback nếu model trả plain text thay vì JSON object
+                unwrappedJson
+            }.trim()
+
+            if (translated.isEmpty()) {
+                throw IllegalStateException("Gemini trả về bản dịch trống.")
+            }
+            return translated
+        }
+
+        internal fun parseExplainResponse(
+            responseBody: String,
+            json: Json = defaultJson()
+        ): SentenceExplanation {
+            val unwrappedJson = extractCandidateJsonText(
+                responseBody = responseBody,
+                json = json,
+                emptyErrorMessage = "Gemini không trả về kết quả phân tích câu."
+            )
+            if (unwrappedJson.isEmpty()) {
+                throw IllegalStateException("Gemini trả về phân tích câu trống.")
+            }
+            val raw = json.decodeFromString<SentenceExplanation>(unwrappedJson)
+            val cleanedVocab = raw.keyVocabulary
+                .map { item ->
+                    VocabSuggestion(
+                        word = item.word.trim(),
+                        partOfSpeech = item.partOfSpeech.trim(),
+                        ipa = item.ipa.trim(),
+                        meaning = item.meaning.trim()
+                    )
+                }
+                .filter { it.word.isNotEmpty() && it.meaning.isNotEmpty() }
+
+            val cleaned = raw.copy(
+                translation = raw.translation.trim(),
+                grammarNotes = raw.grammarNotes.trim(),
+                keyVocabulary = cleanedVocab
+            )
+            if (cleaned.translation.isEmpty() && cleaned.grammarNotes.isEmpty() && cleaned.keyVocabulary.isEmpty()) {
+                throw IllegalStateException("Không thể đọc nội dung phân tích từ Gemini.")
+            }
+            return cleaned
+        }
+
+        internal fun parseWordLookupResponse(
+            responseBody: String,
+            fallbackWord: String,
+            json: Json = defaultJson()
+        ): WordLookupResult {
+            val unwrappedJson = extractCandidateJsonText(
+                responseBody = responseBody,
+                json = json,
+                emptyErrorMessage = "Gemini không trả về nghĩa của từ."
+            )
+            if (unwrappedJson.isEmpty()) {
+                throw IllegalStateException("Gemini trả về kết quả tra từ trống.")
+            }
+            val raw = json.decodeFromString<WordLookupResult>(unwrappedJson)
+            val meaning = raw.meaning.trim()
+            if (meaning.isEmpty()) {
+                throw IllegalStateException("Không tìm thấy nghĩa cho từ \"$fallbackWord\".")
+            }
+            return raw.copy(
+                word = raw.word.trim().ifEmpty { fallbackWord },
+                partOfSpeech = raw.partOfSpeech.trim(),
+                ipa = raw.ipa.trim(),
+                meaning = meaning,
+                usageNote = raw.usageNote.trim()
+            )
         }
 
         internal fun mapHttpErrorMessage(code: Int, model: String, detail: String?): String {
@@ -327,7 +652,7 @@ Rules:
                 400 -> "Yêu cầu hoặc API Key không hợp lệ$hint"
                 401, 403 -> "Gemini API Key không đúng hoặc không có quyền truy cập model $model."
                 404 -> "Không tìm thấy model \"$model\". Hãy kiểm tra lại tên model trong Cài đặt."
-                429 -> "Đã vượt giới hạn lượt gọi Gemini (429). Vui lòng chờ ít phút hoặc dùng OCR Offline."
+                429 -> "Đã vượt giới hạn lượt gọi Gemini (429). Vui lòng chờ ít phút hoặc dùng chế độ Offline."
                 in 500..599 -> "Máy chủ Gemini đang tạm bận ($code). Vui lòng thử lại sau."
                 else -> "Lỗi gọi Gemini API ($code)$hint"
             }

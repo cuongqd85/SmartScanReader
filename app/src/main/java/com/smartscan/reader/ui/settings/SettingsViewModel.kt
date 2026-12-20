@@ -9,6 +9,10 @@ import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.remote.GeminiOcrApi
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.StorageStats
+import com.smartscan.reader.data.repository.TranslationRepository
+import com.smartscan.reader.domain.translate.OfflineModelState
+import com.smartscan.reader.domain.translate.OfflineTranslator
+import com.smartscan.reader.domain.tts.TtsAccent
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +29,9 @@ sealed interface KeyCheckStatus {
 data class SettingsUiState(
     val settings: AppSettings = AppSettings(),
     val storageStats: StorageStats = StorageStats(0, 0L),
+    val translationCacheCount: Int = 0,
+    val offlineModelState: OfflineModelState = OfflineModelState.UNKNOWN,
+    val offlineModelError: String? = null,
     val keyCheckStatus: KeyCheckStatus = KeyCheckStatus.Idle,
     val statusMessage: String? = null
 )
@@ -32,6 +39,8 @@ data class SettingsUiState(
 class SettingsViewModel(
     private val settingsDataStore: SettingsDataStore,
     private val documentRepository: DocumentRepository,
+    private val translationRepository: TranslationRepository,
+    private val offlineTranslator: OfflineTranslator,
     private val geminiApi: GeminiOcrApi
 ) : ViewModel() {
 
@@ -45,12 +54,101 @@ class SettingsViewModel(
             }
         }
         refreshStorageStats()
+        refreshOfflineModelStatus()
     }
 
     fun refreshStorageStats() {
         viewModelScope.launch {
             val stats = documentRepository.getStorageStats()
-            _uiState.update { it.copy(storageStats = stats) }
+            val cacheCount = translationRepository.getCacheCount()
+            _uiState.update {
+                it.copy(
+                    storageStats = stats,
+                    translationCacheCount = cacheCount
+                )
+            }
+        }
+    }
+
+    fun refreshOfflineModelStatus() {
+        viewModelScope.launch {
+            val downloaded = offlineTranslator.isModelDownloaded()
+            _uiState.update {
+                it.copy(
+                    offlineModelState = if (downloaded) {
+                        OfflineModelState.DOWNLOADED
+                    } else {
+                        OfflineModelState.NOT_DOWNLOADED
+                    },
+                    offlineModelError = null
+                )
+            }
+        }
+    }
+
+    fun downloadOfflineModel() {
+        if (_uiState.value.offlineModelState == OfflineModelState.DOWNLOADING) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    offlineModelState = OfflineModelState.DOWNLOADING,
+                    offlineModelError = null
+                )
+            }
+            offlineTranslator.downloadModel(requireWifi = false)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            offlineModelState = OfflineModelState.DOWNLOADED,
+                            offlineModelError = null,
+                            statusMessage = "Đã tải xong gói dịch Offline Anh–Việt!"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            offlineModelState = OfflineModelState.ERROR,
+                            offlineModelError = err.message ?: "Không thể tải gói dịch Offline."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun deleteOfflineModel() {
+        if (_uiState.value.offlineModelState == OfflineModelState.DOWNLOADING) return
+        viewModelScope.launch {
+            offlineTranslator.deleteModel()
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            offlineModelState = OfflineModelState.NOT_DOWNLOADED,
+                            offlineModelError = null,
+                            statusMessage = "Đã xóa gói dịch Offline Anh–Việt"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            statusMessage = err.message ?: "Không thể xóa gói dịch Offline."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun clearTranslationCache() {
+        viewModelScope.launch {
+            translationRepository.clearCache()
+            val count = translationRepository.getCacheCount()
+            _uiState.update {
+                it.copy(
+                    translationCacheCount = count,
+                    statusMessage = "Đã dọn sạch bộ nhớ đệm bản dịch"
+                )
+            }
         }
     }
 
@@ -140,6 +238,12 @@ class SettingsViewModel(
         }
     }
 
+    fun setTtsAccent(accent: TtsAccent) {
+        viewModelScope.launch {
+            settingsDataStore.setTtsAccent(accent)
+        }
+    }
+
     fun consumeStatusMessage() {
         _uiState.update { it.copy(statusMessage = null) }
     }
@@ -148,11 +252,19 @@ class SettingsViewModel(
         fun factory(
             settingsDataStore: SettingsDataStore,
             documentRepository: DocumentRepository,
+            translationRepository: TranslationRepository,
+            offlineTranslator: OfflineTranslator,
             geminiApi: GeminiOcrApi
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return SettingsViewModel(settingsDataStore, documentRepository, geminiApi) as T
+                return SettingsViewModel(
+                    settingsDataStore = settingsDataStore,
+                    documentRepository = documentRepository,
+                    translationRepository = translationRepository,
+                    offlineTranslator = offlineTranslator,
+                    geminiApi = geminiApi
+                ) as T
             }
         }
     }

@@ -9,14 +9,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -49,13 +55,22 @@ fun ParagraphCard(
     item: ParagraphWithSentences,
     fontSizeSp: Float,
     selectedSentenceId: String?,
+    speakingSentenceId: String?,
+    isSpeakingParagraph: Boolean,
+    bilingualMode: Boolean,
+    isTranslating: Boolean,
     onSentenceClick: (SentenceEntity) -> Unit,
     onCopyParagraph: (String) -> Unit,
+    onCopyTranslation: (String) -> Unit,
+    onTranslateParagraph: () -> Unit,
+    onToggleSpeakParagraph: () -> Unit,
     onEditParagraph: (ParagraphWithSentences) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val highlightBg = MaterialTheme.colorScheme.primaryContainer
     val highlightFg = MaterialTheme.colorScheme.onPrimaryContainer
+    val speakingBg = MaterialTheme.colorScheme.tertiaryContainer
+    val speakingFg = MaterialTheme.colorScheme.onTertiaryContainer
     val bodyColor = MaterialTheme.colorScheme.onSurface
 
     val sentences = item.sentences
@@ -63,8 +78,11 @@ fun ParagraphCard(
         item.paragraph.text,
         sentences,
         selectedSentenceId,
+        speakingSentenceId,
         highlightBg,
         highlightFg,
+        speakingBg,
+        speakingFg,
         bodyColor
     ) {
         val ranges = mutableListOf<SentenceSpanRange>()
@@ -75,20 +93,35 @@ fun ParagraphCard(
                 sentences.forEachIndexed { idx, sentence ->
                     if (idx > 0) append(" ")
                     val start = length
+                    val isSpeaking = sentence.id == speakingSentenceId
                     val isSelected = sentence.id == selectedSentenceId
-                    if (isSelected) {
-                        withStyle(
-                            SpanStyle(
-                                background = highlightBg,
-                                color = highlightFg,
-                                fontWeight = FontWeight.Medium
-                            )
-                        ) {
-                            append(sentence.text)
+                    when {
+                        isSpeaking -> {
+                            withStyle(
+                                SpanStyle(
+                                    background = speakingBg,
+                                    color = speakingFg,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            ) {
+                                append(sentence.text)
+                            }
                         }
-                    } else {
-                        withStyle(SpanStyle(color = bodyColor)) {
-                            append(sentence.text)
+                        isSelected -> {
+                            withStyle(
+                                SpanStyle(
+                                    background = highlightBg,
+                                    color = highlightFg,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            ) {
+                                append(sentence.text)
+                            }
+                        }
+                        else -> {
+                            withStyle(SpanStyle(color = bodyColor)) {
+                                append(sentence.text)
+                            }
                         }
                     }
                     ranges.add(SentenceSpanRange(sentence = sentence, start = start, end = length))
@@ -99,6 +132,7 @@ fun ParagraphCard(
     }
 
     var textLayoutResult by remember(annotatedText) { mutableStateOf<TextLayoutResult?>(null) }
+    val translatedText = item.paragraph.translatedText
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -124,8 +158,46 @@ fun ParagraphCard(
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
+                        onClick = onToggleSpeakParagraph,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isSpeakingParagraph) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = if (isSpeakingParagraph) "Dừng đọc khổ" else "Đọc cả khổ",
+                            tint = if (isSpeakingParagraph) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onTranslateParagraph,
+                        enabled = !isTranslating,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        if (isTranslating) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Translate,
+                                contentDescription = "Dịch cả khổ ${paragraphIndex + 1}",
+                                tint = if (!translatedText.isNullOrBlank()) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    IconButton(
                         onClick = { onEditParagraph(item) },
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(34.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Edit,
@@ -136,7 +208,7 @@ fun ParagraphCard(
                     }
                     IconButton(
                         onClick = { onCopyParagraph(item.paragraph.text) },
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(34.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ContentCopy,
@@ -177,6 +249,64 @@ fun ParagraphCard(
                         }
                     }
             )
+
+            // Khối bản dịch tiếng Việt khi bật chế độ Song ngữ
+            if (bilingualMode && (!translatedText.isNullOrBlank() || isTranslating)) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 8.dp)
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                        if (isTranslating && translatedText.isNullOrBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "Đang dịch khổ văn...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else if (!translatedText.isNullOrBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Text(
+                                    text = translatedText,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = (fontSizeSp - 1f).coerceAtLeast(13f).sp,
+                                        lineHeight = ((fontSizeSp - 1f).coerceAtLeast(13f) * 1.5f).sp
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { onCopyTranslation(translatedText) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = "Copy bản dịch khổ",
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f),
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

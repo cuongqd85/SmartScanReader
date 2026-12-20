@@ -22,6 +22,12 @@ interface VocabDao {
     @Query("SELECT * FROM vocab WHERE id = :id")
     suspend fun getById(id: String): VocabEntity?
 
+    @Query("SELECT * FROM vocab WHERE LOWER(word) = LOWER(:word) LIMIT 1")
+    suspend fun findByWordIgnoreCase(word: String): VocabEntity?
+
+    @Query("SELECT * FROM vocab ORDER BY createdAt DESC")
+    suspend fun getAll(): List<VocabEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entry: VocabEntity)
 

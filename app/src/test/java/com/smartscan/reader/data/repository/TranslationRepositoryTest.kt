@@ -1,0 +1,341 @@
+package com.smartscan.reader.data.repository
+
+import com.smartscan.reader.data.local.AppSettings
+import com.smartscan.reader.data.local.dao.OcrDao
+import com.smartscan.reader.data.local.dao.TranslationDao
+import com.smartscan.reader.data.local.entity.ParagraphEntity
+import com.smartscan.reader.data.local.entity.SentenceEntity
+import com.smartscan.reader.data.local.entity.TranslationCacheEntity
+import com.smartscan.reader.data.remote.GeminiTranslationApi
+import com.smartscan.reader.domain.translate.HybridTranslationService
+import com.smartscan.reader.domain.translate.MlKitTranslator
+import com.smartscan.reader.domain.translate.OfflineTranslator
+import com.smartscan.reader.domain.translate.SentenceExplanation
+import com.smartscan.reader.domain.translate.TranslationProvider
+import com.smartscan.reader.domain.translate.VocabSuggestion
+import com.smartscan.reader.domain.translate.WordLookupResult
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+
+class TranslationRepositoryTest {
+
+    private class FakeTranslationDao : TranslationDao {
+        val store = mutableMapOf<String, TranslationCacheEntity>()
+
+        override suspend fun getByHash(hashKey: String): TranslationCacheEntity? = store[hashKey]
+
+        override suspend fun upsert(entry: TranslationCacheEntity) {
+            store[entry.hashKey] = entry
+        }
+
+        override suspend fun deleteAll() {
+            store.clear()
+        }
+
+        override suspend fun count(): Int = store.size
+    }
+
+    private class FakeOcrDao : OcrDao {
+        val paragraphTranslations = mutableMapOf<String, String?>()
+        val sentenceTranslations = mutableMapOf<String, String?>()
+        val sentenceExplanations = mutableMapOf<String, String?>()
+
+        override fun observeParagraphs(pageId: String): Flow<List<ParagraphEntity>> = flowOf(emptyList())
+        override suspend fun getParagraphsForPage(pageId: String): List<ParagraphEntity> = emptyList()
+        override suspend fun getParagraphById(paragraphId: String): ParagraphEntity? = null
+        override suspend fun upsertParagraphs(paragraphs: List<ParagraphEntity>) = Unit
+        override suspend fun deleteParagraphsForPage(pageId: String) = Unit
+        override suspend fun updateParagraphText(paragraphId: String, text: String) = Unit
+        override suspend fun updateParagraphTextAndClearTranslation(paragraphId: String, text: String) = Unit
+        override suspend fun updateParagraphTranslation(paragraphId: String, translatedText: String?) {
+            paragraphTranslations[paragraphId] = translatedText
+        }
+
+        override fun observeSentences(paragraphId: String): Flow<List<SentenceEntity>> = flowOf(emptyList())
+        override fun observeSentencesForPage(pageId: String): Flow<List<SentenceEntity>> = flowOf(emptyList())
+        override suspend fun getSentencesForPage(pageId: String): List<SentenceEntity> = emptyList()
+        override suspend fun getSentencesForParagraph(paragraphId: String): List<SentenceEntity> = emptyList()
+        override suspend fun upsertSentences(sentences: List<SentenceEntity>) = Unit
+        override suspend fun deleteSentencesForParagraph(paragraphId: String) = Unit
+        override suspend fun updateSentenceTranslation(sentenceId: String, translatedText: String?) {
+            sentenceTranslations[sentenceId] = translatedText
+        }
+
+        override suspend fun updateSentenceExplanation(sentenceId: String, explanationJson: String?) {
+            sentenceExplanations[sentenceId] = explanationJson
+        }
+
+        override suspend fun updatePageOcrStatus(pageId: String, status: String, source: String) = Unit
+    }
+
+    private class FakeGeminiTranslationApi(
+        var sentenceResult: Result<String> = Result.success("Xin chào thế giới."),
+        var paragraphResult: Result<String> = Result.success("Đoạn dịch AI."),
+        var explainResult: Result<SentenceExplanation> = Result.success(
+            SentenceExplanation(
+                translation = "Cô ấy đã hoàn thành cuốn sách.",
+                grammarNotes = "Thì quá khứ đơn (finished).",
+                keyVocabulary = listOf(
+                    VocabSuggestion("finish", "v", "/ˈfɪn.ɪʃ/", "hoàn thành")
+                )
+            )
+        ),
+        var wordResult: Result<WordLookupResult> = Result.success(
+            WordLookupResult("resilient", "adj", "/rɪˈzɪl.jənt/", "kiên cường", "Thường dùng chỉ con người hoặc hệ thống")
+        )
+    ) : GeminiTranslationApi {
+        var sentenceCalls = 0
+        var paragraphCalls = 0
+        var explainCalls = 0
+        var wordCalls = 0
+
+        override suspend fun translateSentence(
+            apiKey: String,
+            model: String,
+            sentence: String,
+            paragraphContext: String
+        ): Result<String> {
+            sentenceCalls++
+            return sentenceResult
+        }
+
+        override suspend fun translateParagraph(
+            apiKey: String,
+            model: String,
+            paragraph: String
+        ): Result<String> {
+            paragraphCalls++
+            return paragraphResult
+        }
+
+        override suspend fun explainSentenceForLearner(
+            apiKey: String,
+            model: String,
+            sentence: String,
+            paragraphContext: String
+        ): Result<SentenceExplanation> {
+            explainCalls++
+            return explainResult
+        }
+
+        override suspend fun lookupWordInContext(
+            apiKey: String,
+            model: String,
+            word: String,
+            sentence: String
+        ): Result<WordLookupResult> {
+            wordCalls++
+            return wordResult
+        }
+    }
+
+    private class FakeOfflineTranslator(
+        var downloaded: Boolean = true,
+        var translateResult: Result<String> = Result.success("Bản dịch Offline.")
+    ) : OfflineTranslator {
+        var calls = 0
+
+        override suspend fun isModelDownloaded(): Boolean = downloaded
+        override suspend fun downloadModel(requireWifi: Boolean): Result<Unit> {
+            downloaded = true
+            return Result.success(Unit)
+        }
+
+        override suspend fun deleteModel(): Result<Unit> {
+            downloaded = false
+            return Result.success(Unit)
+        }
+
+        override suspend fun translateEnToVi(text: String, autoDownloadIfNeeded: Boolean): Result<String> {
+            calls++
+            if (!downloaded && !autoDownloadIfNeeded) {
+                return Result.failure(MlKitTranslator.OfflineModelNotDownloadedException())
+            }
+            return translateResult
+        }
+
+        override fun close() = Unit
+    }
+
+    @Test
+    fun translateSentenceUsesGeminiThenHitsRoomCacheOnSecondCall() = runTest {
+        val ocrDao = FakeOcrDao()
+        val cacheDao = FakeTranslationDao()
+        val gemini = FakeGeminiTranslationApi(sentenceResult = Result.success("Đọc sách mỗi ngày giúp mở rộng vốn từ."))
+        val offline = FakeOfflineTranslator()
+        val service = HybridTranslationService(
+            geminiApi = gemini,
+            offlineTranslator = offline,
+            settingsProvider = { AppSettings(geminiApiKey = "AIza-test") }
+        )
+        val repo = TranslationRepository(ocrDao, cacheDao, service, clock = { 1_000L })
+
+        val first = repo.translateSentence(
+            sentenceId = "s1",
+            sentence = "Reading every day expands your vocabulary.",
+            paragraphContext = "Reading every day expands your vocabulary. It also improves focus."
+        ).getOrThrow()
+
+        assertEquals("Đọc sách mỗi ngày giúp mở rộng vốn từ.", first.translatedText)
+        assertEquals(TranslationProvider.GEMINI, first.provider)
+        assertFalse(first.fromCache)
+        assertEquals(1, gemini.sentenceCalls)
+        assertEquals(0, offline.calls)
+        assertEquals("Đọc sách mỗi ngày giúp mở rộng vốn từ.", ocrDao.sentenceTranslations["s1"])
+
+        // Lần 2 cùng câu & ngữ cảnh (khác khoảng trắng thừa) -> phải trúng Cache!
+        val second = repo.translateSentence(
+            sentenceId = "s1",
+            sentence = "  Reading every day   expands your vocabulary. ",
+            paragraphContext = "Reading every day expands your vocabulary. It also improves focus."
+        ).getOrThrow()
+
+        assertTrue(second.fromCache)
+        assertEquals(TranslationProvider.GEMINI, second.provider)
+        assertEquals("Đọc sách mỗi ngày giúp mở rộng vốn từ.", second.translatedText)
+        assertEquals(1, gemini.sentenceCalls)
+        assertEquals(0, offline.calls)
+    }
+
+    @Test
+    fun translateSentenceFallsBackToOfflineWhenNoApiKey() = runTest {
+        val ocrDao = FakeOcrDao()
+        val cacheDao = FakeTranslationDao()
+        val gemini = FakeGeminiTranslationApi()
+        val offline = FakeOfflineTranslator(
+            downloaded = true,
+            translateResult = Result.success("Xin chào từ ML Kit Offline")
+        )
+        val service = HybridTranslationService(
+            geminiApi = gemini,
+            offlineTranslator = offline,
+            settingsProvider = { AppSettings(geminiApiKey = "") }
+        )
+        val repo = TranslationRepository(ocrDao, cacheDao, service)
+
+        val result = repo.translateSentence("s2", "Hello from offline", "Hello from offline").getOrThrow()
+
+        assertEquals("Xin chào từ ML Kit Offline", result.translatedText)
+        assertEquals(TranslationProvider.MLKIT_OFFLINE, result.provider)
+        assertEquals(0, gemini.sentenceCalls)
+        assertEquals(1, offline.calls)
+        assertEquals("Xin chào từ ML Kit Offline", ocrDao.sentenceTranslations["s2"])
+    }
+
+    @Test
+    fun translateParagraphFallsBackToOfflineWhenGeminiFails() = runTest {
+        val ocrDao = FakeOcrDao()
+        val cacheDao = FakeTranslationDao()
+        val gemini = FakeGeminiTranslationApi(
+            paragraphResult = Result.failure(IOException("No internet"))
+        )
+        val offline = FakeOfflineTranslator(
+            downloaded = true,
+            translateResult = Result.success("Bản dịch dự phòng offline.")
+        )
+        val service = HybridTranslationService(
+            geminiApi = gemini,
+            offlineTranslator = offline,
+            settingsProvider = { AppSettings(geminiApiKey = "AIza-valid") }
+        )
+        val repo = TranslationRepository(ocrDao, cacheDao, service)
+
+        val result = repo.translateParagraph("p1", "This is a test paragraph.").getOrThrow()
+
+        assertEquals("Bản dịch dự phòng offline.", result.translatedText)
+        assertEquals(TranslationProvider.MLKIT_OFFLINE, result.provider)
+        assertEquals(1, gemini.paragraphCalls)
+        assertEquals(1, offline.calls)
+        assertEquals("Bản dịch dự phòng offline.", ocrDao.paragraphTranslations["p1"])
+    }
+
+    @Test
+    fun translateFailsWithHelpfulMessageWhenBothGeminiAndOfflineUnavailable() = runTest {
+        val ocrDao = FakeOcrDao()
+        val cacheDao = FakeTranslationDao()
+        val gemini = FakeGeminiTranslationApi(
+            sentenceResult = Result.failure(IOException("Network error"))
+        )
+        val offline = FakeOfflineTranslator(downloaded = false)
+        val service = HybridTranslationService(
+            geminiApi = gemini,
+            offlineTranslator = offline,
+            settingsProvider = { AppSettings(geminiApiKey = "AIza-key") }
+        )
+        val repo = TranslationRepository(ocrDao, cacheDao, service)
+
+        val result = repo.translateSentence("s3", "Test sentence.", "Test sentence.")
+        assertTrue(result.isFailure)
+        val msg = result.exceptionOrNull()?.message.orEmpty()
+        assertTrue(msg.contains("Gemini") && msg.contains("Offline"))
+    }
+
+    @Test
+    fun explainSentenceCachesJsonAndRequiresApiKeyWhenMissing() = runTest {
+        val ocrDao = FakeOcrDao()
+        val cacheDao = FakeTranslationDao()
+        val gemini = FakeGeminiTranslationApi()
+        val offline = FakeOfflineTranslator()
+
+        // Thiếu API key -> báo lỗi rõ ràng
+        val noKeyRepo = TranslationRepository(
+            ocrDao,
+            cacheDao,
+            HybridTranslationService(gemini, offline) { AppSettings(geminiApiKey = "") }
+        )
+        val noKeyResult = noKeyRepo.explainSentence("s4", "She finished the book.", "She finished the book.")
+        assertTrue(noKeyResult.isFailure)
+        assertTrue(noKeyResult.exceptionOrNull()?.message?.contains("Gemini API Key") == true)
+
+        // Có API key -> gọi Gemini 1 lần, lưu cache + OcrDao, lần 2 hit cache
+        val withKeyRepo = TranslationRepository(
+            ocrDao,
+            cacheDao,
+            HybridTranslationService(gemini, offline) { AppSettings(geminiApiKey = "AIza-key") }
+        )
+        val first = withKeyRepo.explainSentence("s4", "She finished the book.", "She finished the book.").getOrThrow()
+        assertEquals("Cô ấy đã hoàn thành cuốn sách.", first.translation)
+        assertEquals(1, first.keyVocabulary.size)
+        assertNotNull(ocrDao.sentenceExplanations["s4"])
+        assertEquals("Cô ấy đã hoàn thành cuốn sách.", ocrDao.sentenceTranslations["s4"])
+        assertEquals(1, gemini.explainCalls)
+
+        val second = withKeyRepo.explainSentence("s4", "She finished the book.", "She finished the book.").getOrThrow()
+        assertEquals(first, second)
+        assertEquals(1, gemini.explainCalls)
+    }
+
+    @Test
+    fun lookupWordFallsBackToOfflineAndCachesResult() = runTest {
+        val ocrDao = FakeOcrDao()
+        val cacheDao = FakeTranslationDao()
+        val gemini = FakeGeminiTranslationApi()
+        val offline = FakeOfflineTranslator(
+            downloaded = true,
+            translateResult = Result.success("kiên cường")
+        )
+        val repo = TranslationRepository(
+            ocrDao,
+            cacheDao,
+            HybridTranslationService(gemini, offline) { AppSettings(geminiApiKey = "") }
+        )
+
+        val first = repo.lookupWordInContext("Resilient", "Teams must stay resilient.").getOrThrow()
+        assertEquals("Resilient", first.word)
+        assertEquals("kiên cường", first.meaning)
+        assertTrue(first.usageNote.contains("offline", ignoreCase = true))
+        assertEquals(1, offline.calls)
+
+        // Lần 2 khác chữ hoa/thường vẫn hit cache
+        val second = repo.lookupWordInContext("resilient", "Teams must stay resilient.").getOrThrow()
+        assertEquals("kiên cường", second.meaning)
+        assertEquals(1, offline.calls)
+    }
+}
