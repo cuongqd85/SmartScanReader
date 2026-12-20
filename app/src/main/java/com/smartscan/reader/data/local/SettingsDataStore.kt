@@ -1,0 +1,138 @@
+package com.smartscan.reader.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import java.io.IOException
+
+private val Context.smartScanDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "smartscan_settings"
+)
+
+enum class OcrMode(
+    val displayName: String,
+    val shortLabel: String,
+    val description: String
+) {
+    MLKIT_OFFLINE(
+        displayName = "ML Kit Offline",
+        shortLabel = "Offline",
+        description = "Miễn phí, chạy ngay trên máy không cần mạng, hỗ trợ nhận diện bố cục 2 cột."
+    ),
+    GEMINI_PRO(
+        displayName = "AI OCR Pro (Gemini)",
+        shortLabel = "AI Pro",
+        description = "Độ chính xác cao cho sách 2 cột, tiêu đề, chữ mờ và tiếng Việt có dấu (cần Gemini API Key)."
+    );
+
+    companion object {
+        fun fromName(name: String?): OcrMode {
+            return entries.firstOrNull { it.name == name } ?: MLKIT_OFFLINE
+        }
+    }
+}
+
+data class AppSettings(
+    val geminiApiKey: String = "",
+    val geminiModel: String = SettingsDataStore.DEFAULT_GEMINI_MODEL,
+    val defaultOcrMode: OcrMode = OcrMode.MLKIT_OFFLINE,
+    val ttsSpeed: Float = SettingsDataStore.DEFAULT_TTS_SPEED,
+    val readerFontSizeSp: Float = SettingsDataStore.DEFAULT_READER_FONT_SIZE_SP
+) {
+    val hasGeminiApiKey: Boolean get() = geminiApiKey.isNotBlank()
+}
+
+class SettingsDataStore(
+    private val dataStore: DataStore<Preferences>
+) {
+    constructor(context: Context) : this(context.applicationContext.smartScanDataStore)
+
+    val settingsFlow: Flow<AppSettings> = dataStore.data
+        .catch { err ->
+            if (err is IOException) emit(emptyPreferences()) else throw err
+        }
+        .map { prefs ->
+            AppSettings(
+                geminiApiKey = prefs[KEY_GEMINI_API_KEY].orEmpty().trim(),
+                geminiModel = sanitizeModelName(prefs[KEY_GEMINI_MODEL]),
+                defaultOcrMode = OcrMode.fromName(prefs[KEY_DEFAULT_OCR_MODE]),
+                ttsSpeed = (prefs[KEY_TTS_SPEED] ?: DEFAULT_TTS_SPEED)
+                    .coerceIn(MIN_TTS_SPEED, MAX_TTS_SPEED),
+                readerFontSizeSp = (prefs[KEY_READER_FONT_SIZE_SP] ?: DEFAULT_READER_FONT_SIZE_SP)
+                    .coerceIn(MIN_READER_FONT_SIZE_SP, MAX_READER_FONT_SIZE_SP)
+            )
+        }
+
+    suspend fun getSettings(): AppSettings = settingsFlow.first()
+
+    suspend fun setGeminiApiKey(apiKey: String) {
+        dataStore.edit { prefs ->
+            prefs[KEY_GEMINI_API_KEY] = apiKey.trim()
+        }
+    }
+
+    suspend fun setGeminiModel(model: String) {
+        dataStore.edit { prefs ->
+            prefs[KEY_GEMINI_MODEL] = sanitizeModelName(model)
+        }
+    }
+
+    suspend fun setDefaultOcrMode(mode: OcrMode) {
+        dataStore.edit { prefs ->
+            prefs[KEY_DEFAULT_OCR_MODE] = mode.name
+        }
+    }
+
+    suspend fun setTtsSpeed(speed: Float) {
+        dataStore.edit { prefs ->
+            prefs[KEY_TTS_SPEED] = speed.coerceIn(MIN_TTS_SPEED, MAX_TTS_SPEED)
+        }
+    }
+
+    suspend fun setReaderFontSizeSp(sizeSp: Float) {
+        dataStore.edit { prefs ->
+            prefs[KEY_READER_FONT_SIZE_SP] = sizeSp.coerceIn(
+                MIN_READER_FONT_SIZE_SP,
+                MAX_READER_FONT_SIZE_SP
+            )
+        }
+    }
+
+    companion object {
+        const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_TTS_SPEED = 1.0f
+        const val MIN_TTS_SPEED = 0.6f
+        const val MAX_TTS_SPEED = 1.5f
+        const val DEFAULT_READER_FONT_SIZE_SP = 17f
+        const val MIN_READER_FONT_SIZE_SP = 13f
+        const val MAX_READER_FONT_SIZE_SP = 26f
+
+        val PRESET_GEMINI_MODELS = listOf(
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-2.0-flash"
+        )
+
+        val PRESET_TTS_SPEEDS = listOf(0.6f, 0.75f, 1.0f, 1.25f)
+
+        private val KEY_GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
+        private val KEY_GEMINI_MODEL = stringPreferencesKey("gemini_model")
+        private val KEY_DEFAULT_OCR_MODE = stringPreferencesKey("default_ocr_mode")
+        private val KEY_TTS_SPEED = floatPreferencesKey("tts_speed")
+        private val KEY_READER_FONT_SIZE_SP = floatPreferencesKey("reader_font_size_sp")
+
+        fun sanitizeModelName(raw: String?): String {
+            val cleaned = raw?.trim()?.removePrefix("models/")?.trim().orEmpty()
+            return cleaned.ifEmpty { DEFAULT_GEMINI_MODEL }
+        }
+    }
+}

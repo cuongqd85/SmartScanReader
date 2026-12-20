@@ -1,0 +1,585 @@
+package com.smartscan.reader.ui.reader
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
+import androidx.compose.material.icons.automirrored.rounded.NavigateNext
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.smartscan.reader.data.local.OcrMode
+import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.data.local.entity.OcrSource
+import com.smartscan.reader.data.local.entity.OcrStatus
+import com.smartscan.reader.data.local.entity.PageEntity
+import com.smartscan.reader.data.local.entity.SentenceEntity
+import com.smartscan.reader.data.repository.OcrRepository
+import com.smartscan.reader.data.repository.ParagraphWithSentences
+import kotlin.math.roundToInt
+
+@Composable
+fun ReaderPane(
+    page: PageEntity,
+    pageIndex: Int,
+    totalPages: Int,
+    paragraphs: List<ParagraphWithSentences>,
+    fontSizeSp: Float,
+    defaultOcrMode: OcrMode,
+    hasGeminiApiKey: Boolean,
+    isOcrBusy: Boolean,
+    onPreviousPage: () -> Unit,
+    onNextPage: () -> Unit,
+    onFontSizeChange: (Float) -> Unit,
+    onRunPageOcr: (OcrMode) -> Unit,
+    onRunAllPagesOcr: (OcrMode) -> Unit,
+    onEditParagraph: (paragraphId: String, newText: String) -> Unit,
+    onNotify: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var selectedSentence by remember(page.id) { mutableStateOf<SentenceEntity?>(null) }
+    var editingTarget by remember { mutableStateOf<Pair<Int, ParagraphWithSentences>?>(null) }
+    var selectedModeForRun by remember(defaultOcrMode) { mutableStateOf(defaultOcrMode) }
+    var ocrMenuExpanded by remember { mutableStateOf(false) }
+
+    // Nếu câu đang chọn không còn tồn tại sau khi chỉnh sửa/OCR lại thì bỏ chọn.
+    LaunchedEffect(paragraphs) {
+        val currentId = selectedSentence?.id ?: return@LaunchedEffect
+        val refreshed = paragraphs.asSequence()
+            .flatMap { it.sentences.asSequence() }
+            .firstOrNull { it.id == currentId }
+        selectedSentence = refreshed
+    }
+
+    val fullPageText = remember(paragraphs) { OcrRepository.buildPageText(paragraphs) }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+    ) {
+        // Thanh điều khiển Reader: chuyển trang, cỡ chữ A-/A+, copy trang, chạy lại OCR
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 1.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                IconButton(
+                    onClick = onPreviousPage,
+                    enabled = pageIndex > 0,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.NavigateBefore,
+                        contentDescription = "Trang trước"
+                    )
+                }
+                Text(
+                    text = "Tr.${pageIndex + 1}/$totalPages",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                IconButton(
+                    onClick = onNextPage,
+                    enabled = pageIndex < totalPages - 1,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.NavigateNext,
+                        contentDescription = "Trang sau"
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(6.dp))
+
+                TextButton(
+                    onClick = { onFontSizeChange(fontSizeSp - 1f) },
+                    enabled = fontSizeSp > SettingsDataStore.MIN_READER_FONT_SIZE_SP,
+                    contentPadding = PaddingValues(horizontal = 8.dp)
+                ) {
+                    Text("A-")
+                }
+                Text(
+                    text = "${fontSizeSp.roundToInt()}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                TextButton(
+                    onClick = { onFontSizeChange(fontSizeSp + 1f) },
+                    enabled = fontSizeSp < SettingsDataStore.MAX_READER_FONT_SIZE_SP,
+                    contentPadding = PaddingValues(horizontal = 8.dp)
+                ) {
+                    Text("A+")
+                }
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                TextButton(
+                    onClick = {
+                        copyTextToClipboard(context, "Trang ${pageIndex + 1}", fullPageText)
+                        onNotify("Đã copy toàn bộ trang ${pageIndex + 1}")
+                    },
+                    enabled = fullPageText.isNotBlank(),
+                    contentPadding = PaddingValues(horizontal = 10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Copy trang")
+                }
+
+                Box {
+                    TextButton(
+                        onClick = { ocrMenuExpanded = true },
+                        enabled = !isOcrBusy,
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("OCR")
+                    }
+                    DropdownMenu(
+                        expanded = ocrMenuExpanded,
+                        onDismissRequest = { ocrMenuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Quét lại trang (Offline)") },
+                            leadingIcon = { Icon(Icons.Rounded.DocumentScanner, contentDescription = null) },
+                            onClick = {
+                                ocrMenuExpanded = false
+                                onRunPageOcr(OcrMode.MLKIT_OFFLINE)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Quét lại trang (AI Pro)") },
+                            leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+                            onClick = {
+                                ocrMenuExpanded = false
+                                onRunPageOcr(OcrMode.GEMINI_PRO)
+                            }
+                        )
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("OCR tất cả ($totalPages trang) • Offline") },
+                            onClick = {
+                                ocrMenuExpanded = false
+                                onRunAllPagesOcr(OcrMode.MLKIT_OFFLINE)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("OCR tất cả ($totalPages trang) • AI Pro") },
+                            onClick = {
+                                ocrMenuExpanded = false
+                                onRunAllPagesOcr(OcrMode.GEMINI_PRO)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Nội dung chính
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when {
+                page.ocrStatus == OcrStatus.PENDING && paragraphs.isEmpty() -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator()
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = "Đang nhận dạng văn bản...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                paragraphs.isEmpty() -> {
+                    ReaderEmptyState(
+                        pageIndex = pageIndex,
+                        totalPages = totalPages,
+                        ocrStatus = page.ocrStatus,
+                        selectedMode = selectedModeForRun,
+                        hasGeminiApiKey = hasGeminiApiKey,
+                        isOcrBusy = isOcrBusy,
+                        onModeChange = { selectedModeForRun = it },
+                        onRunPageOcr = { onRunPageOcr(selectedModeForRun) },
+                        onRunAllPagesOcr = { onRunAllPagesOcr(selectedModeForRun) }
+                    )
+                }
+
+                else -> {
+                    LazyColumn(
+                        contentPadding = PaddingValues(
+                            start = 14.dp,
+                            end = 14.dp,
+                            top = 12.dp,
+                            bottom = if (selectedSentence != null) 20.dp else 32.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        item(key = "ocr_source_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val sourceLabel = when (page.ocrSource) {
+                                    OcrSource.GEMINI -> "Gemini AI Pro"
+                                    OcrSource.MLKIT -> "ML Kit Offline"
+                                    else -> "OCR"
+                                }
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    shape = RoundedCornerShape(20.dp)
+                                ) {
+                                    Text(
+                                        text = "$sourceLabel • ${paragraphs.size} khổ",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "Chạm vào câu để chọn & copy",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        itemsIndexed(
+                            items = paragraphs,
+                            key = { _, item -> item.paragraph.id }
+                        ) { idx, item ->
+                            ParagraphCard(
+                                paragraphIndex = idx,
+                                item = item,
+                                fontSizeSp = fontSizeSp,
+                                selectedSentenceId = selectedSentence?.id,
+                                onSentenceClick = { sentence ->
+                                    selectedSentence = if (selectedSentence?.id == sentence.id) {
+                                        null
+                                    } else {
+                                        sentence
+                                    }
+                                },
+                                onCopyParagraph = { text ->
+                                    copyTextToClipboard(context, "Khổ ${idx + 1}", text)
+                                    onNotify("Đã copy khổ ${idx + 1}")
+                                },
+                                onEditParagraph = { target ->
+                                    editingTarget = idx to target
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Thanh hành động nhanh khi người dùng chạm vào 1 câu
+        AnimatedVisibility(
+            visible = selectedSentence != null,
+            enter = slideInVertically(initialOffsetY = { it }),
+            exit = slideOutVertically(targetOffsetY = { it })
+        ) {
+            selectedSentence?.let { sentence ->
+                SentenceQuickActionBar(
+                    sentenceText = sentence.text,
+                    onCopy = {
+                        copyTextToClipboard(context, "Câu tiếng Anh", sentence.text)
+                        onNotify("Đã copy câu đã chọn")
+                    },
+                    onPhase3Placeholder = { featureName ->
+                        onNotify("$featureName sẽ hoàn thiện ở Đợt 3")
+                    },
+                    onDismiss = { selectedSentence = null }
+                )
+            }
+        }
+    }
+
+    editingTarget?.let { (idx, target) ->
+        EditParagraphDialog(
+            paragraphNumber = idx + 1,
+            initialText = target.paragraph.text,
+            onConfirm = { newText ->
+                editingTarget = null
+                onEditParagraph(target.paragraph.id, newText)
+            },
+            onDismiss = { editingTarget = null }
+        )
+    }
+}
+
+@Composable
+private fun ReaderEmptyState(
+    pageIndex: Int,
+    totalPages: Int,
+    ocrStatus: String,
+    selectedMode: OcrMode,
+    hasGeminiApiKey: Boolean,
+    isOcrBusy: Boolean,
+    onModeChange: (OcrMode) -> Unit,
+    onRunPageOcr: () -> Unit,
+    onRunAllPagesOcr: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DocumentScanner,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(44.dp)
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = when (ocrStatus) {
+                        OcrStatus.DONE -> "Không phát hiện chữ trên trang ${pageIndex + 1}"
+                        OcrStatus.ERROR -> "Lần OCR trước gặp lỗi"
+                        else -> "Trang ${pageIndex + 1} chưa được tách văn bản"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Chạy OCR để đọc mượt dạng sách, tự nối dòng bị ngắt và tách câu thông minh.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OcrMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = selectedMode == mode,
+                            onClick = { onModeChange(mode) },
+                            label = { Text(mode.shortLabel) }
+                        )
+                    }
+                }
+
+                if (selectedMode == OcrMode.GEMINI_PRO && !hasGeminiApiKey) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Cần nhập Gemini API Key trong mục Cài đặt để dùng AI Pro.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+                Button(
+                    onClick = onRunPageOcr,
+                    enabled = !isOcrBusy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Chạy OCR trang này")
+                }
+
+                if (totalPages > 1) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onRunAllPagesOcr,
+                        enabled = !isOcrBusy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("OCR toàn bộ ($totalPages trang)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SentenceQuickActionBar(
+    sentenceText: String,
+    onCopy: () -> Unit,
+    onPhase3Placeholder: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp,
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = sentenceText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Bỏ chọn câu",
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalButton(onClick = onCopy) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Copy câu")
+                }
+                OutlinedButton(onClick = { onPhase3Placeholder("Dịch câu") }) {
+                    Icon(
+                        imageVector = Icons.Rounded.Translate,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Dịch")
+                }
+                OutlinedButton(onClick = { onPhase3Placeholder("Đọc phát âm TTS") }) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Nghe")
+                }
+                OutlinedButton(onClick = { onPhase3Placeholder("Lưu từ vựng") }) {
+                    Icon(
+                        imageVector = Icons.Rounded.BookmarkAdd,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Lưu từ")
+                }
+            }
+        }
+    }
+}
+
+private fun copyTextToClipboard(context: Context, label: String, text: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+}

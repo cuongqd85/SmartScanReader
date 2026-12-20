@@ -29,6 +29,7 @@ import com.smartscan.reader.AppContainer
 import com.smartscan.reader.ui.library.LibraryScreen
 import com.smartscan.reader.ui.library.LibraryViewModel
 import com.smartscan.reader.ui.settings.SettingsScreen
+import com.smartscan.reader.ui.settings.SettingsViewModel
 import com.smartscan.reader.ui.viewer.DocumentDetailScreen
 import com.smartscan.reader.ui.viewer.DocumentDetailViewModel
 import com.smartscan.reader.ui.vocab.VocabScreen
@@ -115,7 +116,14 @@ fun AppNavGraph(container: AppContainer) {
                 }
 
                 composable(Routes.SETTINGS) {
-                    SettingsScreen(repository = container.documentRepository)
+                    val vm: SettingsViewModel = viewModel(
+                        factory = SettingsViewModel.factory(
+                            settingsDataStore = container.settingsDataStore,
+                            documentRepository = container.documentRepository,
+                            geminiApi = container.geminiClient
+                        )
+                    )
+                    SettingsScreen(viewModel = vm)
                 }
 
                 composable(
@@ -129,7 +137,9 @@ fun AppNavGraph(container: AppContainer) {
                     val vm: DocumentDetailViewModel = viewModel(
                         factory = DocumentDetailViewModel.factory(
                             documentId = documentId,
-                            repository = container.documentRepository
+                            repository = container.documentRepository,
+                            ocrRepository = container.ocrRepository,
+                            settingsDataStore = container.settingsDataStore
                         )
                     )
                     DocumentDetailScreen(

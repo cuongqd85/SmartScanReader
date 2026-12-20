@@ -1,0 +1,373 @@
+package com.smartscan.reader.data.repository
+
+import com.smartscan.reader.data.local.AppSettings
+import com.smartscan.reader.data.local.OcrMode
+import com.smartscan.reader.data.local.dao.DocumentDao
+import com.smartscan.reader.data.local.dao.OcrDao
+import com.smartscan.reader.data.local.entity.DocumentEntity
+import com.smartscan.reader.data.local.entity.OcrSource
+import com.smartscan.reader.data.local.entity.OcrStatus
+import com.smartscan.reader.data.local.entity.PageEntity
+import com.smartscan.reader.data.local.entity.ParagraphEntity
+import com.smartscan.reader.data.local.entity.SentenceEntity
+import com.smartscan.reader.domain.ocr.NormalizedRect
+import com.smartscan.reader.domain.ocr.OcrBlock
+import com.smartscan.reader.domain.ocr.OcrPageResult
+import com.smartscan.reader.domain.ocr.OcrRunner
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class OcrRepositoryTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private class InMemoryDocumentDao : DocumentDao {
+        private val docs = MutableStateFlow<List<DocumentEntity>>(emptyList())
+        val pages = MutableStateFlow<List<PageEntity>>(emptyList())
+
+        override fun observeAllDocuments(): Flow<List<DocumentEntity>> = docs
+        override fun observeDocument(documentId: String): Flow<DocumentEntity?> =
+            docs.map { it.firstOrNull { d -> d.id == documentId } }
+        override suspend fun getDocumentById(documentId: String): DocumentEntity? =
+            docs.value.firstOrNull { it.id == documentId }
+        override fun observeFolders(): Flow<List<String>> = docs.map { emptyList() }
+        override suspend fun upsertDocument(document: DocumentEntity) {
+            docs.value = docs.value.filterNot { it.id == document.id } + document
+        }
+        override suspend fun updateDocumentTitle(documentId: String, title: String, updatedAt: Long) {}
+        override suspend fun updateDocumentFolder(documentId: String, folderName: String, updatedAt: Long) {}
+        override suspend fun updateDocumentMeta(
+            documentId: String,
+            pdfPath: String,
+            coverImagePath: String,
+            pageCount: Int,
+            updatedAt: Long
+        ) {}
+        override suspend fun deleteDocumentById(documentId: String) {}
+        override fun observePages(documentId: String): Flow<List<PageEntity>> =
+            pages.map { list -> list.filter { it.documentId == documentId }.sortedBy { it.pageIndex } }
+        override suspend fun getPagesByDocument(documentId: String): List<PageEntity> =
+            pages.value.filter { it.documentId == documentId }.sortedBy { it.pageIndex }
+        override suspend fun getPageById(pageId: String): PageEntity? =
+            pages.value.firstOrNull { it.id == pageId }
+        override suspend fun upsertPage(page: PageEntity) {
+            pages.value = pages.value.filterNot { it.id == page.id } + page
+        }
+        override suspend fun upsertPages(pages: List<PageEntity>) {
+            val ids = pages.map { it.id }.toSet()
+            this.pages.value = this.pages.value.filterNot { it.id in ids } + pages
+        }
+        override suspend fun deletePageById(pageId: String) {}
+        override suspend fun updatePageIndex(pageId: String, pageIndex: Int) {}
+        override suspend fun updatePageImageAndFilter(
+            pageId: String,
+            imagePath: String,
+            originalImagePath: String,
+            filterType: String,
+            rotationDegrees: Int,
+            width: Int,
+            height: Int
+        ) {}
+
+        fun setPageOcrState(pageId: String, status: String, source: String) {
+            pages.value = pages.value.map {
+                if (it.id == pageId) it.copy(ocrStatus = status, ocrSource = source) else it
+            }
+        }
+    }
+
+    private class InMemoryOcrDao(
+        private val documentDao: InMemoryDocumentDao
+    ) : OcrDao {
+        private val paragraphs = MutableStateFlow<List<ParagraphEntity>>(emptyList())
+        private val sentences = MutableStateFlow<List<SentenceEntity>>(emptyList())
+
+        override fun observeParagraphs(pageId: String): Flow<List<ParagraphEntity>> =
+            paragraphs.map { list -> list.filter { it.pageId == pageId }.sortedBy { it.orderIndex } }
+
+        override suspend fun getParagraphsForPage(pageId: String): List<ParagraphEntity> =
+            paragraphs.value.filter { it.pageId == pageId }.sortedBy { it.orderIndex }
+
+        override suspend fun getParagraphById(paragraphId: String): ParagraphEntity? =
+            paragraphs.value.firstOrNull { it.id == paragraphId }
+
+        override suspend fun upsertParagraphs(paragraphs: List<ParagraphEntity>) {
+            val ids = paragraphs.map { it.id }.toSet()
+            this.paragraphs.value = this.paragraphs.value.filterNot { it.id in ids } + paragraphs
+        }
+
+        override suspend fun deleteParagraphsForPage(pageId: String) {
+            val removedIds = paragraphs.value.filter { it.pageId == pageId }.map { it.id }.toSet()
+            paragraphs.value = paragraphs.value.filterNot { it.pageId == pageId }
+            sentences.value = sentences.value.filterNot { it.paragraphId in removedIds }
+        }
+
+        override suspend fun updateParagraphText(paragraphId: String, text: String) {
+            paragraphs.value = paragraphs.value.map {
+                if (it.id == paragraphId) it.copy(text = text) else it
+            }
+        }
+
+        override suspend fun updateParagraphTextAndClearTranslation(paragraphId: String, text: String) {
+            paragraphs.value = paragraphs.value.map {
+                if (it.id == paragraphId) it.copy(text = text, translatedText = null) else it
+            }
+        }
+
+        override suspend fun updateParagraphTranslation(paragraphId: String, translatedText: String?) {
+            paragraphs.value = paragraphs.value.map {
+                if (it.id == paragraphId) it.copy(translatedText = translatedText) else it
+            }
+        }
+
+        override fun observeSentences(paragraphId: String): Flow<List<SentenceEntity>> =
+            sentences.map { list -> list.filter { it.paragraphId == paragraphId }.sortedBy { it.orderIndex } }
+
+        override fun observeSentencesForPage(pageId: String): Flow<List<SentenceEntity>> =
+            combine(paragraphs, sentences) { pList, sList ->
+                val pOrder = pList.filter { it.pageId == pageId }.associate { it.id to it.orderIndex }
+                sList.filter { it.paragraphId in pOrder }
+                    .sortedWith(compareBy({ pOrder[it.paragraphId] ?: 0 }, { it.orderIndex }))
+            }
+
+        override suspend fun getSentencesForPage(pageId: String): List<SentenceEntity> =
+            observeSentencesForPage(pageId).first()
+
+        override suspend fun getSentencesForParagraph(paragraphId: String): List<SentenceEntity> =
+            sentences.value.filter { it.paragraphId == paragraphId }.sortedBy { it.orderIndex }
+
+        override suspend fun upsertSentences(sentences: List<SentenceEntity>) {
+            val ids = sentences.map { it.id }.toSet()
+            this.sentences.value = this.sentences.value.filterNot { it.id in ids } + sentences
+        }
+
+        override suspend fun deleteSentencesForParagraph(paragraphId: String) {
+            sentences.value = sentences.value.filterNot { it.paragraphId == paragraphId }
+        }
+
+        override suspend fun updateSentenceTranslation(sentenceId: String, translatedText: String?) {}
+        override suspend fun updateSentenceExplanation(sentenceId: String, explanationJson: String?) {}
+
+        override suspend fun updatePageOcrStatus(pageId: String, status: String, source: String) {
+            documentDao.setPageOcrState(pageId, status, source)
+        }
+    }
+
+    private fun createTempPage(docId: String, id: String, index: Int): PageEntity {
+        val img = tempFolder.newFile("$id.jpg").apply { writeText("fake-image") }
+        return PageEntity(
+            id = id,
+            documentId = docId,
+            pageIndex = index,
+            imagePath = img.absolutePath
+        )
+    }
+
+    @Test
+    fun runOcrForPageNormalizesSplitsAndPersistsNormalizedBboxes() = runTest {
+        val docDao = InMemoryDocumentDao()
+        val ocrDao = InMemoryOcrDao(docDao)
+        val page = createTempPage("doc-1", "page-1", 0)
+        docDao.upsertPage(page)
+
+        val runner = object : OcrRunner {
+            override suspend fun recognize(imageFile: File, mode: OcrMode): Result<OcrPageResult> {
+                assertEquals(OcrMode.MLKIT_OFFLINE, mode)
+                return Result.success(
+                    OcrPageResult(
+                        source = OcrSource.MLKIT,
+                        blocks = listOf(
+                            OcrBlock(
+                                text = "Dr. Smith ran an exam-\nple test. Result was 3.14!",
+                                bbox = NormalizedRect(0.1f, 0.2f, 1.3f, 0.5f) // right vượt 1f sẽ được clamp
+                            ),
+                            OcrBlock(text = "   ", bbox = NormalizedRect.EMPTY)
+                        ),
+                        imageWidth = 1000,
+                        imageHeight = 1400
+                    )
+                )
+            }
+        }
+
+        var seq = 0
+        val repo = OcrRepository(
+            documentDao = docDao,
+            ocrDao = ocrDao,
+            ocrRunner = runner,
+            settingsProvider = { AppSettings(defaultOcrMode = OcrMode.MLKIT_OFFLINE) },
+            idGenerator = { "gen-${++seq}" }
+        )
+
+        val content = repo.runOcrForPage("page-1").getOrThrow()
+        assertEquals(OcrStatus.DONE, content.page.ocrStatus)
+        assertEquals(OcrSource.MLKIT, content.page.ocrSource)
+        assertEquals(1, content.paragraphs.size)
+
+        val p = content.paragraphs[0]
+        assertEquals("Dr. Smith ran an example test. Result was 3.14!", p.paragraph.text)
+        assertEquals(1.0f, p.paragraph.bboxRight, 0.0001f)
+        assertEquals(
+            listOf("Dr. Smith ran an example test.", "Result was 3.14!"),
+            p.sentences.map { it.text }
+        )
+
+        val observed = repo.observePageContent("page-1").first()
+        assertEquals(1, observed.size)
+        assertEquals(2, observed[0].sentences.size)
+        assertEquals(OcrStatus.DONE, docDao.getPageById("page-1")?.ocrStatus)
+    }
+
+    @Test
+    fun runOcrForPageFailureSetsErrorWhenEmptyButPreservesPreviousParagraphs() = runTest {
+        val docDao = InMemoryDocumentDao()
+        val ocrDao = InMemoryOcrDao(docDao)
+        docDao.upsertPage(createTempPage("doc-1", "page-1", 0))
+
+        var shouldFail = true
+        val runner = object : OcrRunner {
+            override suspend fun recognize(imageFile: File, mode: OcrMode): Result<OcrPageResult> {
+                return if (shouldFail) {
+                    Result.failure(IllegalStateException("Network down"))
+                } else {
+                    Result.success(
+                        OcrPageResult(
+                            source = OcrSource.MLKIT,
+                            blocks = listOf(OcrBlock("Saved text. Keep me.", NormalizedRect(0f, 0f, 1f, 0.5f))),
+                            imageWidth = 800,
+                            imageHeight = 1200
+                        )
+                    )
+                }
+            }
+        }
+
+        val repo = OcrRepository(docDao, ocrDao, runner, { AppSettings() })
+
+        // Lần đầu thất bại khi chưa có dữ liệu -> status = ERROR
+        val firstFail = repo.runOcrForPage("page-1")
+        assertTrue(firstFail.isFailure)
+        assertEquals(OcrStatus.ERROR, docDao.getPageById("page-1")?.ocrStatus)
+
+        // Lần 2 thành công bằng Offline
+        shouldFail = false
+        repo.runOcrForPage("page-1", modeOverride = OcrMode.MLKIT_OFFLINE).getOrThrow()
+        assertEquals(OcrStatus.DONE, docDao.getPageById("page-1")?.ocrStatus)
+
+        // Lần 3 thử lại AI Pro nhưng mất mạng -> giữ nguyên text cũ & status DONE
+        shouldFail = true
+        val secondFail = repo.runOcrForPage("page-1", modeOverride = OcrMode.GEMINI_PRO)
+        assertTrue(secondFail.isFailure)
+        assertEquals(OcrStatus.DONE, docDao.getPageById("page-1")?.ocrStatus)
+        val preserved = repo.observePageContent("page-1").first()
+        assertEquals(1, preserved.size)
+        assertEquals("Saved text. Keep me.", preserved[0].paragraph.text)
+    }
+
+    @Test
+    fun runOcrForDocumentReportsProgressSkipsDoneAndHandlesPartialFailure() = runTest {
+        val docDao = InMemoryDocumentDao()
+        val ocrDao = InMemoryOcrDao(docDao)
+        val p1 = createTempPage("doc-1", "p1", 0).copy(ocrStatus = OcrStatus.DONE)
+        val p2 = createTempPage("doc-1", "p2", 1)
+        val p3 = createTempPage("doc-1", "p3", 2)
+        docDao.upsertPages(listOf(p1, p2, p3))
+
+        val runner = object : OcrRunner {
+            override suspend fun recognize(imageFile: File, mode: OcrMode): Result<OcrPageResult> {
+                return if (imageFile.name.startsWith("p3")) {
+                    Result.failure(RuntimeException("Bad page"))
+                } else {
+                    Result.success(
+                        OcrPageResult(
+                            source = OcrSource.GEMINI,
+                            blocks = listOf(OcrBlock("Hello world. Second sentence.")),
+                            imageWidth = 500,
+                            imageHeight = 700
+                        )
+                    )
+                }
+            }
+        }
+
+        val repo = OcrRepository(docDao, ocrDao, runner, { AppSettings(defaultOcrMode = OcrMode.GEMINI_PRO) })
+        val progressEvents = mutableListOf<OcrProgress>()
+
+        val summary = repo.runOcrForDocument(
+            documentId = "doc-1",
+            skipAlreadyDone = true,
+            onProgress = { progressEvents.add(it) }
+        ).getOrThrow()
+
+        assertEquals(2, progressEvents.size)
+        assertEquals("Trang 2", progressEvents[0].pageLabel)
+        assertEquals("Trang 3", progressEvents[1].pageLabel)
+        assertEquals(1, summary.processedPages)
+        assertEquals(1, summary.failedPages)
+        assertEquals(2, summary.totalPages)
+        assertEquals(1, summary.totalParagraphs)
+        assertEquals(2, summary.totalSentences)
+        assertEquals("Bad page", summary.firstErrorMessage)
+    }
+
+    @Test
+    fun updateParagraphTextClearsTranslationResplitsSentencesAndRejectsBlank() = runTest {
+        val docDao = InMemoryDocumentDao()
+        val ocrDao = InMemoryOcrDao(docDao)
+        docDao.upsertPage(createTempPage("doc-1", "p1", 0))
+        ocrDao.upsertParagraphs(
+            listOf(
+                ParagraphEntity(
+                    id = "para-1",
+                    pageId = "p1",
+                    orderIndex = 0,
+                    text = "Old text.",
+                    translatedText = "Văn bản cũ."
+                )
+            )
+        )
+        ocrDao.upsertSentences(
+            listOf(SentenceEntity("s-old", "para-1", 0, "Old text."))
+        )
+
+        val repo = OcrRepository(
+            documentDao = docDao,
+            ocrDao = ocrDao,
+            ocrRunner = object : OcrRunner {
+                override suspend fun recognize(imageFile: File, mode: OcrMode): Result<OcrPageResult> =
+                    error("Not used")
+            },
+            settingsProvider = { AppSettings() }
+        )
+
+        assertTrue(repo.updateParagraphText("para-1", "   \n  ").isFailure)
+
+        val updated = repo.updateParagraphText(
+            "para-1",
+            "Mr. Lee arrived\nearly.  \"Ready?\"   he asked."
+        ).getOrThrow()
+
+        assertEquals("Mr. Lee arrived early. \"Ready?\" he asked.", updated.paragraph.text)
+        assertNull(updated.paragraph.translatedText)
+        assertEquals(
+            listOf("Mr. Lee arrived early.", "\"Ready?\" he asked."),
+            updated.sentences.map { it.text }
+        )
+
+        val storedSentences = ocrDao.getSentencesForParagraph("para-1")
+        assertEquals(2, storedSentences.size)
+        assertEquals("Mr. Lee arrived early.", storedSentences[0].text)
+    }
+}
