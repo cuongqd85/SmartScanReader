@@ -127,14 +127,14 @@ class SampleDocumentGenerator {
                     contentWidth
                 )
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(14f, 1.38f)
+                    .setLineSpacing(10f, 1.28f)
                     .setIncludePad(false)
                     .build()
                 canvas.save()
                 canvas.translate(marginX, cursorY)
                 layout.draw(canvas)
                 canvas.restore()
-                cursorY += layout.height + 84f
+                cursorY += layout.height + 54f
             }
 
             // Footer nhẹ rõ nét tách xa khổ văn cuối để OCR không ghép dính.

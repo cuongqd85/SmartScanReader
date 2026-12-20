@@ -13,7 +13,7 @@
 - [x] **Đợt 2 (v0.2.0):** Hybrid OCR (ML Kit Offline + Gemini Vision Pro), Chuẩn hóa văn bản, Bộ tách Khổ/Câu thông minh & Màn hình Reader cho Copy từng câu/khổ.
 - [x] **Đợt 3 (v0.3.0):** Dịch từng câu/từng khổ (Gemini theo ngữ cảnh + Cache Room + ML Kit Translate Offline), Giải thích ngữ pháp/từ vựng, Đọc phát âm TTS & Sổ tay Flashcard.
 - [x] **Đợt 4 (v0.4.0):** Interactive PDF Overlay (chạm trực tiếp trên trang ảnh PDF để dịch/copy), Xuất Searchable PDF & PDF Song ngữ, Cài đặt (Settings) & Hoàn thiện UI/UX.
-- [ ] **Đợt 5 (v1.0.0):** Chạy máy ảo Android (AVD), cài APK & kiểm thử thực tế End-to-End (Unit + Instrumented + Emulator UI/Logcat/Screenshot), sửa lỗi triệt để & phát hành Release v1.0.0 lên GitHub.
+- [x] **Đợt 5 (v1.0.0):** Chạy máy ảo Android (AVD), cài APK & kiểm thử thực tế End-to-End (Unit + Instrumented + Emulator UI/Logcat/Screenshot), sửa lỗi triệt để & phát hành Release v1.0.0 lên GitHub.
 
 ---
 

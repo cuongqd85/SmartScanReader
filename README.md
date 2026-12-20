@@ -26,12 +26,45 @@
 ## Yêu cầu môi trường build
 
 - Android Studio / JDK 17+ (máy phát triển dùng JBR của Android Studio + Gradle 9.1.0, AGP 9.0.1, Kotlin 2.3.20, `compileSdk = 36`, `minSdk = 26`).
-- Build debug APK:
+- Build & chạy unit tests:
   ```powershell
   $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
   .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest
   ```
+- Build bản Release (bật R8/ProGuard & shrinkResources):
+  ```powershell
+  .\gradlew.bat :app:assembleRelease
+  ```
 
-## Kế hoạch triển khai
+## Cài đặt trên điện thoại Android
 
-Xem chi tiết lộ trình 5 đợt triển khai tại [PROJECT_PLAN.md](PROJECT_PLAN.md) và đặc tả từng đợt tại [docs/PHASE_PROMPTS.md](docs/PHASE_PROMPTS.md).
+1. Tải file APK mới nhất (`app-debug.apk` có sẵn chữ ký debug để cài trực tiếp) từ mục [**Releases**](https://github.com/cuongqd85/SmartScanReader/releases).
+2. Cho phép **"Cài đặt ứng dụng không rõ nguồn gốc"** khi Android hỏi.
+3. Mở **SmartScan Reader** (hỗ trợ Android 8.0 / API 26 trở lên).
+
+## Hướng dẫn sử dụng nhanh
+
+1. **Quét / Nhập tài liệu (`Thư viện`):**
+   - Nhấn nút **Quét** để chụp nhiều trang qua Google ML Kit Document Scanner (tự bắt 4 góc, khử bóng đổ).
+   - Nhấn icon **Import PDF** để mở file PDF có sẵn trên máy.
+   - Hoặc chọn menu `⋮` → **Tạo tài liệu mẫu (English)** để dùng thử ngay 2 trang tài liệu tiếng Anh mẫu.
+2. **Chỉnh lọc màu & Xem PDF (`Ảnh/PDF`):**
+   - Chọn nhanh bộ lọc **Gốc / Màu scan (Magic Color) / Đen trắng / Xám**, xoay 90°, áp dụng cho tất cả trang hoặc xóa trang.
+   - Sau khi OCR, bật nút **Overlay** để chạm trực tiếp vào từng khổ trên ảnh trang scan để dịch, copy và nghe TTS.
+3. **Đọc & Học tiếng Anh (`Reader`):**
+   - Chạy **OCR Offline (ML Kit)** (miễn phí, không cần mạng) hoặc **AI OCR Pro (Gemini)** trong menu `⋮`.
+   - Bật **Song ngữ**, nhấn **Dịch trang**, điều chỉnh cỡ chữ **A- / A+**, copy nhanh từng khổ/cả trang.
+   - Chạm vào **1 câu** để mở BottomSheet dịch theo ngữ cảnh, chạm từng từ để tra nghĩa, nghe **TTS (US/UK, 0.75x)**, phân tích ngữ pháp (khi có Gemini API Key) và lưu từ vào sổ tay.
+4. **Sổ tay Từ vựng & Flashcard (`Từ vựng`):**
+   - Ôn tập dạng thẻ lật 2 mặt (**Cần ôn / Tất cả**), nghe phát âm và xuất file **CSV / Anki** (UTF-8 BOM).
+5. **Xuất file nâng cao (`Xuất / Chia sẻ`):**
+   - Xuất **PDF gốc**, **Searchable PDF (tìm kiếm & copy chữ ẩn)**, **PDF Song ngữ Anh – Việt** (A4 sạch đẹp) hoặc **File văn bản (.txt)**.
+6. **Cài đặt (`Cài đặt`):**
+   - Nhập & kiểm tra **Gemini API Key** (BYOK, lưu cục bộ trên máy).
+   - Tải/xóa gói **Dịch Offline Anh – Việt (ML Kit ~30 MB)** để dịch không cần mạng.
+   - Tùy chỉnh chế độ OCR mặc định, bộ lọc ảnh mặc định, cỡ chữ Reader, tốc độ/giọng đọc TTS và dọn cache.
+
+## Kế hoạch & Báo cáo kiểm thử
+
+- Xem chi tiết lộ trình 5 đợt triển khai tại [PROJECT_PLAN.md](PROJECT_PLAN.md) và đặc tả từng đợt tại [docs/PHASE_PROMPTS.md](docs/PHASE_PROMPTS.md).
+- Xem kết quả kiểm thử thực tế End-to-End trên máy ảo Android tại [docs/TEST_REPORT_v1.0.0.md](docs/TEST_REPORT_v1.0.0.md).

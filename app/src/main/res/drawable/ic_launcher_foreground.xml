@@ -4,19 +4,25 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Document sheet -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M36,26h28l12,12v44c0,2.2 -1.8,4 -4,4H36c-2.2,0 -4,-1.8 -4,-4V30c0,-2.2 1.8,-4 4,-4z" />
-    <path
-        android:fillColor="#CDECE8"
-        android:pathData="M64,26v12h12z" />
-    <!-- Text lines -->
-    <path
-        android:fillColor="#455F70"
-        android:pathData="M41,47h22v3.5h-22zM41,56h26v3.5h-26zM41,65h19v3.5h-19z" />
-    <!-- Scan frame corners -->
-    <path
-        android:fillColor="#73D5CD"
-        android:pathData="M24,22h10v4h-6v6h-4zM84,22v10h-4v-6h-6v-4zM24,86v-10h4v6h6v4zM84,86h-10v-4h6v-6h4z" />
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.72"
+        android:scaleY="0.72">
+        <!-- Document sheet -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M36,26h28l12,12v44c0,2.2 -1.8,4 -4,4H36c-2.2,0 -4,-1.8 -4,-4V30c0,-2.2 1.8,-4 4,-4z" />
+        <path
+            android:fillColor="#CDECE8"
+            android:pathData="M64,26v12h12z" />
+        <!-- Text lines -->
+        <path
+            android:fillColor="#455F70"
+            android:pathData="M41,47h22v3.5h-22zM41,56h26v3.5h-26zM41,65h19v3.5h-19z" />
+        <!-- Scan frame corners -->
+        <path
+            android:fillColor="#73D5CD"
+            android:pathData="M24,22h10v4h-6v6h-4zM84,22v10h-4v-6h-6v-4zM24,86v-10h4v6h6v4zM84,86h-10v-4h6v-6h4z" />
+    </group>
 </vector>

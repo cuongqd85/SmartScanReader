@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -469,6 +468,85 @@ fun DocumentDetailScreen(
                         val currentHasValidBbox = remember(currentPageParagraphEntities) {
                             OverlayCoordinateCalculator.hasAnyValidBbox(currentPageParagraphEntities)
                         }
+                        // Thanh trạng thái trang & nút bật/tắt Chế độ Tương tác (Overlay) đặt ngoài vùng ảnh để không che nội dung.
+                        currentPage?.let { page ->
+                            val filter = PageFilter.fromName(page.filterType)
+                            val ocrBadge = if (page.ocrStatus == OcrStatus.DONE) " • Đã OCR" else ""
+                            val overlayActive = state.overlayEnabled && currentHasValidBbox
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    shape = RoundedCornerShape(20.dp)
+                                ) {
+                                    Text(
+                                        text = "${safeCurrentIndex + 1}/${pages.size} • ${filter.shortLabel}$ocrBadge",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                    )
+                                }
+
+                                Surface(
+                                    color = if (overlayActive) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.surface
+                                    },
+                                    shape = RoundedCornerShape(20.dp),
+                                    tonalElevation = 1.dp,
+                                    border = if (!overlayActive) {
+                                        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                    } else {
+                                        null
+                                    },
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(20.dp))
+                                        .clickable { viewModel.toggleOverlayMode() }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (overlayActive) {
+                                                Icons.Rounded.TouchApp
+                                            } else {
+                                                Icons.Rounded.Layers
+                                            },
+                                            contentDescription = null,
+                                            tint = if (overlayActive) {
+                                                MaterialTheme.colorScheme.onPrimary
+                                            } else if (currentHasValidBbox) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = if (overlayActive) "Đang tương tác" else "Overlay",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (overlayActive) {
+                                                MaterialTheme.colorScheme.onPrimary
+                                            } else if (currentHasValidBbox) {
+                                                MaterialTheme.colorScheme.onSurface
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -496,101 +574,21 @@ fun DocumentDetailScreen(
                                     }
                                 )
                             }
+                        }
 
-                            // Thanh nổi: chỉ số trang/bộ lọc/OCR và nút bật/tắt Chế độ Tương tác (Overlay)
-                            currentPage?.let { page ->
-                                val filter = PageFilter.fromName(page.filterType)
-                                val ocrBadge = if (page.ocrStatus == OcrStatus.DONE) " • Đã OCR" else ""
-                                Row(
-                                    modifier = Modifier
-                                        .align(Alignment.TopCenter)
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.62f),
-                                        shape = RoundedCornerShape(20.dp)
-                                    ) {
-                                        Text(
-                                            text = "${safeCurrentIndex + 1}/${pages.size} • ${filter.shortLabel}$ocrBadge",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.surface,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                        )
-                                    }
-
-                                    val overlayActive = state.overlayEnabled && currentHasValidBbox
-                                    Surface(
-                                        color = if (overlayActive) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
-                                        },
-                                        shape = RoundedCornerShape(20.dp),
-                                        tonalElevation = 2.dp,
-                                        border = if (!overlayActive) {
-                                            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                                        } else {
-                                            null
-                                        },
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(20.dp))
-                                            .clickable { viewModel.toggleOverlayMode() }
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (overlayActive) {
-                                                    Icons.Rounded.TouchApp
-                                                } else {
-                                                    Icons.Rounded.Layers
-                                                },
-                                                contentDescription = null,
-                                                tint = if (overlayActive) {
-                                                    MaterialTheme.colorScheme.onPrimary
-                                                } else if (currentHasValidBbox) {
-                                                    MaterialTheme.colorScheme.primary
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                                },
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Text(
-                                                text = if (overlayActive) "Đang tương tác" else "Overlay",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = if (overlayActive) {
-                                                    MaterialTheme.colorScheme.onPrimary
-                                                } else if (currentHasValidBbox) {
-                                                    MaterialTheme.colorScheme.onSurface
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-
-                                if (state.overlayEnabled && currentHasValidBbox && state.overlayParagraphId == null) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.62f),
-                                        shape = RoundedCornerShape(16.dp),
-                                        modifier = Modifier
-                                            .align(Alignment.BottomCenter)
-                                            .padding(bottom = 12.dp)
-                                    ) {
-                                        Text(
-                                            text = "Chạm vào khung chữ để dịch, copy & phân tích",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.surface,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                                        )
-                                    }
-                                }
+                        if (state.overlayEnabled && currentHasValidBbox && state.overlayParagraphId == null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f))
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Chạm vào khung chữ để dịch, copy & phân tích",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
                             }
                         }
 
@@ -663,7 +661,6 @@ fun DocumentDetailScreen(
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .navigationBarsPadding()
                                         .padding(top = 8.dp, bottom = 6.dp)
                                 ) {
                                     LazyRow(

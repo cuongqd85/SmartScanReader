@@ -1,6 +1,7 @@
 package com.smartscan.reader.ui.navigation
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -85,9 +86,10 @@ fun AppNavGraph(container: AppContainer) {
     ) { innerPadding ->
         Box(
             modifier = if (showBottomBar) {
+                val bottomPadding = innerPadding.calculateBottomPadding()
                 Modifier
-                    .padding(bottom = innerPadding.calculateBottomPadding())
-                    .consumeWindowInsets(innerPadding)
+                    .padding(bottom = bottomPadding)
+                    .consumeWindowInsets(PaddingValues(bottom = bottomPadding))
             } else {
                 Modifier
             }
