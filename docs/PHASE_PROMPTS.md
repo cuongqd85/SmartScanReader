@@ -531,3 +531,165 @@ Invoke-RestMethod -Method Post `
 >    - Cập nhật `PROJECT_PLAN.md` (đánh dấu hoàn thành 100% Đợt 9–12), cập nhật `README.md` (giới thiệu đầy đủ tính năng `v1.4.0`–`v1.7.0`, hướng dẫn cấu hình đa AI & Cloud, credit **Nguyen Hoang Cuong**).
 >    - Commit & `git push origin main` (tạo tag `v1.7.0` và GitHub Release `v1.7.0` kèm APK nếu `gh` khả dụng).
 >    - Báo cáo tổng kết đầy đủ toàn bộ chuỗi nâng cấp `v1.4.0` → `v1.7.0` cho người dùng.
+
+---
+
+## ĐỢT 13 (v1.8.0) — Tối Ưu APK Siêu Nhẹ (Phương Án A: Standard ~4.5 MB & Full Offline ~11 MB)
+
+- **Title:** `Đợt 13 (v1.8.0): SmartScan Reader — Tối Ưu APK Siêu Nhẹ (Play Services OCR + Flavor Standard/Full)`
+- **Tag:** `SmartScanReader`, `phase-13`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 13 (v1.8.0)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md` và `docs/PHASE_PROMPTS.md` (phần ĐỢT 13) trước khi bắt đầu.
+>
+> **Lưu ý môi trường máy hiện tại:**
+> - Nếu `C:\Program Files\Android\Android Studio\jbr` không tồn tại, đặt `$env:JAVA_HOME = "C:\Users\Mr Cuong\AppData\Local\Android\jdk-17"`.
+> - Nếu `git` chưa có trong PATH, dùng `"C:\Users\Mr Cuong\AppData\Local\Programs\MinGit\cmd\git.exe"`. Khi `git push`, luôn đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - Keystore ký Release đang ở `keystore/smartscan-release.jks` (đã có trong `.gitignore`, trỏ bằng đường dẫn tương đối trong `local.properties` — **tuyệt đối không commit** `local.properties` hay `*.jks`).
+> - **Lưu ý Room `exportSchema = true`:** Luôn chạy các task Gradle Debug/Release/Flavor **tuần tự**, KHÔNG gộp nhiều KSP task chạy song song cùng lúc để tránh race condition khi ghi `app/schemas/.../2.json`.
+> - Giữ `android.enableResourceOptimizations=false` trong `gradle.properties` (tránh lỗi AGP 9.0.1 làm thiếu `AndroidManifest.xml` trên ABI-split Release APKs).
+>
+> **Phạm vi Đợt 13 (`v1.8.0`, `versionCode = 13`):**
+> 1. **Chuyển ML Kit OCR sang bản Google Play Services Unbundled (~giảm 11.8 MB):**
+>    - Trong `gradle/libs.versions.toml`, chuyển `mlkit-text-recognition` từ `com.google.mlkit:text-recognition` sang `com.google.android.gms:play-services-mlkit-text-recognition` (phiên bản tương thích mới nhất, ví dụ `19.0.1`).
+>    - Trong `app/src/main/AndroidManifest.xml`, bổ sung `<meta-data android:name="com.google.mlkit.vision.DEPENDENCIES" android:value="ocr" />` bên trong `<application>` để Google Play Services tự động tải trước module OCR.
+>    - Trong `MlKitOcrEngine.kt`, bổ sung xử lý lỗi thân thiện bằng tiếng Việt nếu Google Play Services đang tải module OCR lần đầu (hướng dẫn đợi vài giây khi có mạng rồi thử lại).
+> 2. **Tách 2 biến thể (Product Flavors) Phương Án A trên cùng 1 `applicationId` (`com.smartscan.reader`):**
+>    - Trong `app/build.gradle.kts`, thêm `flavorDimensions += "edition"` với 2 productFlavors:
+>      - `standard` *(Bản chính siêu nhẹ ~4.5–5 MB để chia sẻ)*: `buildConfigField("Boolean", "HAS_OFFLINE_TRANSLATE", "false")`, `buildConfigField("String", "APP_EDITION", "\"standard\"")`, **không** kéo `libs.mlkit.translate`.
+>      - `full` *(Bản đầy đủ kèm Dịch Offline ~10–12 MB)*: `buildConfigField("Boolean", "HAS_OFFLINE_TRANSLATE", "true")`, `buildConfigField("String", "APP_EDITION", "\"full\"")`, kéo `fullImplementation(libs.mlkit.translate)`.
+>    - Tách `OfflineTranslator` (đã có interface trong `domain/translate/MlKitTranslator.kt`) ra file riêng `OfflineTranslator.kt` trong `src/main`:
+>      - `src/full/java/com/smartscan/reader/domain/translate/OfflineTranslatorFactory.kt` + `MlKitTranslator.kt` (cài đặt ML Kit Translate thật).
+>      - `src/standard/java/com/smartscan/reader/domain/translate/OfflineTranslatorFactory.kt` (trả về `UnavailableOfflineTranslator` báo lỗi thân thiện: đang dùng bản Siêu nhẹ, hãy dùng Dịch AI hoặc cài bản Full Offline).
+>    - Cập nhật `SmartScanApp.kt` và `HybridTranslationService` dùng `OfflineTranslatorFactory.create()` (đảm bảo khi `!BuildConfig.HAS_OFFLINE_TRANSLATE`, fallback dịch AI hoạt động mượt và UI không báo lỗi khó hiểu).
+> 3. **Tối ưu dung lượng APK & Tự dọn cache Update:**
+>    - Trong `app/build.gradle.kts`:
+>      - Bật `packaging { jniLibs { useLegacyPackaging = true } }` để nén DEFLATE các thư viện `.so` trong APK.
+>      - Bổ sung lọc ngôn ngữ tài nguyên `androidResources { localeFilters += listOf("vi", "en") }` (kiểm tra cú pháp chuẩn AGP 9.0.1).
+>    - Nén các ảnh PNG dung lượng lớn trong `app/src/main/res/drawable-nodpi/` (`ic_launcher_*_fg.png`, `icon_preview_*.png`) sang **WebP** chất lượng cao (giữ nguyên tên resource để không hỏng tham chiếu XML/Kotlin; xóa file `.png` trùng tên).
+>    - Trong `AppUpdateDownloader.kt`: thêm hàm `cleanupStaleUpdateApks()` (xóa các file `.apk` / `.part` cũ trong `cacheDir/updates/`) và gọi nhẹ trên luồng nền khi `SmartScanApp` khởi động.
+>    - Trong `AppUpdateChecker.kt`: nâng cấp `selectBestApkAsset(assets, supportedAbis, preferredEdition = BuildConfig.APP_EDITION)` để bản `standard` ưu tiên APK có chứa `standard` (nếu có), bản `full` ưu tiên `full`, đồng thời vẫn tương thích ngược với tên APK cũ (`app-arm64-v8a-release.apk`).
+> 4. **Unit Tests, Build Tuần Tự & Đo Dung Lượng Thực Tế:**
+>    - Bổ sung unit tests cho `AppUpdateChecker` (chọn đúng asset theo `edition` `standard`/`full` + tương thích ngược), `AppUpdateDownloader.cleanupStaleUpdateApks()`, và `UnavailableOfflineTranslator`.
+>    - Nâng `versionCode = 13`, `versionName = "1.8.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>      5. `.\gradlew.bat :app:assembleFullRelease`
+>    - Kiểm tra chữ ký `apksigner verify` cho cả `standard` và `full` `arm64-v8a` Release APKs và đo dung lượng thực tế (kỳ vọng `standard` ~4–6 MB, `full` ~10–13 MB).
+> 5. **Cập nhật `PROJECT_PLAN.md`, Commit, Push & Bàn giao Đợt 14:**
+>    - Đánh dấu xong Đợt 13 trong `PROJECT_PLAN.md` (ghi kèm dung lượng thực tế đo được của `standard` & `full`), commit & `git push origin main`.
+>    - **Chỉ khi build + test + push thành công**, tự động khởi tạo **New Conversation cho Đợt 14 (`v1.9.0`)** bằng `ConversationService/CreateConversation` (nhớ truyền `projectId = $env:ANTIGRAVITY_PROJECT_ID`, `tags = @("SmartScanReader", "phase-14")`) theo đúng prompt Đợt 14 trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 14 (v1.9.0) — Chế Độ "Scan Là Chính — Học Tiếng Anh Là Add-on" & Hộp Thoại Chọn Nhanh Lần Đầu
+
+- **Title:** `Đợt 14 (v1.9.0): SmartScan Reader — Add-on Học Tiếng Anh & Hộp Thoại Chọn Chế Độ Lần Đầu`
+- **Tag:** `SmartScanReader`, `phase-14`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 14 (v1.9.0)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md` (phần ĐỢT 14), và rà soát code từ Đợt 13 (`v1.8.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường máy hiện tại:**
+> - Nếu `C:\Program Files\Android\Android Studio\jbr` không tồn tại, đặt `$env:JAVA_HOME = "C:\Users\Mr Cuong\AppData\Local\Android\jdk-17"`.
+> - Nếu `git` chưa có trong PATH, dùng `"C:\Users\Mr Cuong\AppData\Local\Programs\MinGit\cmd\git.exe"`. Khi `git push`, luôn đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - Luôn chạy các lệnh Gradle Debug/Release/Flavor **tuần tự** (tránh KSP Room `exportSchema = true` race condition). Không commit `local.properties` hay `*.jks`.
+>
+> **Phạm vi Đợt 14 (`v1.9.0`, `versionCode = 14`):**
+> 1. **Trạng thái Add-on Học Tiếng Anh & Onboarding trong `SettingsDataStore`:**
+>    - Bổ sung vào `AppSettings` và `SettingsDataStore`:
+>      - `englishStudyAddonEnabled: Boolean = false`
+>      - `hasCompletedOnboarding: Boolean = false`
+>    - Thêm hàm `completeOnboarding(enableEnglishAddon: Boolean)` và `setEnglishStudyAddonEnabled(enabled: Boolean)`.
+>    - **Tương thích ngược cho người dùng nâng cấp từ `v1.0`–`v1.8`:** Trong `AppNavGraph` (hoặc khởi tạo app), nếu `!hasCompletedOnboarding` nhưng Room đã có sẵn từ vựng (`vocabCount > 0`) hoặc đã có tài liệu (`documentCount > 0`), không làm mất tab Học Tiếng Anh của người cũ đang dùng (nếu `vocabCount > 0` thì tự bật `englishStudyAddonEnabled = true` và đánh dấu `hasCompletedOnboarding = true`; chỉ hiện hộp thoại chọn lần đầu cho người cài mới chưa có dữ liệu!).
+> 2. **Hộp thoại Chọn nhanh lần đầu (`OnboardingModeDialog`) — Phương án 2:**
+>    - Tạo composable `OnboardingModeDialog` sạch đẹp, Material 3, hiển thị 1 lần duy nhất cho người dùng mới (`!hasCompletedOnboarding` và chưa có dữ liệu cũ):
+>      - Tiêu đề: *"Chào mừng đến với SmartScan"* — *"Chọn chế độ sử dụng phù hợp với bạn"*
+>      - Lựa chọn 1 (Card nhấn trực tiếp): **Chỉ dùng Scan & Quản lý hồ sơ** *(Quét sắc nét, OCR tiếng Việt/Anh, gộp PDF, tóm tắt AI, đẩy Cloud — giao diện tối giản 2 tab)*
+>      - Lựa chọn 2 (Card nhấn trực tiếp): **Scan + Tiện ích Học Tiếng Anh** *(Đầy đủ tính năng Scan kèm thêm tab Học Tiếng Anh: bài đọc, nghe Read-Along, Shadowing, dịch song ngữ & Flashcard)*
+>      - Ghi chú nhỏ bên dưới: *"Bạn có thể bật hoặc tắt Tiện ích Học Tiếng Anh bất cứ lúc nào trong Cài đặt."*
+> 3. **Điều chỉnh Giao diện Động theo `englishStudyAddonEnabled`:**
+>    - **`AppNavGraph.kt`:**
+>      - Khi `englishStudyAddonEnabled == false`: `NavigationBar` chỉ hiển thị **2 tab (`Thư viện` | `Cài đặt`)**. Nếu đang ở route `VOCAB` khi tắt công tắc, điều hướng an toàn về `LIBRARY` / `SETTINGS`.
+>      - Khi `englishStudyAddonEnabled == true`: `NavigationBar` hiển thị **3 tab (`Thư viện` | `Học TA` | `Cài đặt`)** (biểu tượng `Icons.Rounded.School` hoặc `Icons.Rounded.Style` rõ ràng).
+>    - **`DocumentDetailScreen.kt` & `ReaderPane.kt`:**
+>      - Truyền `englishStudyAddonEnabled` vào trình xem/đọc tài liệu:
+>      - Khi **TẮT**: Ẩn các thành phần chuyên biệt học Tiếng Anh (*nút Read-Along trên trang*, *chế độ Shadowing*, *nút Lưu Flashcard*, *Xuất PDF song ngữ* trong ExportSheet) để trải nghiệm đọc hồ sơ/công văn gọn sạch (vẫn giữ *OCR, Copy, Tóm tắt AI, Searchable PDF, TXT, Chia sẻ, Đẩy Cloud* và nút *Dịch nhanh* cơ bản khi cần).
+>      - Khi **BẬT**: Hiển thị đầy đủ toàn bộ trải nghiệm Học Tiếng Anh như cũ.
+>    - **`SettingsScreen.kt` & `SettingsViewModel.kt`:**
+>      - Thêm thẻ nổi bật **Tiện ích mở rộng (Add-ons)** ở đầu phần tính năng:
+>        - Công tắc **Học Tiếng Anh** (mô tả rõ: *"0 MB cài thêm — mở khóa tab Học TA, luyện nghe Read-Along, Shadowing, Flashcard & PDF song ngữ"*).
+>        - Thông tin **Gói Dịch Offline**: nếu `!BuildConfig.HAS_OFFLINE_TRANSLATE` (`standard`), hiển thị badge *"Bản Siêu nhẹ (dịch qua AI Online)"* + hướng dẫn ngắn gọn rằng có thể cài đè bản `full` từ GitHub Releases nếu cần dịch không mạng; nếu `BuildConfig.HAS_OFFLINE_TRANSLATE` (`full`), giữ nguyên phần tải/xóa model ML Kit Translate Offline.
+>      - Khi `englishStudyAddonEnabled == false`, thu gọn/ẩn thẻ cài đặt giọng đọc TTS & Shadowing cho màn hình Cài đặt sạch sẽ.
+> 4. **Cập nhật `BackupRestoreManager.kt` (Schema v2 — tương thích ngược):**
+>    - Bổ sung `val englishStudyAddonEnabled: Boolean? = null` vào `SettingsBackup` (tương thích ngược hoàn toàn với file backup v1 & v2 trước đó).
+> 5. **Unit Tests, Build Tuần Tự, Commit, Push & Bàn giao Đợt 15:**
+>    - Viết unit tests cho `SettingsDataStore`/onboarding state, `BackupRestoreManager` round-trip giữ `englishStudyAddonEnabled` + tương thích ngược file v2 cũ không có field này, và logic tự nhận diện người dùng cũ vs người cài mới.
+>    - Nâng `versionCode = 14`, `versionName = "1.9.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>    - Đánh dấu xong Đợt 14 trong `PROJECT_PLAN.md`, commit & `git push origin main`.
+>    - **Chỉ khi build + test + push thành công**, tự động khởi tạo **New Conversation cho Đợt 15 (`v2.0.0`)** bằng `ConversationService/CreateConversation` (nhớ truyền `projectId = $env:ANTIGRAVITY_PROJECT_ID`, `tags = @("SmartScanReader", "phase-15")`) theo đúng prompt Đợt 15 trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 15 (v2.0.0) — Trung Tâm Học Tiếng Anh (Upload Bài Học PDF/Ảnh/TXT/MD/Dán Văn Bản + Nhập CSV Từ Vựng), E2E & Phát Hành v2.0.0
+
+- **Title:** `Đợt 15 (v2.0.0): SmartScan Reader — Trung Tâm Học Tiếng Anh (Upload Bài Học & CSV) & Phát Hành v2.0.0`
+- **Tag:** `SmartScanReader`, `phase-15`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 15 (v2.0.0)** — chặng hoàn thiện chuỗi nâng cấp Modular Siêu Nhẹ & Trung Tâm Học Tiếng Anh (`v1.8.0` → `v2.0.0`) của dự án **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md` (phần ĐỢT 15), và rà soát code từ Đợt 13–14 (`v1.8.0`–`v1.9.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường máy hiện tại:**
+> - Nếu `C:\Program Files\Android\Android Studio\jbr` không tồn tại, đặt `$env:JAVA_HOME = "C:\Users\Mr Cuong\AppData\Local\Android\jdk-17"`.
+> - Nếu `git` chưa có trong PATH, dùng `"C:\Users\Mr Cuong\AppData\Local\Programs\MinGit\cmd\git.exe"`. Khi `git push`, luôn đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - Keystore ký Release đang ở `keystore/smartscan-release.jks` (đã có trong `.gitignore` — không bao giờ commit `local.properties` hay `*.jks`).
+> - Luôn chạy các lệnh Gradle Debug/Release/Flavor **tuần tự** (tránh KSP Room `exportSchema = true` race condition).
+> - Máy đã có sẵn AVD `medium_phone` (Android 16 / API 36) và Android CLI (`C:\Users\Mr Cuong\AppData\AndroidCLI\android.exe`). Lưu ý nếu `:app:connected*AndroidTest` lỗi AGP UTP vì dấu cách `Mr Cuong`, hãy khởi động emulator và chạy `adb install -r -t` + `adb shell am instrument` rồi kiểm tra `adb logcat` và tắt emulator gọn trong 1 phiên lệnh như đã làm ở `v1.7.0`.
+>
+> **Phạm vi Đợt 15 (`v2.0.0`, `versionCode = 15`):**
+> 1. **Nhập Bài Học Tiếng Anh từ Văn Bản (`EnglishTextLessonImporter.kt` trong `domain/study/`):**
+>    - Hỗ trợ tạo tài liệu học Tiếng Anh tức thì từ:
+>      - File văn bản **`.txt` / `.md`** (đọc UTF-8/UTF-8 BOM qua SAF `OpenDocument` với `text/plain`, `text/markdown`, `*/*` lọc phần mở rộng).
+>      - **Dán đoạn văn / bài báo tiếng Anh** (nhập Tiêu đề + Nội dung trực tiếp trong hộp thoại).
+>    - Quy trình chuẩn sạch, tương thích 100% với toàn bộ tính năng Reader/PDF hiện có:
+>      - Chuẩn hóa đoạn văn & tách câu bằng `TextNormalizer` + `SentenceSplitter`, chia thành 1 hoặc nhiều trang sạch (~1.800–2.200 ký tự/trang để hiển thị đẹp như trang sách).
+>      - Dùng Android `Canvas` + `StaticLayout` vẽ ảnh trang đọc sạch (`pages/page_001.jpg`, ...) và ghép `document.pdf` qua `PdfBuilder` (kèm ảnh bìa), đồng thời lưu trực tiếp `PageEntity` (`ocrStatus = OcrStatus.DONE`), `ParagraphEntity` (kèm `bbox` ước lượng hợp lệ theo dòng vẽ để Overlay/Read-Along hoạt động mượt!) và `SentenceEntity` vào Room **ngay lập tức không cần chờ OCR**.
+>      - Tự gắn thư mục `"Tiếng Anh"` (`DEFAULT_ENGLISH_FOLDER = "Tiếng Anh"`).
+> 2. **Nhập Danh Sách Từ Vựng CSV/TSV (`VocabCsvImporter.kt` trong `domain/study/` hoặc `domain/export/`):**
+>    - Parse file `.csv` và `.tsv` (hỗ trợ UTF-8 & UTF-8 BOM, chuỗi có dấu phẩy nằm trong ngoặc kép `"..."`, tự nhận diện dòng header `word,meaning,ipa,context` hoặc file 2 cột kiểu Anki/Quizlet `word,meaning`).
+>    - Thêm vào `VocabRepository.importVocabItems(...)`: tự bỏ qua từ trống hoặc trùng từ đã có (so khớp không phân biệt hoa thường), trả về `VocabImportResult(importedCount, skippedDuplicateCount, invalidRowCount)`.
+> 3. **Nâng cấp Tab Học Tiếng Anh (`VocabScreen` → Trung tâm Học Tiếng Anh `StudyHub`):**
+>    - Giữ route `Routes.VOCAB` (để không vỡ điều hướng/deep link) nhưng nâng cấp tiêu đề thành **"Học Tiếng Anh"** với **3 phân mục** trong `SingleChoiceSegmentedButtonRow`:
+>      - **`Bài học`**: Hiển thị danh sách bài đọc tiếng Anh (tự lọc các tài liệu trong thư mục `"Tiếng Anh"` / `"English"` HOẶC có nội dung OCR được `DocumentLanguageDetector` nhận diện là `EN`; kèm nút bấm mở thẳng vào `DocumentDetailScreen`, chip trạng thái số trang / đã OCR, và empty-state hướng dẫn tải bài học lên).
+>      - **`Từ vựng`**: Giữ nguyên toàn bộ tìm kiếm, danh sách, nghe phát âm, thêm từ, xuất CSV/Anki + **thêm nút Nhập CSV/TSV** trên TopAppBar (hoặc thanh thao tác) với thông báo kết quả rõ ràng (*"Đã nhập X từ mới, bỏ qua Y từ trùng"*).
+>      - **`Flashcard`**: Giữ nguyên thẻ lật 3D & ôn tập ngắt quãng.
+>    - Nút **`+ Thêm bài học`** (FAB ở mục `Bài học` + nút hành động trên empty-state) mở **`AddEnglishLessonSheet`** với 4 tùy chọn rõ ràng:
+>      1. **Tải file PDF / Ảnh bài đọc** (chọn PDF hoặc nhiều ảnh → nhập vào thư mục `"Tiếng Anh"` và mở ngay màn hình học).
+>      2. **Quét trang sách tiếng Anh** (mở ML Kit Document Scanner → lưu thẳng vào `"Tiếng Anh"` và mở ngay màn hình học).
+>      3. **Tải file văn bản (`.txt` / `.md`)** (dùng `EnglishTextLessonImporter` → mở thẳng màn hình Reader học ngay!).
+>      4. **Dán đoạn văn tiếng Anh** (mở `PasteEnglishTextDialog` → tạo bài học & mở thẳng màn hình Reader học ngay!).
+> 4. **Unit Tests + Kiểm Thử Tổng Thể E2E (Android 16 AVD):**
+>    - Viết unit tests đầy đủ cho `EnglishTextLessonImporter` (tách trang/khổ/câu, văn bản dài, tiêu đề tự sinh, đầu vào rỗng), `VocabCsvImporter` (UTF-8 BOM, dấu phẩy trong ngoặc kép, TSV, 2 cột Anki/Quizlet, trùng lặp), và bộ lọc bài học tiếng Anh.
+>    - Cập nhật `SmartScanE2EInstrumentedTest.kt` kiểm chứng chuỗi `v1.8.0`–`v2.0.0`: hộp thoại Onboarding lần đầu, bật/tắt Add-on Học Tiếng Anh, tạo bài học tiếng Anh từ văn bản không cần OCR, nhập từ vựng CSV, kiểm tra `adb logcat` = `0 FATAL EXCEPTION / 0 ANR`.
+> 5. **Đóng Gói, Xác Minh Chữ Ký, Tài Liệu & Phát Hành `v2.0.0`:**
+>    - Nâng `versionCode = 15`, `versionName = "2.0.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>      5. `.\gradlew.bat :app:assembleFullRelease`
+>    - Xác minh `apksigner verify --verbose --print-certs` cho tất cả Release APKs (`standard` & `full`), tính SHA-256 và dung lượng thực tế.
+>    - Viết `docs/TEST_REPORT_v2.0.0.md`, cập nhật `PROJECT_PLAN.md` (hoàn thành 100% Đợt 13–15) & `README.md` (mô tả rõ 2 bản `Standard ~4.5 MB` vs `Full Offline ~11 MB`, chế độ Scan-first + Add-on Học Tiếng Anh, và tính năng Upload bài học/CSV).
+>    - Commit, `git push origin main`, tạo & đẩy tag `v2.0.0` (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`), và báo cáo tổng kết đầy đủ kèm link tạo GitHub Release `v2.0.0` cho người dùng.

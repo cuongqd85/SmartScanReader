@@ -28,6 +28,12 @@
 - [x] **Đợt 11 (v1.6.0):** **Đề xuất lưu tùy chọn sau khi Scan/Import/Share (`PostScanSaveSheet`)**, tối ưu mức nén PDF (`PdfQualityPreset`), và tích hợp lưu trữ ngoài 2 lớp: **Lớp 1 SAF** (lưu ngay thư mục máy / app Cloud hệ thống) + **Lớp 2 OAuth 2.0 PKCE & REST API trực tiếp** cho **Google Drive, OneDrive, Dropbox** kèm hàng đợi upload nền.
 - [x] **Đợt 12 (v1.7.0):** Thao tác hàng loạt trong Thư viện (đẩy Cloud, chuyển thư mục, gộp PDF, xóa), Tối ưu ngữ cảnh Hồ sơ Tiếng Việt (tóm tắt AI 1 chạm) song song Học Tiếng Anh, Tối ưu xử lý ảnh nhiều trang song song (`Semaphore(2)`), Nâng cấp Backup/Restore Schema v2 (tương thích ngược v1, metadata `Nguyen Hoang Cuong`), Unit Tests + Lint + Release R8/ProGuard verification & hoàn thiện tài liệu `v1.7.0`.
 
+### Giai đoạn Kiến trúc Modular Siêu Nhẹ & Trung Tâm Học Tiếng Anh (v1.8.0 → v2.0.0)
+
+- [ ] **Đợt 13 (v1.8.0):** Tối ưu dung lượng APK siêu nhẹ theo **Phương án A** — chuyển ML Kit OCR sang **Google Play Services Unbundled (`play-services-mlkit-text-recognition`)**, tách 2 productFlavors `standard` (~4.5–5 MB, bản chính siêu nhẹ chia sẻ) & `full` (~10–12 MB, kèm ML Kit Translate Offline) trên cùng `applicationId`/keystore, bật `jniLibs.useLegacyPackaging = true`, lọc tài nguyên `vi`/`en`, chuyển icon PNG lớn sang WebP, tự dọn `cacheDir/updates/` khi khởi động & cập nhật `AppUpdateChecker` nhận diện đúng flavor.
+- [ ] **Đợt 14 (v1.9.0):** Chế độ **"Scan là chính — Học Tiếng Anh là Add-on"** — hộp thoại chọn nhanh lần đầu mở app (*Chỉ dùng Scan tài liệu* / *Scan + Học Tiếng Anh*), giữ tương thích người dùng cũ, ẩn/hiện động tab thứ 3 & công cụ học Tiếng Anh trong Reader/Settings theo `englishStudyAddonEnabled`, thẻ **Tiện ích mở rộng (Add-ons)** trong Cài đặt, và đồng bộ cờ Add-on vào Backup Schema v2.
+- [ ] **Đợt 15 (v2.0.0):** Nâng cấp tab Từ vựng thành **Trung tâm Học Tiếng Anh (`StudyHub`: `Bài học` | `Từ vựng` | `Flashcard`)** — cho phép upload trực tiếp bài học tiếng Anh (**PDF / Ảnh / Quét trang sách**, **File văn bản `.txt`/`.md`**, **Dán đoạn văn** tạo bài học tức thì không cần OCR) & **Nhập danh sách từ vựng `.csv`/`.tsv`**; kiểm thử E2E trên máy ảo Android 16 (API 36), build & verify chữ ký cả 2 bản `standard` & `full`, cập nhật tài liệu & phát hành `v2.0.0`.
+
 ---
 
 ## Kiến trúc gói mã nguồn (`com.smartscan.reader`)
