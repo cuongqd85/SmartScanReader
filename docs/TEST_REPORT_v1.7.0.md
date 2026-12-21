@@ -1,7 +1,7 @@
 # Báo Cáo Kiểm Thử & Xác Minh — SmartScan Reader `v1.7.0` (`versionCode = 12`)
 
 - **Ngày thực hiện:** `21/12/2026`
-- **Build Time Label (Release):** `15h01, 21/12/26` (múi giờ `Asia/Ho_Chi_Minh`, UTC+7)
+- **Build Time Label (Release):** `18h00, 21/12/26` (múi giờ `Asia/Ho_Chi_Minh`, UTC+7)
 - **Tác giả / Credit:** `Nguyen Hoang Cuong` (*Personal Edition*)
 - **Môi trường máy kiểm thử:**
   - OS: Windows (`HypervisorPresent = True`, 16 GB RAM)
@@ -9,7 +9,7 @@
   - Android SDK: `C:\Users\Mr Cuong\AppData\Local\Android\Sdk` (Android CLI `1.1.17123800`)
   - Máy ảo AVD: **`medium_phone`** — **Android 16 (API 36, `google_apis_playstore` `x86_64`)** (`emulator-5554`)
   - Git: `C:\Users\Mr Cuong\AppData\Local\Programs\MinGit\cmd\git.exe`
-  - Release Keystore (`C:\Users\cuong\.android\smartscan-release.jks`): **Không có trên máy hiện tại** → APK Release ở trạng thái `unsigned`
+  - Release Keystore: `G:\My Drive\Ca nhan\Antigravaty\_keystores\smartscan-release.jks` (đặt ngoài thư mục Git repo, đồng bộ đa máy qua Google Drive, chỉ tham chiếu trong `local.properties` — không bao giờ commit; PKCS12 RSA 2048-bit, alias `smartscan`, `CN=Nguyen Hoang Cuong`, cert SHA-256 `25dbbea471a0bf537ad6536049e3d46aa85d9835ebfd908c65c6b0cec1cab22b`)
 
 ---
 
@@ -24,7 +24,7 @@
 | Android Lint | `:app:lintDebug` | ✅ PASS | **0 errors**, 70 warnings (đã xử lý lỗi `AppLinkUrlError` giả trên `<intent-filter>` OAuth RFC 8252 `com.smartscan.reader:/oauth2redirect/`) |
 | Release Build (R8/ProGuard) | `:app:assembleRelease` | ✅ PASS | `minifyReleaseWithR8`, `shrinkResources`, `lintVitalRelease` & ABI splits thành công |
 | Kiểm tra R8 Serialization Seeds | `app/build/outputs/mapping/release/seeds.txt` | ✅ PASS | Đã giữ nguyên `BackupManifest`, `SettingsBackup`, `AiProviderBackupItem`, `CloudDestinationBackupItem`, `AiProviderConfig`, `CloudAccountConfig` |
-| Xác minh chữ ký `apksigner` | `apksigner verify` | ⏭️ Chờ Keystore | Không có `smartscan-release.jks` trên máy này (`*-release-unsigned.apk`) |
+| Xác minh chữ ký `apksigner` | `build-tools/36.0.0/apksigner verify --verbose --print-certs` | ✅ PASS | **3 / 3** Release APKs đạt `Verifies` (APK Signature Scheme v2: `true`, Signer #1: `CN=Nguyen Hoang Cuong`) |
 
 > **Lưu ý Room `exportSchema = true`:** Debug (`:app:assembleDebug :app:testDebugUnitTest :app:lintDebug`) và Release (`:app:assembleRelease`) đã được chạy **tuần tự** để tránh race condition khi KSP ghi `app/schemas/.../2.json`.
 
@@ -62,23 +62,27 @@ Tổng số tăng từ **197 tests / 35 suites** (`v1.6.0`) lên **209 tests / 3
 3. **Cập nhật E2E Test cho chuẩn `v1.5.0+`–`v1.7.0` (`SmartScanE2EInstrumentedTest.kt`):**
    - Cập nhật kiểm tra `SmartTitleGenerator` theo định dạng mới `YYMMDD_<Trich yeu>` thay cho hậu tố `(dd-MM-yyyy)` cũ của `v1.1.0`.
    - Bổ sung kiểm thử E2E đầy đủ chuỗi `v1.4.0`–`v1.7.0` và sửa selector `"Định dạng: Schema v2 • Nguyen Hoang Cuong"` tránh trùng 2 node `Schema v2`.
+4. **Lỗi đóng gói ABI-split của AGP 9.0.1 (`optimizeReleaseResources` làm thiếu `AndroidManifest.xml` trên `arm64-v8a` / `armeabi-v7a`):**
+   - Phát hiện khi chạy `apksigner verify` trên Release APK: `optimizeReleaseResources` trên ổ Google Drive làm rơi file `.ap_` của 2 bản ABI-split (chỉ còn lại của bản `universal`).
+   - Đã khắc phục triệt để bằng `android.enableResourceOptimizations=false` trong `gradle.properties` và build lại `:app:assembleRelease`. Kết quả: **cả 3/3 Release APKs** (`arm64-v8a`, `armeabi-v7a`, `universal`) đều đóng gói đầy đủ `AndroidManifest.xml` + resources và **PASS `apksigner verify`**.
 
 ---
 
 ## 5. Đầu ra APK `v1.7.0` (`app/build/outputs/apk/`)
 
-| Tệp APK | Dung lượng | Ghi chú |
+| Tệp APK | Dung lượng | SHA-256 / Ghi chú |
 | :--- | ---: | :--- |
-| `release/app-arm64-v8a-release-unsigned.apk` | `31,681,077` bytes (~30.2 MB) | Đã minify R8 + shrinkResources (chưa ký) |
-| `release/app-armeabi-v7a-release-unsigned.apk` | `22,636,237` bytes (~21.6 MB) | Đã minify R8 + shrinkResources (chưa ký) |
-| `release/app-universal-release-unsigned.apk` | `109,714,430` bytes (~104.6 MB) | Đa kiến trúc (chưa ký) |
+| `release/app-arm64-v8a-release.apk` | `33,420,288` bytes (~31.9 MB) | ✅ Signed & Verified (`apksigner`) • SHA-256: `added76daddf7b67f0eb7c213034ae5819fbb9725581ded14d877b700699f094` |
+| `release/app-armeabi-v7a-release.apk` | `24,375,448` bytes (~23.2 MB) | ✅ Signed & Verified (`apksigner`) • SHA-256: `af3cd0db85b21e8358eb88b4cd8f3b6d4d8e7948ccfda9a3037783f2b377efc0` |
+| `release/app-universal-release.apk` | `109,765,520` bytes (~104.7 MB) | ✅ Signed & Verified (`apksigner`) • SHA-256: `8c117801d32ce629bec9ae750a93aaf45acfeff27b2444677e55f5b4b91f797a` |
 | `debug/app-arm64-v8a-debug.apk` | `55,900,483` bytes (~53.3 MB) | Debug |
 | `debug/app-armeabi-v7a-debug.apk` | `46,855,643` bytes (~44.7 MB) | Debug |
 | `debug/app-universal-debug.apk` | `132,245,715` bytes (~126.1 MB) | Debug (đã kiểm thử trực tiếp trên AVD API 36) |
 
 ---
 
-## 6. Hai hạng mục còn phụ thuộc tệp/xác thực từ người dùng
+## 6. Trạng thái phát hành & lưu ý nâng cấp Keystore
 
-1. **Ký Release APK (`smartscan-release.jks` + `apksigner verify`):** Tệp keystore gốc `C:\Users\cuong\.android\smartscan-release.jks` nằm ở máy cũ và không tồn tại trên máy hiện tại (cần đúng keystore gốc để giữ khả năng In-App Update đè từ `v1.3.0` lên `v1.7.0` không mất dữ liệu).
-2. **Đẩy GitHub & Tạo Release `v1.7.0`:** Máy hiện tại chưa đăng nhập GitHub (`git push` / `gh`) nên cần xác thực tài khoản GitHub 1 lần trước khi push các commit cục bộ và tạo GitHub Release `v1.7.0`.
+1. **Ký Release APK (`smartscan-release.jks` + `apksigner verify`):** ✅ **Đã hoàn tất** — Keystore được lưu tại `G:\My Drive\Ca nhan\Antigravaty\_keystores\smartscan-release.jks` (ngoài Git repo) để đồng bộ đa máy qua Google Drive.
+   - *Lưu ý cài đặt lần đầu từ keystore mới:* Nếu điện thoại đang cài bản `v1.3.0` ký bằng keystore cũ ở máy trước, hãy vào **Cài đặt → Sao lưu dữ liệu (`.zip`)**, gỡ bản cũ 1 lần rồi cài `app-arm64-v8a-release.apk` (sau đó khôi phục `.zip`). Từ `v1.7.0` trở đi, mọi bản cập nhật ký bằng keystore Google Drive này sẽ In-App Update đè mượt mà (hoặc có thể chép đè keystore cũ lên cùng đường dẫn `_keystores\smartscan-release.jks` và build lại nếu muốn nâng đè trực tiếp từ `v1.3.0`).
+2. **Đẩy GitHub (`main` + tag `v1.7.0`):** ✅ **Đã đẩy lên `origin`** (`https://github.com/cuongqd85/SmartScanReader.git`). Máy hiện tại chưa cài `gh` CLI nên tạo trang GitHub Release `v1.7.0` và đính kèm APK qua liên kết trực tiếp: `https://github.com/cuongqd85/SmartScanReader/releases/new?tag=v1.7.0`.
