@@ -15,6 +15,7 @@ $headers = @{
     "x-antigravity-csrf-token" = $env:ANTIGRAVITY_CSRF_TOKEN
 }
 $body = @{
+    projectId = $env:ANTIGRAVITY_PROJECT_ID
     title = "<TIÊU ĐỀ ĐỢT TIẾP THEO>"
     model = "pro"
     tags  = @("SmartScanReader", "phase-<N>")
@@ -341,3 +342,192 @@ Invoke-RestMethod -Method Post `
 >    - Cập nhật `PROJECT_PLAN.md` (đánh dấu hoàn thành Đợt 8), cập nhật `README.md` (bổ sung tính năng `v1.1.0`–`v1.3.0` & hướng dẫn cập nhật trực tiếp trong app).
 >    - Commit & `git push origin main`, tạo tag `v1.3.0`, push tag và tạo **GitHub Release `v1.3.0`** kèm file APK đã ký bằng `gh release create`.
 >    - Báo cáo tóm tắt toàn bộ quá trình nâng cấp, kết quả test và link GitHub Release `v1.3.0` cho người dùng.
+
+---
+
+## ĐỢT 9 (v1.4.0) — Icon Cá Nhân MrC PDF Study (#03), Credit & Giờ Nâng Cấp, Tự Làm Nét, Cảnh Báo Ảnh Mờ & Nhận Ảnh Share
+
+- **Title:** `Đợt 9 (v1.4.0): SmartScan Reader — Icon MrC PDF Study, Tự Làm Nét, Cảnh Báo Mờ & Share Intent`
+- **Tag:** `SmartScanReader`, `phase-9`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 9 (v1.4.0)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md` và `docs/PHASE_PROMPTS.md` trước khi code.
+>
+> **Lưu ý môi trường máy hiện tại:**
+> - Nếu `C:\Program Files\Android\Android Studio\jbr` không tồn tại, dùng `$env:JAVA_HOME = "$env:LOCALAPPDATA\Android\jdk-17"`.
+> - Nếu `local.properties` đang trỏ `sdk.dir` không tồn tại trên máy này, cập nhật `sdk.dir` thành đường dẫn `$env:LOCALAPPDATA\Android\Sdk` (nhớ escape `\\` và `\:`, giữ nguyên các dòng khác và không bao giờ commit `local.properties`).
+> - Nếu `git` chưa có trong PATH, dùng `"$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe"`.
+>
+> **Phạm vi Đợt 9 (`v1.4.0`, `versionCode = 9`):**
+> 1. **Bộ Icon Cá Nhân Sang Trọng (`MrC PDF Study #03` làm mặc định), Credit `Nguyen Hoang Cuong` & Giờ Nâng Cấp Phiên Bản:**
+>    - Dùng ảnh nguồn đã chuẩn bị sẵn tại `docs/assets/icons/icon_mrc_pdf_study.png` (`_fg.png` / `_bg.png`) làm **Icon mặc định** của ứng dụng, sinh đầy đủ mipmap (`mdpi`..`xxxhdpi`) + `<adaptive-icon>` + `<monochrome>` (Android 13+ Themed Icon).
+>    - Đóng gói thêm 4 biến thể icon chuyển đổi (`icon_v2_1_obsidian_crimson_pdf.png`, `icon_v2_2_pearl_ruby_pdf.png`, `icon_v2_3_emerald_champagne_pdf.png`, `icon_v2_4_sapphire_scarlet_pdf.png`) qua `<activity-alias>` trong `AndroidManifest.xml` (chú ý cấu hình launcher alias chuẩn để không mất icon khi đổi, không ảnh hưởng Intent nhận Share ở `MainActivity`). Thêm bộ chọn **Biểu tượng ứng dụng (App Icon)** có ảnh xem trước ngay trong `SettingsScreen → Giao diện ứng dụng`.
+>    - Tự động sinh `BuildConfig.BUILD_TIME_LABEL` theo múi giờ Việt Nam (`Asia/Ho_Chi_Minh`, UTC+7) định dạng **`HH'h'mm, dd/MM/yy`** (ví dụ `21h30, 12/12/26`) trong `app/build.gradle.kts`.
+>    - Nâng cấp thẻ **Thông tin ứng dụng** & **Cập nhật ứng dụng** trong `SettingsScreen` và `UpdateDialog`:
+>      - Hiển thị biểu tượng MrC PDF Study, dòng credit sang trọng **`Designed & Crafted by Nguyen Hoang Cuong`** (*Personal Edition*), `Phiên bản: v1.4.0 (9)`, và `Cập nhật lúc: <BUILD_TIME_LABEL>`.
+>      - Trong `AppUpdateChecker` & `UpdateDialog`, parse thêm `published_at` của GitHub Release sang định dạng `HH'h'mm, dd/MM/yy` (UTC+7) để so sánh trực quan giờ phát hành bản mới.
+> 2. **Tự động cải thiện hình ảnh & Tăng độ sắc nét văn bản (`ImageFilterProcessor`, `PageFilter`):**
+>    - Bổ sung thuật toán **Unsharp Mask (USM) có ngưỡng chống nhiễu** thuần Kotlin trên kênh độ sáng (`IntArray`, chạy nhanh `O(W*H)` và dễ unit test trên JVM) để làm sắc nét biên chữ mà không tăng hạt nhiễu nền giấy.
+>    - Thêm `PageFilter.SHARP_TEXT` (**"Sắc nét văn bản"**): kết hợp khử bóng đổ cục bộ + làm trắng nền nhẹ + USM làm nét chữ + giữ màu mực/con dấu.
+>    - Bổ sung **Auto-Deskew nhẹ** (căn thẳng góc nghiêng nhỏ `±6°` dựa trên projection profile) cho ảnh đưa vào từ thư viện/Share.
+>    - Thêm cài đặt `autoEnhanceTextOnImport: Boolean = true` trong `SettingsDataStore` & `SettingsScreen` (tự động áp dụng `SHARP_TEXT` cho ảnh quét/nhận Share nếu bật, mặc định bật cho trải nghiệm sắc nét ngay) + nút giữ-để-so-sánh **Trước / Sau (Original vs Enhanced)** trong `DocumentDetailScreen`.
+> 3. **Cảnh báo ảnh không sắc nét & Chụp lại / Thay thế 1 trang (`domain/scanner/ImageQualityAnalyzer.kt`):**
+>    - Xây dựng `ImageQualityAnalyzer` chạy cục bộ 100% offline (< 30 ms/trang trên ảnh lấy mẫu ~700 px): đo **Laplacian Variance + Sobel tập trung trên top các ô có nét chữ** (tránh báo nhầm trang ít chữ/lề trắng), kiểm tra **độ sáng/chói lóa** (`TOO_DARK`, `OVEREXPOSED`), và kiểm tra **độ phân giải thấp** (`LOW_RESOLUTION` khi cạnh ngắn < 600 px) → trả về điểm `0..100`, mức `SHARP` / `BORDERLINE` / `BLURRY`, và danh sách lý do tiếng Việt dễ hiểu.
+>    - Chạy phân tích chất lượng tự động sau khi Scan / Import ảnh / Nhận ảnh Share, lưu `qualityScore` & `qualityIssues` vào `PageEntity`.
+>    - Khi phát hiện trang `BLURRY` hoặc lỗi nặng: hiện **Quality Warning Sheet/Dialog** liệt kê đúng các trang kém nét kèm thumbnail, lý do và 3 nút: **Chụp lại trang này** | **Thử tự làm nét** | **Vẫn giữ nguyên**.
+>    - Bổ sung **`replacePage(documentId, pageId, newImageStreamProvider)`** trong `DocumentRepository` & nút **"Chụp lại / Thay trang"** ngay trên thanh công cụ trang của `DocumentDetailScreen` (kèm huy hiệu cảnh báo nhỏ trên thumbnail trang kém nét).
+> 4. **Nhận hình ảnh & PDF chia sẻ trực tiếp từ ứng dụng khác (Share Intent):**
+>    - Cập nhật `AndroidManifest.xml`: đặt `android:launchMode="singleTop"` cho `MainActivity` và thêm `<intent-filter>` cho `ACTION_SEND` (`image/*`, `application/pdf`), `ACTION_SEND_MULTIPLE` (`image/*`), và `ACTION_VIEW` (`application/pdf`).
+>    - Xây dựng `IncomingShareHandler` xử lý an toàn cả `onCreate` và `onNewIntent` (copy ngay stream từ `content://` vào thư mục tạm trước khi quyền URI hết hạn, kiểm tra lỗi file rỗng/quá lớn).
+>    - Tạo **`IncomingShareSheet`**: xem trước danh sách ảnh nhận được, cho phép sắp xếp/xoay/xóa bớt ảnh, hiển thị điểm độ nét từng ảnh (cảnh báo ảnh mờ), bật/tắt tự làm nét `SHARP_TEXT`, và chọn **Tạo tài liệu mới** hoặc **Thêm trang vào tài liệu có sẵn**.
+> 5. **Room Database Migration `v1 → v2` (`AppDatabase.kt`):**
+>    - Nâng `@Database(version = 2, exportSchema = true)` (cấu hình KSP `room.schemaLocation` trong `app/build.gradle.kts`).
+>    - Thêm các cột metadata chuẩn bị sẵn cho Đợt 9–11 với giá trị mặc định an toàn:
+>      - `pages`: `qualityScore INTEGER NOT NULL DEFAULT -1`, `qualityIssues TEXT NOT NULL DEFAULT ''`
+>      - `documents`: `docCategory TEXT NOT NULL DEFAULT ''`, `aiSummary TEXT NOT NULL DEFAULT ''`, `cloudSyncStatus TEXT NOT NULL DEFAULT 'LOCAL_ONLY'`, `cloudRemotePath TEXT NOT NULL DEFAULT ''`
+>    - Viết `MIGRATION_1_2` thủ công và gắn `.addMigrations(MIGRATION_1_2)` trong `AppDatabase.create()` (tuyệt đối không dùng `fallbackToDestructiveMigration`).
+> 6. **Unit Tests toàn diện:**
+>    - Viết unit test cho `ImageFilterProcessor` (USM `SHARP_TEXT` tăng biên độ nét trên cạnh chữ & không phá nền trắng), `ImageQualityAnalyzer` (ảnh nét vs ảnh mờ gaussian vs ảnh quá tối vs ảnh nhỏ), `IncomingShareHandler`, `DocumentRepository.replacePage`, format `BUILD_TIME_LABEL` / GitHub `published_at`, và SQL `MIGRATION_1_2`.
+> 7. **Build, Test, Commit & Push:**
+>    - Nâng `versionCode = 9`, `versionName = "1.4.0"`.
+>    - Chạy `:app:assembleDebug :app:testDebugUnitTest :app:assembleRelease` đảm bảo 100% xanh.
+>    - Cập nhật checkbox Đợt 9 trong `PROJECT_PLAN.md`, commit & `git push origin main` (và tạo tag `v1.4.0` + GitHub Release nếu `gh` khả dụng; nếu máy này chưa có `gh` hoặc keystore ký release thì ghi chú rõ trong báo cáo).
+> 8. **Tự động khởi tạo New Conversation cho Đợt 10 (`v1.5.0`)** bằng `ConversationService/CreateConversation` (nhớ truyền `projectId = $env:ANTIGRAVITY_PROJECT_ID`) theo đúng prompt Đợt 10 trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 10 (v1.5.0) — Đa AI Provider Mở, Mã Hóa Keystore, Import/Export API + Hướng Dẫn & Đặt Tên `261221_QD_125_Phe duyet du an`
+
+- **Title:** `Đợt 10 (v1.5.0): SmartScan Reader — Đa AI Mở, Import/Export API & Đặt Tên YYMMDD`
+- **Tag:** `SmartScanReader`, `phase-10`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 10 (v1.5.0)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md`, và rà soát code từ Đợt 9 (`v1.4.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường:** Tự chọn `$env:JAVA_HOME` (`Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), đảm bảo `local.properties` đúng SDK máy hiện tại (không commit), dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`.
+>
+> **Phạm vi Đợt 10 (`v1.5.0`, `versionCode = 10`):**
+> 1. **Mã hóa API Key & Secret bằng Android Keystore (`data/local/SecretCipher.kt`):**
+>    - Dùng Android Keystore (`AES/GCM/NoPadding`, fallback an toàn khi chạy JVM unit test qua interface) để mã hóa toàn bộ API Key trước khi lưu vào `SettingsDataStore` (tự động migrate mượt mà `geminiApiKey` cũ đang lưu plaintext sang dạng mã hóa ở lần đọc đầu tiên).
+>    - Tạo `res/xml/backup_rules.xml` và `res/xml/data_extraction_rules.xml` loại trừ DataStore chứa secret khỏi Android Auto Backup / Device Transfer, khai báo trong `AndroidManifest.xml`.
+> 2. **Kiến trúc Đa AI Provider Mở (`domain/ai/` & `data/remote/`):**
+>    - Định nghĩa `AiProviderType`: `GEMINI`, `OPENROUTER`, `OPENAI`, `ANTHROPIC`, `GROQ`, `MISTRAL`, `DEEPSEEK`, `CUSTOM_OPENAI`.
+>    - Định nghĩa `AiProviderConfig` (id, type, displayName, baseUrl, encryptedApiKey, selectedModel, enabled, priority, customHeaders) lưu dưới dạng JSON trong `SettingsDataStore`, hỗ trợ lưu **nhiều API Key của nhiều hãng cùng lúc**.
+>    - Xây dựng 3 adapter thuần OkHttp + Kotlinx Serialization (`AiProviderClient`):
+>      1. `GeminiNativeAdapter` (tái sử dụng/mở rộng `GeminiClient` hiện có).
+>      2. `OpenAiCompatibleAdapter` (phủ toàn bộ OpenAI, OpenRouter, Groq, Mistral, DeepSeek, Ollama/Custom OpenAI-compatible — hỗ trợ Vision `image_url` base64, JSON mode, `GET /models`, và OpenAI-compatible TTS `/v1/audio/speech`).
+>      3. `AnthropicAdapter` (Anthropic Messages API `v1/messages`, hỗ trợ Vision base64 image block, structured JSON prompt, `GET /v1/models`).
+>    - Xây dựng **`AiServiceGateway`**:
+>      - Bỏ hoàn toàn việc khóa cứng `gemini-3-flash-preview` — mọi provider đều hỗ trợ bấm **"Tải danh sách Model"** (`GET /models`) có ô tìm kiếm + lọc theo khả năng (**Vision / Text / Audio**) + **cho phép gõ tự do bất kỳ Model ID nào**.
+>      - Hỗ trợ **Auto-Fallback thông minh**: nếu provider/model chính trả `404` (model ngừng hỗ trợ) hoặc `429` (hết quota), tự động thử sang provider dự phòng còn hoạt động trong danh sách (hoặc fallback về ML Kit Offline cho OCR/Dịch) và báo rõ nguồn đã xử lý.
+>      - Cho phép cấu hình linh hoạt provider mặc định (và tùy chọn nâng cao chọn riêng provider cho Vision OCR / Dịch & Đặt tên / Giọng đọc AI).
+>    - Kết nối `GeminiOcrEngine` (đổi/mở rộng thành `AiVisionOcrEngine`), `HybridTranslationService`, và `AiVoiceTtsManager` chạy qua `AiServiceGateway` (giữ tương thích ngược 100% với cấu hình Gemini cũ).
+> 3. **Import / Export Bộ API & Hướng Dẫn Lấy Key Cho Người Mới (`domain/ai/AiConfigPortability.kt` + UI trong `SettingsScreen`):**
+>    - **Import / Export cấu hình AI API riêng biệt:**
+>      - Xuất file `.json` qua SAF (`CreateDocument`) hoặc sao chép chuỗi JSON; có tùy chọn **đặt mật khẩu mã hóa AES-256-GCM (PBKDF2WithHmacSHA256)** trước khi xuất để đảm bảo an toàn khi chuyển máy/gửi lưu trữ.
+>      - Nhập từ file `.json` qua SAF (`OpenDocument`) hoặc dán trực tiếp text JSON (tự nhận diện bản mã hóa để hỏi mật khẩu giải mã, hỗ trợ chế độ Gộp không làm mất key cũ).
+>    - **Hướng dẫn lấy API Key tích hợp sẵn cho người mới (`AiKeyGuideSheet`):**
+>      - Trên mỗi thẻ Provider có nút **`? Hướng dẫn lấy Key`**: hiện BottomSheet tiếng Việt trực quan 3–4 bước (ghi rõ *Miễn phí / Trả phí*, *Điểm mạnh cho SmartScan*, *Gợi ý cho người mới: Gemini & OpenRouter/Groq*), kèm nút 1 chạm mở đúng trang tạo Key bằng trình duyệt (`aistudio.google.com/apikey`, `openrouter.ai/keys`, `platform.openai.com/api-keys`, `console.anthropic.com`, `console.groq.com/keys`, `console.mistral.ai`, `platform.deepseek.com`).
+> 4. **Chuẩn hóa Đặt Tên `261221_QD_125_Phe duyet du an` & Tóm Tắt Hồ Sơ Phi Văn Bản (`SmartTitleGenerator` v2 + `AiDocumentNamingService`):**
+>    - **Định dạng chuẩn mặc định (theo đúng yêu cầu người dùng):**
+>      - Văn bản có loại & số hiệu: `YYMMDD_<LOAI>_<SO>_<Trich yeu khong dau dung khoang trang>` — ví dụ **`261221_QD_125_Phe duyet du an`**, **`261221_CV_48_Bao cao tien do thang 12`** *(phần mã đầu nối gạch dưới `_`, phần nội dung trích yếu phía sau KHÔNG gạch dưới, dùng khoảng trắng tự nhiên)*.
+>      - Hồ sơ không có số hiệu / hồ sơ phi văn bản: `YYMMDD_<Tom tat noi dung khong dau dung khoang trang>` — ví dụ **`261221_Hoa don dien luc thang 12`**, **`261221_Ban ve mat bang tang 2`**.
+>    - Thêm tùy chọn đặt tên trong `SettingsDataStore` & `SettingsScreen`: `namingStripAccents: Boolean = true` (bật mặc định cho đúng mẫu không dấu), `namingPreferDocumentDate: Boolean = true` (ưu tiên ngày ban hành trên văn bản nếu đọc được, fallback ngày quét), `namingUseAiWhenAvailable: Boolean = true`.
+>    - Nâng cấp **Tầng 1 (Offline Heuristic)**: tự loại bỏ quốc hiệu/tiêu ngữ (*"CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM"*, *"Độc lập - Tự do - Hạnh phúc"*), trích ngày tháng văn bản tiếng Việt (`ngày 15 tháng 12 năm 2026` → `261215`), nhận diện viết tắt loại văn bản (`QD`, `CV`, `HD`, `TB`, `BB`, `TTr`, `BC`, `HDON`...) & số hiệu, chuẩn hóa bỏ dấu tiếng Việt an toàn (`đ → d`).
+>    - Xây dựng **Tầng 2 (`AiDocumentNamingService`)**: gửi văn bản trang 1 (hoặc ảnh trang 1 nếu ít chữ/phi văn bản) qua `AiServiceGateway` trả JSON chuẩn gồm: `category` (`OFFICIAL_DOCUMENT` / `NON_DOCUMENT_RECORD`), `doc_date_yymmdd`, `doc_type_code`, `doc_number`, `short_summary` (4–8 từ), `alternative_titles` (2–3 gợi ý), `suggested_folder`, và `one_line_summary` (lưu vào `documents.docCategory` & `documents.aiSummary`).
+> 5. **Unit Tests toàn diện:**
+>    - Test 3 AI adapters (mock HTTP/JSON parsing), `AiServiceGateway` auto-fallback `404`/`429`, `AiConfigPortability` (round-trip plain & password-encrypted AES-256 + sai mật khẩu báo lỗi rõ), và ≥ 20 test case cho `SmartTitleGenerator` v2 (Quyết định, Công văn, Hợp đồng, Hóa đơn, Bản vẽ, lọc quốc hiệu, bỏ dấu tiếng Việt, giữ khoảng trắng phần nội dung sau `_`).
+> 6. **Build, Test, Commit & Push:**
+>    - Nâng `versionCode = 10`, `versionName = "1.5.0"`.
+>    - Chạy `:app:assembleDebug :app:testDebugUnitTest :app:assembleRelease`.
+>    - Cập nhật checkbox Đợt 10 trong `PROJECT_PLAN.md`, commit & `git push origin main` (và tag/release `v1.5.0` nếu khả dụng).
+> 7. **Tự động khởi tạo New Conversation cho Đợt 11 (`v1.6.0`)** bằng `ConversationService/CreateConversation` (truyền `projectId = $env:ANTIGRAVITY_PROJECT_ID`) theo đúng prompt Đợt 11 trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 11 (v1.6.0) — Liên Kết Google Drive, OneDrive, Dropbox & Đề Xuất Lưu Tùy Chọn Sau Scan
+
+- **Title:** `Đợt 11 (v1.6.0): SmartScan Reader — Liên Kết Cloud (Drive/OneDrive/Dropbox) & Chọn Nơi Lưu`
+- **Tag:** `SmartScanReader`, `phase-11`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 11 (v1.6.0)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md`, và rà soát code từ Đợt 9–10 (`v1.4.0`–`v1.5.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường:** Tự chọn `$env:JAVA_HOME` (`Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), đảm bảo `local.properties` đúng SDK máy hiện tại (không commit), dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`.
+>
+> **Phạm vi Đợt 11 (`v1.6.0`, `versionCode = 11`):**
+> 1. **Tối ưu dung lượng PDF theo mức nén (`PdfQualityPreset` trong `PdfBuilder`):**
+>    - Thêm `PdfQualityPreset`: `COMPACT` (nhẹ — max 1400 px, tối ưu đẩy Cloud/Zalo), `STANDARD` (cân bằng — max 1800 px), `HIGH` (sắc nét in ấn — max 2480 px).
+>    - Cho phép chọn mức nén mặc định trong Cài đặt và ngay trên hộp thoại lưu sau Scan.
+> 2. **Luồng "Hoàn tất & Đề xuất lưu tùy chọn" (`PostScanSaveSheet`) sau khi Scan / Import / Share:**
+>    - Thay vì chỉ lưu cố định im lặng và nhảy thẳng vào viewer, sau khi lưu bản gốc vào thư viện app + chạy đặt tên thông minh (`261221_...`), mở **`PostScanSaveSheet`** gọn gàng (có công tắc bật/tắt `promptSaveDestinationAfterScan: Boolean = true` trong Cài đặt):
+>      - Ô sửa nhanh **Tên tài liệu** kèm chip **2–3 tên gợi ý từ AI** (nếu có) & chip chọn nhanh **Thư mục trong App**.
+>      - Chọn **Định dạng xuất bổ sung** (`PDF gốc` / `Searchable PDF`) và **Mức nén PDF**.
+>      - Chọn **Đích lưu bổ sung tùy chọn**:
+>        - `Chỉ lưu trong App` (mặc định nhanh 1 chạm)
+>        - `Lưu vào thư mục máy (SAF)` (lưu thẳng vào thư mục đã chọn sẵn trên máy, không hỏi lại!)
+>        - `Lưu qua bộ chọn tệp (Drive/OneDrive/Dropbox/Máy)` (Lớp 1 SAF `CreateDocument`, chạy ngay không cần OAuth)
+>        - `Google Drive` / `OneDrive` / `Dropbox` (Lớp 2 Direct API nếu đã liên kết — đẩy thẳng vào thư mục Cloud đã chọn!)
+>        - `Chia sẻ ngay` (Share Sheet)
+> 3. **Tích hợp Lưu trữ Ngoài & Cloud 2 Lớp (`domain/cloud/`):**
+>    - **Lớp 1 — SAF Storage (`SafStorageConnector.kt`):**
+>      - Cho phép chọn và lưu bền vững thư mục mặc định trên thiết bị (`ACTION_OPEN_DOCUMENT_TREE` + `takePersistableUriPermission`) trong Cài đặt; tự động tạo file PDF với tên an toàn `261221_...pdf` (tự tránh trùng tên) mà không cần hỏi lại.
+>      - Hỗ trợ lưu 1 chạm qua `ACTION_CREATE_DOCUMENT` vào các DocumentProvider của app Google Drive / OneDrive / Dropbox đã cài trên điện thoại.
+>    - **Lớp 2 — Liên kết API Trực tiếp bằng OAuth 2.0 PKCE + OkHttp REST (`domain/cloud/`):**
+>      - Xây dựng `OAuthPkceHelper` (sinh `code_verifier`/`code_challenge` S256, mở Chrome Custom Tab / Browser, nhận callback deep link `com.smartscan.reader:/oauth2redirect/<provider>` khai báo trong `AndroidManifest.xml`), lưu token mã hóa bằng `SecretCipher` (Android Keystore).
+>      - **`GoogleDriveConnector`**: Google Drive API v3 (scope `https://www.googleapis.com/auth/drive.file`), liệt kê/tạo thư mục đích, upload multipart/resumable PDF, tự refresh access token.
+>      - **`OneDriveConnector`**: Microsoft Graph API (`Files.ReadWrite` / `offline_access`), liệt kê/tạo thư mục đích, upload file PDF (simple & upload session), tự refresh token.
+>      - **`DropboxConnector`**: Dropbox API v2 (`files.content.write`, `files.metadata.read`, `token_access_type=offline`), liệt kê/tạo thư mục đích, upload PDF, tự refresh token.
+>      - Hỗ trợ cả OAuth Client ID đọc từ `local.properties` lúc build (`BuildConfig`) lẫn **nhập BYOK Client ID trong Cài đặt** + **Hướng dẫn thiết lập OAuth 1 lần cho người mới** (từng bước ngắn gọn cho Google Cloud / Azure / Dropbox).
+>    - **Hàng đợi tải lên nền (`CloudUploadManager.kt`):**
+>      - Lưu hàng đợi upload nền, tự thử lại khi có mạng, cập nhật `documents.cloudSyncStatus` (`LOCAL_ONLY`, `UPLOADING`, `SYNCED`, `FAILED`) và `cloudRemotePath` trong Room.
+>      - Hiển thị badge trạng thái đồng bộ nhỏ gọn trên thẻ tài liệu ở `LibraryScreen`, và tích hợp nút **Lưu lên Cloud / Thư mục máy** ngay trong `ExportDocumentSheet` của `DocumentDetailScreen`.
+> 4. **Mục "Liên kết Cloud & Nơi lưu mặc định" trong `SettingsScreen`:**
+>    - Quản lý kết nối 3 tài khoản (Google Drive, OneDrive, Dropbox): trạng thái kết nối, chọn thư mục đích mặc định trên từng Cloud, nút Kiểm tra / Ngắt kết nối.
+>    - Quản lý thư mục lưu SAF trên thiết bị & công tắc *"Hỏi nơi lưu sau khi quét"*.
+> 5. **Unit Tests toàn diện:**
+>    - Test `OAuthPkceHelper` (PKCE S256 & redirect parsing), `GoogleDriveConnector`, `OneDriveConnector`, `DropboxConnector` (mock HTTP upload, folder creation, token refresh, lỗi 401/network), `CloudUploadManager` (trạng thái & retry), và `PdfQualityPreset`.
+> 6. **Build, Test, Commit & Push:**
+>    - Nâng `versionCode = 11`, `versionName = "1.6.0"`.
+>    - Chạy `:app:assembleDebug :app:testDebugUnitTest :app:assembleRelease`.
+>    - Cập nhật checkbox Đợt 11 trong `PROJECT_PLAN.md`, commit & `git push origin main` (và tag/release `v1.6.0` nếu khả dụng).
+> 7. **Tự động khởi tạo New Conversation cho Đợt 12 (`v1.7.0`)** bằng `ConversationService/CreateConversation` (truyền `projectId = $env:ANTIGRAVITY_PROJECT_ID`) theo đúng prompt Đợt 12 trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 12 (v1.7.0) — Thao Tác Hàng Loạt, Tối Ưu Hồ Sơ VN/EN, Backup v2 & Kiểm Thử E2E Toàn Diện
+
+- **Title:** `Đợt 12 (v1.7.0): SmartScan Reader — Batch Ops, Tóm Tắt AI, Backup v2 & E2E v1.7.0`
+- **Tag:** `SmartScanReader`, `phase-12`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 12 (v1.7.0)** — chặng hoàn thiện, đánh bóng trải nghiệm và kiểm thử tổng thể cho chuỗi nâng cấp `v1.4.0`–`v1.7.0` của dự án **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md`, và rà soát code từ Đợt 9–11 (`v1.4.0`–`v1.6.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường:** Tự chọn `$env:JAVA_HOME` (`Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), đảm bảo `local.properties` đúng SDK máy hiện tại (không commit), dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`.
+>
+> **Phạm vi Đợt 12 (`v1.7.0`, `versionCode = 12`):**
+> 1. **Thao tác hàng loạt trong Thư viện (`LibraryScreen` Multi-Select):**
+>    - Nhấn giữ 1 tài liệu (hoặc bấm nút "Chọn nhiều") để vào chế độ chọn nhiều tài liệu, hiện thanh thao tác nhanh: **Đẩy lên Cloud** | **Chuyển thư mục** | **Gộp thành 1 PDF mới** | **Xóa**.
+>    - Thêm hàm `mergeDocuments(documentIds, newTitle, folderName)` trong `DocumentRepository` (sao chép trang theo thứ tự, ghép PDF sạch, giữ nguyên các tài liệu gốc).
+> 2. **Tối ưu song song Hồ sơ Tiếng Việt & Học Tiếng Anh + Tóm tắt AI 1 chạm:**
+>    - Tự nhận diện ngôn ngữ chính (`VI` / `EN`) từ văn bản OCR (`DocumentLanguageDetector` thuần Kotlin):
+>      - Với tài liệu **Tiếng Việt** (công văn, quyết định, báo cáo): hiện nút **Tóm tắt nhanh bằng AI** 1 chạm (lưu vào `documents.aiSummary`, hiển thị thẻ tóm tắt gọn ngay đầu Reader/Chi tiết, hỗ trợ copy nhanh) và ưu tiên thao tác Copy / Searchable PDF / Đẩy Cloud; vẫn giữ đầy đủ tùy chọn Dịch nếu cần.
+>      - Với tài liệu **Tiếng Anh**: giữ trọn trải nghiệm học tiếng Anh (Dịch câu/khổ, Read-Along, Shadowing, Từ vựng Flashcard) + thêm nút **Tóm tắt tài liệu** tiện tra cứu.
+>    - Tối ưu hiệu năng xử lý ảnh nhiều trang trong `ImageFilterProcessor` / `DocumentRepository` (xử lý song song giới hạn 2 luồng bằng `Semaphore(2)` khi lọc/kiểm tra chất lượng nhiều trang để tăng tốc mà không gây OOM).
+> 3. **Nâng cấp Sao lưu & Khôi phục (`BackupRestoreManager` Schema v2):**
+>    - Nâng `CURRENT_SCHEMA_VERSION = 2` (tương thích ngược đọc được cả file backup v1 cũ!).
+>    - Bổ sung vào `SettingsBackup`: lựa chọn App Icon, cài đặt tự làm nét, quy tắc đặt tên `YYMMDD`, danh sách cấu hình AI Provider (mặc định **không** xuất API Key/OAuth Token trừ khi người dùng bật tùy chọn rõ ràng kèm cảnh báo), và cấu hình thư mục đích Cloud/SAF.
+>    - Gắn metadata `author = "Nguyen Hoang Cuong"` trong `BackupManifest`.
+> 4. **Unit Tests + Kiểm thử tổng thể E2E:**
+>    - Viết unit tests cho `mergeDocuments`, `DocumentLanguageDetector`, `BackupRestoreManager` v2 (tương thích ngược v1 + round-trip v2), và kiểm tra đầy đủ toàn bộ test suite (`:app:testDebugUnitTest`).
+>    - Nếu máy hiện tại có AVD/Emulator hoặc thiết bị ADB kết nối, chạy Instrumented Tests (`connectedDebugAndroidTest`) kiểm chứng luồng E2E `v1.4.0`–`v1.7.0` và kiểm tra `adb logcat` 0 crash/ANR; nếu máy không có Emulator thì chạy đầy đủ JVM Unit Test + Lint + Release R8/ProGuard verification và ghi nhận rõ trong `docs/TEST_REPORT_v1.7.0.md`.
+> 5. **Đóng gói, Cập nhật Tài liệu & Phát hành `v1.7.0`:**
+>    - Nâng `versionCode = 12`, `versionName = "1.7.0"`.
+>    - Build `:app:assembleDebug :app:testDebugUnitTest :app:assembleRelease` (kiểm tra R8/ProGuard không gãy serialization cho AI providers, Cloud connectors, Backup v2, và verify chữ ký bằng `apksigner` nếu có keystore).
+>    - Cập nhật `PROJECT_PLAN.md` (đánh dấu hoàn thành 100% Đợt 9–12), cập nhật `README.md` (giới thiệu đầy đủ tính năng `v1.4.0`–`v1.7.0`, hướng dẫn cấu hình đa AI & Cloud, credit **Nguyen Hoang Cuong**).
+>    - Commit & `git push origin main` (tạo tag `v1.7.0` và GitHub Release `v1.7.0` kèm APK nếu `gh` khả dụng).
+>    - Báo cáo tổng kết đầy đủ toàn bộ chuỗi nâng cấp `v1.4.0` → `v1.7.0` cho người dùng.

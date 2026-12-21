@@ -21,6 +21,13 @@
 - [x] **Đợt 7 (v1.2.0):** Tự động OCR nền sau Scan/Import, Tìm kiếm toàn văn (Full-Text Search theo nội dung OCR), Chế độ Luyện Shadowing / Lặp câu (A–B Repeat), Tùy chọn Giọng đọc AI tự nhiên (cache cục bộ) & phát hành Release `v1.2.0` (kiểm chứng In-App Update từ `v1.1.0` → `v1.2.0`).
 - [x] **Đợt 8 (v1.3.0):** Quản lý trang nâng cao (sắp xếp lại trang + nén JPEG tối ưu Import PDF), Chọn chủ đề Sáng / Tối / Giấy vàng Sepia, Sao lưu & Khôi phục dữ liệu (`.zip` Backup/Restore), Kiểm thử E2E tổng thể trên máy ảo Android & phát hành Release `v1.3.0`.
 
+### Giai đoạn Nâng cấp Toàn diện & Cá nhân hóa (v1.4.0 → v1.7.0)
+
+- [ ] **Đợt 9 (v1.4.0):** Bộ Icon cá nhân **MrC PDF Study (#03 mặc định)** + các mẫu chuyển đổi trong App (`<activity-alias>` + `<monochrome>`), Credit **`Nguyen Hoang Cuong`** & Hiển thị giờ nâng cấp (`HH'h'mm, dd/MM/yy`), Tự làm nét văn bản (`PageFilter.SHARP_TEXT` + Unsharp Mask + Auto-Deskew), Cảnh báo ảnh mờ (`ImageQualityAnalyzer`) + Chụp lại/thay thế 1 trang, Nhận ảnh/PDF trực tiếp qua Share Intent (`ACTION_SEND` / `ACTION_SEND_MULTIPLE` / `ACTION_VIEW`), & Room Migration `v1 → v2`.
+- [ ] **Đợt 10 (v1.5.0):** Kiến trúc **Đa AI Provider mở** (`Gemini`, `OpenRouter`, `OpenAI`, `Claude`, `Groq`, `Mistral`, `DeepSeek`, `Custom OpenAI-Compatible`), Model động không cố định + Auto-Fallback `404`/`429`, Mã hóa API Key bằng **Android Keystore (AES-256-GCM)**, **Import/Export bộ API** (tùy chọn mật khẩu AES-256) + **Hướng dẫn lấy Key cho người mới**, & Chuẩn hóa đặt tên **`261221_QD_125_Phe duyet du an`** (tự tóm tắt hồ sơ phi văn bản).
+- [ ] **Đợt 11 (v1.6.0):** **Đề xuất lưu tùy chọn sau khi Scan/Import/Share (`PostScanSaveSheet`)**, tối ưu mức nén PDF (`PdfQualityPreset`), và tích hợp lưu trữ ngoài 2 lớp: **Lớp 1 SAF** (lưu ngay thư mục máy / app Cloud hệ thống) + **Lớp 2 OAuth 2.0 PKCE & REST API trực tiếp** cho **Google Drive, OneDrive, Dropbox** kèm hàng đợi upload nền.
+- [ ] **Đợt 12 (v1.7.0):** Thao tác hàng loạt trong Thư viện (đẩy Cloud, chuyển thư mục, gộp PDF, xóa), Tối ưu ngữ cảnh Hồ sơ Tiếng Việt (tóm tắt AI 1 chạm) song song Học Tiếng Anh, Nâng cấp Backup/Restore Schema v2, Kiểm thử E2E tổng thể trên AVD & phát hành Release `v1.7.0`.
+
 ---
 
 ## Kiến trúc gói mã nguồn (`com.smartscan.reader`)
@@ -60,9 +67,15 @@ app/src/main/java/com/smartscan/reader/
 
 1. **Build & Test bắt buộc trước khi commit:**
    ```powershell
-   $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+   # Tự chọn JDK 17 sẵn có trên máy (Android Studio JBR hoặc Local Android JDK 17)
+   $env:JAVA_HOME = if (Test-Path "C:\Program Files\Android\Android Studio\jbr") {
+       "C:\Program Files\Android\Android Studio\jbr"
+   } else {
+       "$env:LOCALAPPDATA\Android\jdk-17"
+   }
    .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest
    ```
+   *(Lưu ý: Nếu `local.properties` đang trỏ `sdk.dir` của máy khác thì cập nhật tạm `sdk.dir` sang `$env:LOCALAPPDATA\Android\Sdk` trên máy hiện tại; tuyệt đối không commit `local.properties`.)*
 2. **Bảo mật:** Không bao giờ commit API key, `local.properties`, hay keystore lên Git.
-3. **Commit & Push:** Mỗi đợt hoàn thành phải cập nhật checkbox trong `PROJECT_PLAN.md`, tăng `versionName`/`versionCode` trong `app/build.gradle.kts`, commit rõ ràng và `git push origin main`.
-4. **Bàn giao New Conversation:** Sau khi push thành công, tạo conversation cho Đợt tiếp theo bằng `ConversationService/CreateConversation` theo đúng prompt trong `docs/PHASE_PROMPTS.md`.
+3. **Commit & Push:** Mỗi đợt hoàn thành phải cập nhật checkbox trong `PROJECT_PLAN.md`, tăng `versionName`/`versionCode` trong `app/build.gradle.kts`, commit rõ ràng và `git push origin main` (dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`).
+4. **Bàn giao New Conversation:** Sau khi push thành công, tạo conversation cho Đợt tiếp theo bằng `ConversationService/CreateConversation` (nhớ truyền `projectId = $env:ANTIGRAVITY_PROJECT_ID`) theo đúng prompt trong `docs/PHASE_PROMPTS.md`.
