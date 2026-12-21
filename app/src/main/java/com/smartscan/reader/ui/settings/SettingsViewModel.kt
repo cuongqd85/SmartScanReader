@@ -17,9 +17,11 @@ import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.translate.OfflineModelState
 import com.smartscan.reader.domain.translate.OfflineTranslator
+import com.smartscan.reader.domain.tts.AiVoiceTtsManager
 import com.smartscan.reader.domain.tts.EnglishTtsManager
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.TtsPlaybackState
+import com.smartscan.reader.domain.tts.VoiceProviderMode
 import com.smartscan.reader.domain.update.AppUpdateChecker
 import com.smartscan.reader.domain.update.AppUpdateDownloader
 import com.smartscan.reader.domain.update.AppUpdateInfo
@@ -75,6 +77,7 @@ class SettingsViewModel(
     private val offlineTranslator: OfflineTranslator,
     private val geminiApi: GeminiOcrApi,
     private val ttsManager: EnglishTtsManager? = null,
+    private val aiVoiceManager: AiVoiceTtsManager? = null,
     private val updateChecker: AppUpdateChecker? = null,
     private val updateDownloader: AppUpdateDownloader? = null,
     private val exportsDir: File? = null,
@@ -149,14 +152,37 @@ class SettingsViewModel(
                     0 to 0L
                 }
             }
+            val audioStats = withContext(Dispatchers.IO) {
+                aiVoiceManager?.getCacheStats()
+            }
             val cacheCount = translationRepository.getCacheCount()
             _uiState.update {
                 it.copy(
                     storageStats = stats.copy(
                         exportCacheFileCount = cacheFileCount,
-                        exportCacheBytes = cacheBytes
+                        exportCacheBytes = cacheBytes,
+                        audioCacheFileCount = audioStats?.fileCount ?: 0,
+                        audioCacheBytes = audioStats?.totalBytes ?: 0L
                     ),
                     translationCacheCount = cacheCount
+                )
+            }
+        }
+    }
+
+    fun clearAudioCache() {
+        viewModelScope.launch {
+            val deleted = withContext(Dispatchers.IO) {
+                aiVoiceManager?.clearCache() ?: 0
+            }
+            refreshStorageStats()
+            _uiState.update {
+                it.copy(
+                    statusMessage = if (deleted > 0) {
+                        "Đã dọn sạch $deleted file cache giọng đọc AI"
+                    } else {
+                        "Cache giọng đọc AI đang trống"
+                    }
                 )
             }
         }
@@ -423,6 +449,31 @@ class SettingsViewModel(
         }
     }
 
+    fun setAutoOcrAfterImport(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setAutoOcrAfterImport(enabled)
+        }
+    }
+
+    fun setVoiceProviderMode(mode: VoiceProviderMode) {
+        viewModelScope.launch {
+            settingsDataStore.setVoiceProviderMode(mode)
+            _uiState.update {
+                it.copy(statusMessage = "Đã chọn: ${mode.displayName}")
+            }
+        }
+    }
+
+    fun saveAiVoiceConfig(model: String, endpoint: String) {
+        viewModelScope.launch {
+            val cleanModel = SettingsDataStore.sanitizeAiVoiceModel(model)
+            settingsDataStore.setAiVoiceConfig(cleanModel, endpoint)
+            _uiState.update {
+                it.copy(statusMessage = "Đã lưu cấu hình giọng đọc AI ($cleanModel)")
+            }
+        }
+    }
+
     fun setAutoCheckUpdates(enabled: Boolean) {
         viewModelScope.launch {
             settingsDataStore.setAutoCheckUpdates(enabled)
@@ -528,6 +579,7 @@ class SettingsViewModel(
             offlineTranslator: OfflineTranslator,
             geminiApi: GeminiOcrApi,
             ttsManager: EnglishTtsManager? = null,
+            aiVoiceManager: AiVoiceTtsManager? = null,
             updateChecker: AppUpdateChecker? = null,
             updateDownloader: AppUpdateDownloader? = null,
             exportsDir: File,
@@ -542,6 +594,7 @@ class SettingsViewModel(
                     offlineTranslator = offlineTranslator,
                     geminiApi = geminiApi,
                     ttsManager = ttsManager,
+                    aiVoiceManager = aiVoiceManager,
                     updateChecker = updateChecker,
                     updateDownloader = updateDownloader,
                     exportsDir = exportsDir,

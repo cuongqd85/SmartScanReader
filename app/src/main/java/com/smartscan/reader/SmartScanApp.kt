@@ -20,12 +20,20 @@ import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.translate.HybridTranslationService
 import com.smartscan.reader.domain.translate.MlKitTranslator
+import com.smartscan.reader.domain.tts.AiVoiceTtsManager
 import com.smartscan.reader.domain.tts.EnglishTtsManager
 import com.smartscan.reader.domain.update.AppUpdateChecker
 import com.smartscan.reader.domain.update.AppUpdateDownloader
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import java.io.File
 
 class AppContainer(application: Application) {
+    val applicationScope: CoroutineScope by lazy {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    }
+
     val database: AppDatabase by lazy { AppDatabase.create(application) }
 
     val settingsDataStore: SettingsDataStore by lazy { SettingsDataStore(application) }
@@ -40,6 +48,10 @@ class AppContainer(application: Application) {
 
     val updatesCacheDir: File by lazy {
         File(application.cacheDir, "updates").apply { mkdirs() }
+    }
+
+    val ttsAudioCacheDir: File by lazy {
+        File(application.cacheDir, "tts_audio").apply { mkdirs() }
     }
 
     val pdfBuilder: PdfBuilder by lazy { PdfBuilder() }
@@ -86,7 +98,21 @@ class AppContainer(application: Application) {
         )
     }
 
-    val ttsManager: EnglishTtsManager by lazy { EnglishTtsManager(application) }
+    val aiVoiceTtsManager: AiVoiceTtsManager by lazy {
+        AiVoiceTtsManager(
+            cacheDir = ttsAudioCacheDir,
+            synthesizer = geminiClient,
+            settingsProvider = { settingsDataStore.getSettings() }
+        )
+    }
+
+    val ttsManager: EnglishTtsManager by lazy {
+        EnglishTtsManager(
+            context = application,
+            aiVoiceManager = aiVoiceTtsManager,
+            settingsProvider = { settingsDataStore.getSettings() }
+        )
+    }
 
     val searchablePdfExporter: SearchablePdfExporter by lazy { SearchablePdfExporter() }
 
@@ -107,7 +133,8 @@ class AppContainer(application: Application) {
             documentDao = database.documentDao(),
             ocrDao = database.ocrDao(),
             ocrRunner = hybridOcrCoordinator,
-            settingsProvider = { settingsDataStore.getSettings() }
+            settingsProvider = { settingsDataStore.getSettings() },
+            backgroundScope = applicationScope
         )
     }
 
@@ -135,6 +162,7 @@ class SmartScanApp : Application() {
 
     override fun onTerminate() {
         if (::container.isInitialized) {
+            container.aiVoiceTtsManager.stopPlayback()
             container.ttsManager.shutdown()
             container.mlKitTranslator.close()
         }

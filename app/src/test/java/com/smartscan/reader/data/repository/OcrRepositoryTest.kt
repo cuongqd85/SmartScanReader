@@ -4,6 +4,7 @@ import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.dao.DocumentDao
 import com.smartscan.reader.data.local.dao.OcrDao
+import com.smartscan.reader.data.local.dao.ParagraphSearchRow
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.local.entity.OcrSource
 import com.smartscan.reader.data.local.entity.OcrStatus
@@ -14,6 +15,10 @@ import com.smartscan.reader.domain.ocr.NormalizedRect
 import com.smartscan.reader.domain.ocr.OcrBlock
 import com.smartscan.reader.domain.ocr.OcrPageResult
 import com.smartscan.reader.domain.ocr.OcrRunner
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -162,6 +167,32 @@ class OcrRepositoryTest {
 
         override suspend fun updatePageOcrStatus(pageId: String, status: String, source: String) {
             documentDao.setPageOcrState(pageId, status, source)
+        }
+
+        override suspend fun searchParagraphs(
+            escapedQuery: String,
+            limit: Int
+        ): List<ParagraphSearchRow> {
+            val rawQuery = escapedQuery
+                .replace("\\%", "%")
+                .replace("\\_", "_")
+                .replace("\\\\", "\\")
+            val allPages = documentDao.pages.value.associateBy { it.id }
+            return paragraphs.value.mapNotNull { p ->
+                val page = allPages[p.pageId] ?: return@mapNotNull null
+                val matches = p.text.contains(rawQuery, ignoreCase = true) ||
+                    (p.translatedText?.contains(rawQuery, ignoreCase = true) == true)
+                if (!matches) return@mapNotNull null
+                ParagraphSearchRow(
+                    paragraphId = p.id,
+                    documentId = page.documentId,
+                    documentTitle = "Doc ${page.documentId}",
+                    folderName = "English",
+                    pageIndex = page.pageIndex,
+                    text = p.text,
+                    translatedText = p.translatedText
+                )
+            }.take(limit)
         }
     }
 
@@ -369,5 +400,103 @@ class OcrRepositoryTest {
         val storedSentences = ocrDao.getSentencesForParagraph("para-1")
         assertEquals(2, storedSentences.size)
         assertEquals("Mr. Lee arrived early.", storedSentences[0].text)
+    }
+
+    @Test
+    fun enqueueBackgroundOcrDeduplicatesAndBlocksDuplicateManualRuns() = runTest {
+        val docDao = InMemoryDocumentDao()
+        val ocrDao = InMemoryOcrDao(docDao)
+        docDao.upsertPages(
+            listOf(
+                createTempPage("doc-1", "p1", 0),
+                createTempPage("doc-1", "p2", 1)
+            )
+        )
+
+        val gate = CompletableDeferred<Unit>()
+        var recognizeCalls = 0
+        val runner = object : OcrRunner {
+            override suspend fun recognize(imageFile: File, mode: OcrMode): Result<OcrPageResult> {
+                recognizeCalls++
+                gate.await()
+                return Result.success(
+                    OcrPageResult(
+                        source = OcrSource.MLKIT,
+                        blocks = listOf(OcrBlock("Auto OCR text on ${imageFile.name}.")),
+                        imageWidth = 500,
+                        imageHeight = 700
+                    )
+                )
+            }
+        }
+
+        val repo = OcrRepository(
+            documentDao = docDao,
+            ocrDao = ocrDao,
+            ocrRunner = runner,
+            settingsProvider = { AppSettings(defaultOcrMode = OcrMode.MLKIT_OFFLINE) },
+            backgroundScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        )
+
+        assertTrue(repo.enqueueBackgroundOcr("doc-1", OcrMode.MLKIT_OFFLINE))
+        // Gọi lần 2 trên cùng documentId -> phải trả false, không chạy trùng
+        assertTrue(!repo.enqueueBackgroundOcr("doc-1", OcrMode.MLKIT_OFFLINE))
+        assertTrue(repo.isDocumentOcrRunning("doc-1"))
+        assertTrue(repo.activeDocumentOcr.value.containsKey("doc-1"))
+
+        // Gọi OCR toàn bộ thủ công khi nền đang chạy -> từ chối với OcrAlreadyRunningException
+        val manualDocAttempt = repo.runOcrForDocument("doc-1", OcrMode.GEMINI_PRO)
+        assertTrue(manualDocAttempt.exceptionOrNull() is OcrAlreadyRunningException)
+
+        // Mở khóa cho job nền hoàn tất
+        gate.complete(Unit)
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (repo.isDocumentOcrRunning("doc-1") && System.currentTimeMillis() < deadline) {
+            kotlinx.coroutines.delay(20)
+        }
+
+        assertTrue(!repo.isDocumentOcrRunning("doc-1"))
+        assertTrue(repo.activeDocumentOcr.value.isEmpty())
+        assertEquals(2, recognizeCalls)
+        assertEquals(OcrStatus.DONE, docDao.getPageById("p1")?.ocrStatus)
+        assertEquals(OcrStatus.DONE, docDao.getPageById("p2")?.ocrStatus)
+
+        // Kiểm tra tìm kiếm toàn văn qua repository
+        val hits = repo.searchContent("auto ocr")
+        assertEquals(2, hits.size)
+        assertEquals(0, hits[0].pageIndex)
+        assertEquals(1, hits[1].pageIndex)
+    }
+
+    @Test
+    fun runOcrForPagePreventsConcurrentRunOnSamePage() = runTest {
+        val docDao = InMemoryDocumentDao()
+        val ocrDao = InMemoryOcrDao(docDao)
+        docDao.upsertPage(createTempPage("doc-1", "p1", 0))
+
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val runner = object : OcrRunner {
+            override suspend fun recognize(imageFile: File, mode: OcrMode): Result<OcrPageResult> {
+                entered.complete(Unit)
+                gate.await()
+                return Result.success(
+                    OcrPageResult(
+                        source = OcrSource.MLKIT,
+                        blocks = listOf(OcrBlock("Done.")),
+                        imageWidth = 400,
+                        imageHeight = 600
+                    )
+                )
+            }
+        }
+        val repo = OcrRepository(docDao, ocrDao, runner, { AppSettings() })
+
+        val firstJob = async { repo.runOcrForPage("p1") }
+        entered.await()
+        val duplicateAttempt = repo.runOcrForPage("p1")
+        assertTrue(duplicateAttempt.exceptionOrNull() is OcrAlreadyRunningException)
+        gate.complete(Unit)
+        assertTrue(firstJob.await().isSuccess)
     }
 }

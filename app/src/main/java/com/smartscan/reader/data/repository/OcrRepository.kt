@@ -12,12 +12,22 @@ import com.smartscan.reader.domain.export.ExportPageData
 import com.smartscan.reader.domain.ocr.OcrRunner
 import com.smartscan.reader.domain.ocr.SentenceSplitter
 import com.smartscan.reader.domain.ocr.TextNormalizer
+import com.smartscan.reader.domain.search.ContentSearchHit
+import com.smartscan.reader.domain.search.FullTextSearchHelper
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -36,7 +46,8 @@ data class OcrProgress(
     val currentPage: Int,
     val totalPages: Int,
     val pageLabel: String,
-    val engineLabel: String
+    val engineLabel: String,
+    val isBackground: Boolean = false
 )
 
 data class DocumentOcrSummary(
@@ -48,13 +59,104 @@ data class DocumentOcrSummary(
     val firstErrorMessage: String? = null
 )
 
+class OcrAlreadyRunningException(message: String) : IllegalStateException(message)
+
 class OcrRepository(
     private val documentDao: DocumentDao,
     private val ocrDao: OcrDao,
     private val ocrRunner: OcrRunner,
     private val settingsProvider: suspend () -> AppSettings,
-    private val idGenerator: () -> String = { UUID.randomUUID().toString() }
+    private val idGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val backgroundScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 ) {
+    private val ocrStateLock = Any()
+    private val inFlightDocumentIds = mutableSetOf<String>()
+    private val inFlightPageIds = mutableSetOf<String>()
+    private val backgroundJobs = mutableMapOf<String, Job>()
+
+    private val _activeDocumentOcr = MutableStateFlow<Map<String, OcrProgress>>(emptyMap())
+    val activeDocumentOcr: StateFlow<Map<String, OcrProgress>> = _activeDocumentOcr.asStateFlow()
+
+    fun isDocumentOcrRunning(documentId: String): Boolean = synchronized(ocrStateLock) {
+        documentId in inFlightDocumentIds
+    }
+
+    fun isPageOcrRunning(pageId: String): Boolean = synchronized(ocrStateLock) {
+        pageId in inFlightPageIds
+    }
+
+    /**
+     * Khởi chạy OCR Offline chạy nền ở tầng repository/app để không khóa UI.
+     * Trả về `false` nếu tài liệu này đang có tiến trình OCR chạy rồi (tránh chạy trùng lặp).
+     */
+    fun enqueueBackgroundOcr(
+        documentId: String,
+        mode: OcrMode = OcrMode.MLKIT_OFFLINE,
+        skipAlreadyDone: Boolean = true
+    ): Boolean {
+        val reserved = synchronized(ocrStateLock) {
+            if (documentId in inFlightDocumentIds) {
+                false
+            } else {
+                inFlightDocumentIds.add(documentId)
+                true
+            }
+        }
+        if (!reserved) return false
+
+        _activeDocumentOcr.update { current ->
+            current + (
+                documentId to OcrProgress(
+                    currentPage = 0,
+                    totalPages = 1,
+                    pageLabel = "Đang chuẩn bị...",
+                    engineLabel = mode.shortLabel,
+                    isBackground = true
+                )
+            )
+        }
+
+        val job = backgroundScope.launch {
+            try {
+                runOcrForDocumentInternal(
+                    documentId = documentId,
+                    modeOverride = mode,
+                    skipAlreadyDone = skipAlreadyDone,
+                    isBackground = true,
+                    skipInFlightPages = true,
+                    onProgress = { progress ->
+                        _activeDocumentOcr.update { current ->
+                            current + (documentId to progress)
+                        }
+                    }
+                )
+            } catch (_: CancellationException) {
+                // Hủy gọn (ví dụ khi người dùng xóa tài liệu hoặc bấm hủy OCR nền)
+            } finally {
+                synchronized(ocrStateLock) {
+                    inFlightDocumentIds.remove(documentId)
+                    backgroundJobs.remove(documentId)
+                }
+                _activeDocumentOcr.update { current -> current - documentId }
+            }
+        }
+
+        synchronized(ocrStateLock) {
+            if (documentId in inFlightDocumentIds) {
+                backgroundJobs[documentId] = job
+            } else {
+                job.cancel()
+            }
+        }
+        return true
+    }
+
+    fun cancelBackgroundOcr(documentId: String) {
+        val jobToCancel = synchronized(ocrStateLock) {
+            backgroundJobs.remove(documentId)
+        }
+        jobToCancel?.cancel()
+    }
 
     fun observePageContent(pageId: String): Flow<List<ParagraphWithSentences>> {
         return combine(
@@ -99,16 +201,59 @@ class OcrRepository(
                 }
         }
 
+    suspend fun searchContent(
+        rawQuery: String,
+        selectedFolder: String? = null,
+        maxHits: Int = FullTextSearchHelper.DEFAULT_MAX_HITS
+    ): List<ContentSearchHit> = withContext(Dispatchers.IO) {
+        val trimmed = rawQuery.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+        val escaped = FullTextSearchHelper.escapeLikePattern(trimmed)
+        val rows = ocrDao.searchParagraphs(escapedQuery = escaped, limit = maxHits * 2)
+        FullTextSearchHelper.buildHits(
+            rows = rows,
+            rawQuery = trimmed,
+            selectedFolder = selectedFolder,
+            maxHits = maxHits
+        )
+    }
+
     suspend fun runOcrForPage(
         pageId: String,
         modeOverride: OcrMode? = null
     ): Result<PageOcrContent> = withContext(Dispatchers.IO) {
+        val reservedPage = synchronized(ocrStateLock) {
+            if (pageId in inFlightPageIds) {
+                false
+            } else {
+                inFlightPageIds.add(pageId)
+                true
+            }
+        }
+        if (!reservedPage) {
+            return@withContext Result.failure(
+                OcrAlreadyRunningException("Trang này đang được nhận dạng chữ, vui lòng đợi.")
+            )
+        }
+        try {
+            runOcrForPageUnchecked(pageId, modeOverride)
+        } finally {
+            synchronized(ocrStateLock) {
+                inFlightPageIds.remove(pageId)
+            }
+        }
+    }
+
+    private suspend fun runOcrForPageUnchecked(
+        pageId: String,
+        modeOverride: OcrMode?
+    ): Result<PageOcrContent> {
         val page = documentDao.getPageById(pageId)
-            ?: return@withContext Result.failure(IllegalArgumentException("Không tìm thấy trang tài liệu."))
+            ?: return Result.failure(IllegalArgumentException("Không tìm thấy trang tài liệu."))
 
         val imageFile = File(page.imagePath)
         if (!imageFile.exists()) {
-            return@withContext Result.failure(
+            return Result.failure(
                 IllegalStateException("File ảnh của trang ${page.pageIndex + 1} không còn tồn tại.")
             )
         }
@@ -131,7 +276,7 @@ class OcrRepository(
             // Giữ lại kết quả OCR cũ nếu chạy lại bị lỗi (ví dụ mất mạng khi dùng AI Pro).
             val fallbackStatus = if (hadPreviousParagraphs) OcrStatus.DONE else OcrStatus.ERROR
             ocrDao.updatePageOcrStatus(pageId, fallbackStatus, page.ocrSource)
-            return@withContext Result.failure(err)
+            return Result.failure(err)
         }
 
         val paragraphEntities = mutableListOf<ParagraphEntity>()
@@ -184,7 +329,7 @@ class OcrRepository(
             ocrStatus = OcrStatus.DONE,
             ocrSource = ocrData.source
         )
-        Result.success(PageOcrContent(updatedPage, paired))
+        return Result.success(PageOcrContent(updatedPage, paired))
     }
 
     suspend fun runOcrForDocument(
@@ -193,9 +338,50 @@ class OcrRepository(
         skipAlreadyDone: Boolean = false,
         onProgress: (OcrProgress) -> Unit = {}
     ): Result<DocumentOcrSummary> = withContext(Dispatchers.IO) {
+        val reservedDoc = synchronized(ocrStateLock) {
+            if (documentId in inFlightDocumentIds) {
+                false
+            } else {
+                inFlightDocumentIds.add(documentId)
+                true
+            }
+        }
+        if (!reservedDoc) {
+            return@withContext Result.failure(
+                OcrAlreadyRunningException("Tài liệu này đang được OCR nền, vui lòng đợi hoặc hủy OCR nền rồi thử lại.")
+            )
+        }
+        try {
+            runOcrForDocumentInternal(
+                documentId = documentId,
+                modeOverride = modeOverride,
+                skipAlreadyDone = skipAlreadyDone,
+                isBackground = false,
+                skipInFlightPages = false,
+                onProgress = { progress ->
+                    _activeDocumentOcr.update { current -> current + (documentId to progress) }
+                    onProgress(progress)
+                }
+            )
+        } finally {
+            synchronized(ocrStateLock) {
+                inFlightDocumentIds.remove(documentId)
+            }
+            _activeDocumentOcr.update { current -> current - documentId }
+        }
+    }
+
+    private suspend fun runOcrForDocumentInternal(
+        documentId: String,
+        modeOverride: OcrMode?,
+        skipAlreadyDone: Boolean,
+        isBackground: Boolean,
+        skipInFlightPages: Boolean,
+        onProgress: (OcrProgress) -> Unit
+    ): Result<DocumentOcrSummary> {
         val allPages = documentDao.getPagesByDocument(documentId)
         if (allPages.isEmpty()) {
-            return@withContext Result.failure(IllegalStateException("Tài liệu chưa có trang nào."))
+            return Result.failure(IllegalStateException("Tài liệu chưa có trang nào."))
         }
 
         val mode = modeOverride ?: settingsProvider().defaultOcrMode
@@ -206,7 +392,7 @@ class OcrRepository(
         }
 
         if (targets.isEmpty()) {
-            return@withContext Result.success(
+            return Result.success(
                 DocumentOcrSummary(
                     processedPages = 0,
                     totalPages = allPages.size,
@@ -230,7 +416,8 @@ class OcrRepository(
                     currentPage = idx + 1,
                     totalPages = targets.size,
                     pageLabel = "Trang ${page.pageIndex + 1}",
-                    engineLabel = mode.shortLabel
+                    engineLabel = mode.shortLabel,
+                    isBackground = isBackground
                 )
             )
 
@@ -241,6 +428,10 @@ class OcrRepository(
                     totalSentences += content.paragraphs.sumOf { it.sentences.size }
                 }
                 .onFailure { err ->
+                    if (skipInFlightPages && err is OcrAlreadyRunningException) {
+                        // Bỏ qua gọn nếu người dùng đang chạy OCR thủ công trên chính trang này
+                        return@onFailure
+                    }
                     failed++
                     if (firstError == null) {
                         firstError = err.message ?: "Lỗi nhận dạng chữ"
@@ -249,12 +440,12 @@ class OcrRepository(
         }
 
         if (processed == 0 && failed > 0) {
-            return@withContext Result.failure(
+            return Result.failure(
                 IllegalStateException(firstError ?: "Không thể nhận dạng chữ cho tài liệu.")
             )
         }
 
-        Result.success(
+        return Result.success(
             DocumentOcrSummary(
                 processedPages = processed,
                 totalPages = targets.size,

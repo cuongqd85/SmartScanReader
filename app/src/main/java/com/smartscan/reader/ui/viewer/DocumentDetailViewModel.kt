@@ -11,6 +11,7 @@ import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.data.repository.DocumentRepository
+import com.smartscan.reader.data.repository.OcrAlreadyRunningException
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.ParagraphWithSentences
@@ -27,6 +28,8 @@ import com.smartscan.reader.domain.translate.WordLookupResult
 import com.smartscan.reader.domain.tts.EnglishTtsManager
 import com.smartscan.reader.domain.tts.OverlayInteractionMode
 import com.smartscan.reader.domain.tts.ReadAlongController
+import com.smartscan.reader.domain.tts.RepeatCount
+import com.smartscan.reader.domain.tts.ShadowingPause
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.TtsIssueType
 import com.smartscan.reader.domain.tts.TtsPlaybackState
@@ -92,6 +95,7 @@ data class DocumentDetailUiState(
     val isLoading: Boolean = true,
     val busyMessage: String? = null,
     val ocrProgress: OcrProgress? = null,
+    val backgroundOcrProgress: OcrProgress? = null,
     val ttsState: TtsPlaybackState = TtsPlaybackState(),
     val learningState: ReaderLearningState = ReaderLearningState(),
     val overlayEnabled: Boolean = false,
@@ -123,12 +127,13 @@ class DocumentDetailViewModel(
     private val settingsDataStore: SettingsDataStore,
     private val exportsDir: File,
     private val searchablePdfExporter: SearchablePdfExporter = SearchablePdfExporter(),
-    private val bilingualPdfExporter: BilingualPdfExporter = BilingualPdfExporter()
+    private val bilingualPdfExporter: BilingualPdfExporter = BilingualPdfExporter(),
+    initialPageIndex: Int = 0
 ) : ViewModel() {
 
     private val busyMessage = MutableStateFlow<String?>(null)
     private val ocrProgress = MutableStateFlow<OcrProgress?>(null)
-    private val selectedPageIndex = MutableStateFlow(0)
+    private val selectedPageIndex = MutableStateFlow(initialPageIndex.coerceAtLeast(0))
     private val learningState = MutableStateFlow(ReaderLearningState())
     private val overlayEnabled = MutableStateFlow(false)
     private val overlayInteractionMode = MutableStateFlow(OverlayInteractionMode.DETAILS)
@@ -167,6 +172,10 @@ class DocumentDetailViewModel(
                     tts.activeParagraphId == readAlongState.value.activeParagraphId
                 ) {
                     readAlongState.update { it.copy(lastSentenceId = tts.activeSentenceId) }
+                }
+                tts.voiceFallbackNotice?.let { notice ->
+                    _events.emit(DocumentDetailEvent.ShowMessage(notice))
+                    ttsManager.consumeVoiceFallbackNotice()
                 }
                 val err = tts.errorMessage ?: return@collect
                 if (tts.issueType == TtsIssueType.NO_ENGINE ||
@@ -238,13 +247,16 @@ class DocumentDetailViewModel(
     val uiState: StateFlow<DocumentDetailUiState> = combine(
         baseStateFlow,
         currentPageParagraphsFlow,
-        overlayStatusFlow
-    ) { base, paragraphs, status ->
+        overlayStatusFlow,
+        ocrRepository.activeDocumentOcr
+    ) { base, paragraphs, status, activeOcrMap ->
         val meta = status.fifth
+        val bgProgress = activeOcrMap[documentId]?.takeIf { it.isBackground }
         base.copy(
             currentPageParagraphs = paragraphs,
             busyMessage = status.first,
             ocrProgress = status.second,
+            backgroundOcrProgress = bgProgress,
             ttsState = status.third,
             learningState = status.fourth,
             overlayEnabled = meta.first,
@@ -621,6 +633,10 @@ class DocumentDetailViewModel(
         activeSentenceTranslateJob?.cancel()
         activeExplainJob?.cancel()
         activeWordLookupJob?.cancel()
+        val sheetSentenceId = learningState.value.sentenceSheet?.sentence?.id
+        if (sheetSentenceId != null && ttsManager.state.value.activeSentenceId == sheetSentenceId) {
+            ttsManager.stop()
+        }
         learningState.update { it.copy(sentenceSheet = null) }
     }
 
@@ -852,8 +868,27 @@ class DocumentDetailViewModel(
         }
     }
 
+    fun setShadowingRepeat(repeatCount: RepeatCount) {
+        ttsManager.setShadowingRepeat(repeatCount)
+    }
+
+    fun setShadowingPause(pause: ShadowingPause) {
+        ttsManager.setShadowingPause(pause)
+    }
+
+    fun cycleShadowingRepeat() {
+        val next = com.smartscan.reader.domain.tts.ShadowingController.cycleRepeat(
+            ttsManager.state.value.shadowingRepeat
+        )
+        ttsManager.setShadowingRepeat(next)
+    }
+
     fun runOcrForPage(page: PageEntity, mode: OcrMode) {
         if (busyMessage.value != null || ocrProgress.value != null) return
+        if (ocrRepository.isPageOcrRunning(page.id)) {
+            notifyMessage("Trang ${page.pageIndex + 1} đang được OCR nền, vui lòng đợi.")
+            return
+        }
         activeOcrJob = viewModelScope.launch {
             ocrProgress.value = OcrProgress(
                 currentPage = 1,
@@ -877,11 +912,12 @@ class DocumentDetailViewModel(
                         )
                     }
                     .onFailure { err ->
-                        _events.emit(
-                            DocumentDetailEvent.ShowMessage(
-                                err.message ?: "Không thể nhận dạng chữ trên trang này."
-                            )
-                        )
+                        val msg = if (err is OcrAlreadyRunningException) {
+                            err.message ?: "Trang này đang được OCR."
+                        } else {
+                            err.message ?: "Không thể nhận dạng chữ trên trang này."
+                        }
+                        _events.emit(DocumentDetailEvent.ShowMessage(msg))
                     }
             } catch (_: CancellationException) {
                 _events.emit(DocumentDetailEvent.ShowMessage("Đã hủy OCR"))
@@ -894,6 +930,10 @@ class DocumentDetailViewModel(
 
     fun runOcrForAllPages(mode: OcrMode) {
         if (busyMessage.value != null || ocrProgress.value != null) return
+        if (ocrRepository.isDocumentOcrRunning(documentId)) {
+            notifyMessage("Tài liệu đang được OCR nền, vui lòng đợi hoặc hủy OCR nền trước.")
+            return
+        }
         activeOcrJob = viewModelScope.launch {
             ocrProgress.value = OcrProgress(
                 currentPage = 0,
@@ -914,11 +954,12 @@ class DocumentDetailViewModel(
                     }
                     _events.emit(DocumentDetailEvent.ShowMessage(msg))
                 }.onFailure { err ->
-                    _events.emit(
-                        DocumentDetailEvent.ShowMessage(
-                            err.message ?: "Không thể OCR tài liệu."
-                        )
-                    )
+                    val msg = if (err is OcrAlreadyRunningException) {
+                        err.message ?: "Tài liệu đang được OCR."
+                    } else {
+                        err.message ?: "Không thể OCR tài liệu."
+                    }
+                    _events.emit(DocumentDetailEvent.ShowMessage(msg))
                 }
             } catch (_: CancellationException) {
                 _events.emit(DocumentDetailEvent.ShowMessage("Đã hủy OCR tài liệu"))
@@ -931,6 +972,11 @@ class DocumentDetailViewModel(
 
     fun cancelActiveOcr() {
         activeOcrJob?.cancel()
+    }
+
+    fun cancelBackgroundOcr() {
+        ocrRepository.cancelBackgroundOcr(documentId)
+        notifyMessage("Đã hủy OCR nền")
     }
 
     fun updateParagraphText(paragraphId: String, newText: String) {
@@ -1028,9 +1074,18 @@ class DocumentDetailViewModel(
                     busyMessage.value = "Đang thêm trang $current/$total..."
                 }
             ).onSuccess { pages ->
-                _events.emit(
-                    DocumentDetailEvent.ShowMessage("Đã thêm trang mới (tổng ${pages.size} trang)")
-                )
+                val autoOcrEnabled = settingsDataStore.getSettings().autoOcrAfterImport
+                val startedAutoOcr = if (autoOcrEnabled) {
+                    ocrRepository.enqueueBackgroundOcr(documentId, OcrMode.MLKIT_OFFLINE, skipAlreadyDone = true)
+                } else {
+                    false
+                }
+                val msg = if (startedAutoOcr) {
+                    "Đã thêm trang mới (tổng ${pages.size} trang) • Đang OCR nền..."
+                } else {
+                    "Đã thêm trang mới (tổng ${pages.size} trang)"
+                }
+                _events.emit(DocumentDetailEvent.ShowMessage(msg))
             }.onFailure { err ->
                 _events.emit(
                     DocumentDetailEvent.ShowMessage("Lỗi thêm trang: ${err.message ?: "Không rõ"}")
@@ -1074,6 +1129,7 @@ class DocumentDetailViewModel(
 
     fun deleteDocument() {
         viewModelScope.launch {
+            ocrRepository.cancelBackgroundOcr(documentId)
             repository.deleteDocument(documentId)
                 .onSuccess { _events.emit(DocumentDetailEvent.DocumentDeleted) }
                 .onFailure { _events.emit(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể xóa tài liệu")) }
@@ -1110,7 +1166,8 @@ class DocumentDetailViewModel(
             settingsDataStore: SettingsDataStore,
             exportsDir: File,
             searchablePdfExporter: SearchablePdfExporter = SearchablePdfExporter(),
-            bilingualPdfExporter: BilingualPdfExporter = BilingualPdfExporter()
+            bilingualPdfExporter: BilingualPdfExporter = BilingualPdfExporter(),
+            initialPageIndex: Int = 0
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1124,7 +1181,8 @@ class DocumentDetailViewModel(
                     settingsDataStore = settingsDataStore,
                     exportsDir = exportsDir,
                     searchablePdfExporter = searchablePdfExporter,
-                    bilingualPdfExporter = bilingualPdfExporter
+                    bilingualPdfExporter = bilingualPdfExporter,
+                    initialPageIndex = initialPageIndex
                 ) as T
             }
         }

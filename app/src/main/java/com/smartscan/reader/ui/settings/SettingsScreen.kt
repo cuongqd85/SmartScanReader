@@ -83,6 +83,7 @@ import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.translate.OfflineModelState
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.TtsIssueType
+import com.smartscan.reader.domain.tts.VoiceProviderMode
 import com.smartscan.reader.ui.common.FormatUtils
 import com.smartscan.reader.ui.common.TtsSettingsHelper
 import com.smartscan.reader.ui.common.UpdateAvailableDialog
@@ -99,6 +100,8 @@ fun SettingsScreen(
 
     var apiKeyDraft by remember { mutableStateOf("") }
     var modelDraft by remember { mutableStateOf(SettingsDataStore.DEFAULT_GEMINI_MODEL) }
+    var aiVoiceModelDraft by remember { mutableStateOf(SettingsDataStore.DEFAULT_AI_VOICE_MODEL) }
+    var aiVoiceEndpointDraft by remember { mutableStateOf("") }
     var showApiKey by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -111,9 +114,16 @@ fun SettingsScreen(
         viewModel.refreshTtsStatus()
     }
 
-    LaunchedEffect(state.settings.geminiApiKey, state.settings.geminiModel) {
+    LaunchedEffect(
+        state.settings.geminiApiKey,
+        state.settings.geminiModel,
+        state.settings.aiVoiceModel,
+        state.settings.aiVoiceEndpoint
+    ) {
         apiKeyDraft = state.settings.geminiApiKey
         modelDraft = state.settings.geminiModel
+        aiVoiceModelDraft = state.settings.aiVoiceModel
+        aiVoiceEndpointDraft = state.settings.aiVoiceEndpoint
     }
 
     LaunchedEffect(state.statusMessage) {
@@ -494,6 +504,77 @@ fun SettingsScreen(
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
+                // Nguồn giọng đọc: Thiết bị Offline vs AI Gemini (kèm fallback & cache)
+                Text(
+                    text = "Nguồn giọng đọc tiếng Anh",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                VoiceProviderMode.entries.forEach { provider ->
+                    val selected = state.settings.voiceProviderMode == provider
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .selectable(
+                                selected = selected,
+                                onClick = { viewModel.setVoiceProviderMode(provider) },
+                                role = Role.RadioButton
+                            )
+                            .padding(vertical = 5.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        RadioButton(selected = selected, onClick = null)
+                        Column(modifier = Modifier.padding(start = 10.dp)) {
+                            Text(
+                                text = provider.displayName,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = provider.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                if (state.settings.voiceProviderMode == VoiceProviderMode.AI_PREFERRED) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    if (!state.settings.hasGeminiApiKey && state.settings.aiVoiceEndpoint.isBlank()) {
+                        StatusBanner(
+                            isError = true,
+                            message = "Chưa nhập Gemini API Key. Các câu đã lưu cache vẫn phát offline; câu mới sẽ tự về giọng đọc thiết bị."
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                    OutlinedTextField(
+                        value = aiVoiceModelDraft,
+                        onValueChange = { aiVoiceModelDraft = it },
+                        label = { Text("Model giọng đọc AI (TTS)") },
+                        placeholder = { Text(SettingsDataStore.DEFAULT_AI_VOICE_MODEL) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = aiVoiceEndpointDraft,
+                        onValueChange = { aiVoiceEndpointDraft = it },
+                        label = { Text("Endpoint audio tùy chỉnh (tùy chọn)") },
+                        placeholder = { Text("Để trống để dùng Gemini API mặc định") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.saveAiVoiceConfig(aiVoiceModelDraft, aiVoiceEndpointDraft) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Lưu cấu hình giọng đọc AI")
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
                 // Trạng thái & chọn TTS Engine
                 val tts = state.ttsState
                 val hasTtsProblem = tts.issueType != TtsIssueType.NONE && tts.issueType != TtsIssueType.PLAYBACK_ERROR
@@ -629,6 +710,30 @@ fun SettingsScreen(
                     Switch(
                         checked = state.settings.autoNameAfterScan,
                         onCheckedChange = viewModel::setAutoNameAfterScan
+                    )
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Tự động OCR nền sau Scan / Import PDF",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Tự chạy nhận dạng chữ ML Kit Offline dưới nền để đọc, nghe và tìm kiếm toàn văn ngay khi xong.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = state.settings.autoOcrAfterImport,
+                        onCheckedChange = viewModel::setAutoOcrAfterImport
                     )
                 }
 
@@ -777,7 +882,15 @@ fun SettingsScreen(
                     label = "Cache xuất file PDF/CSV/TXT",
                     value = "${state.storageStats.exportCacheFileCount} file • ${FormatUtils.formatBytes(state.storageStats.exportCacheBytes)}"
                 )
-                if (state.translationCacheCount > 0 || state.storageStats.exportCacheFileCount > 0) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                InfoRow(
+                    label = "Cache giọng đọc AI",
+                    value = "${state.storageStats.audioCacheFileCount} file • ${FormatUtils.formatBytes(state.storageStats.audioCacheBytes)}"
+                )
+                if (state.translationCacheCount > 0 ||
+                    state.storageStats.exportCacheFileCount > 0 ||
+                    state.storageStats.audioCacheFileCount > 0
+                ) {
                     Spacer(modifier = Modifier.height(10.dp))
                     if (state.translationCacheCount > 0) {
                         OutlinedButton(
@@ -806,6 +919,21 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Dọn cache xuất file")
+                        }
+                    }
+                    if (state.storageStats.audioCacheFileCount > 0) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = { viewModel.clearAudioCache() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Dọn cache giọng đọc AI")
                         }
                     }
                 }

@@ -8,9 +8,16 @@ object Routes {
     const val SETTINGS = "settings"
     const val ARG_DOCUMENT_ID = "documentId"
     const val ARG_AUTO_TITLED = "autoTitled"
-    const val DOCUMENT_DETAIL = "document_detail/{$ARG_DOCUMENT_ID}?$ARG_AUTO_TITLED={$ARG_AUTO_TITLED}"
+    const val ARG_INITIAL_PAGE = "page"
+    const val DOCUMENT_DETAIL =
+        "document_detail/{$ARG_DOCUMENT_ID}?$ARG_AUTO_TITLED={$ARG_AUTO_TITLED}&$ARG_INITIAL_PAGE={$ARG_INITIAL_PAGE}"
 
-    fun documentDetail(documentId: String, autoTitled: Boolean = false): String {
-        return "document_detail/${Uri.encode(documentId)}?$ARG_AUTO_TITLED=$autoTitled"
+    fun documentDetail(
+        documentId: String,
+        autoTitled: Boolean = false,
+        initialPageIndex: Int = 0
+    ): String {
+        val safePage = initialPageIndex.coerceAtLeast(0)
+        return "document_detail/${Uri.encode(documentId)}?$ARG_AUTO_TITLED=$autoTitled&$ARG_INITIAL_PAGE=$safePage"
     }
 }

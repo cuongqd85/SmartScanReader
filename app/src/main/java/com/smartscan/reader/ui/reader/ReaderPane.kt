@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.GTranslate
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Button
@@ -64,6 +65,7 @@ import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.ParagraphWithSentences
+import com.smartscan.reader.domain.tts.RepeatCount
 import com.smartscan.reader.domain.tts.TtsPlaybackState
 import com.smartscan.reader.ui.viewer.ReaderLearningState
 import kotlin.math.roundToInt
@@ -92,6 +94,7 @@ fun ReaderPane(
     onOpenSentenceSheet: (SentenceEntity, ParagraphWithSentences) -> Unit,
     onToggleSpeakParagraph: (ParagraphWithSentences) -> Unit,
     onStopTts: () -> Unit,
+    onCycleShadowingRepeat: () -> Unit,
     onNotify: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -202,6 +205,19 @@ fun ReaderPane(
                     }
                 }
 
+                FilterChip(
+                    selected = ttsState.shadowingRepeat != RepeatCount.ONCE,
+                    onClick = onCycleShadowingRepeat,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Repeat,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    label = { Text("Lặp ${ttsState.shadowingRepeat.label}") }
+                )
+
                 TextButton(
                     onClick = { onFontSizeChange(fontSizeSp - 1f) },
                     enabled = fontSizeSp > SettingsDataStore.MIN_READER_FONT_SIZE_SP,
@@ -289,6 +305,33 @@ fun ReaderPane(
                             }
                         )
                     }
+                }
+            }
+        }
+
+        // Thanh trạng thái lặp Shadowing khi đang đọc khổ trong Reader
+        ttsState.shadowingStatusLabel?.takeIf { ttsState.isSpeaking }?.let { statusLabel ->
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Shadowing: $statusLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                    Text(
+                        text = "Nghỉ ${ttsState.shadowingPause.label}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
                 }
             }
         }

@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.tts.TtsAccent
+import com.smartscan.reader.domain.tts.VoiceProviderMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
@@ -53,8 +54,12 @@ data class AppSettings(
     val ttsSpeed: Float = SettingsDataStore.DEFAULT_TTS_SPEED,
     val ttsAccent: TtsAccent = TtsAccent.US,
     val preferredTtsEngine: String = "",
+    val voiceProviderMode: VoiceProviderMode = VoiceProviderMode.DEVICE_OFFLINE,
+    val aiVoiceModel: String = SettingsDataStore.DEFAULT_AI_VOICE_MODEL,
+    val aiVoiceEndpoint: String = "",
     val readerFontSizeSp: Float = SettingsDataStore.DEFAULT_READER_FONT_SIZE_SP,
     val autoNameAfterScan: Boolean = true,
+    val autoOcrAfterImport: Boolean = true,
     val autoCheckUpdates: Boolean = true,
     val lastUpdateCheckMs: Long = 0L,
     val skippedUpdateVersion: String = ""
@@ -81,9 +86,13 @@ class SettingsDataStore(
                     .coerceIn(MIN_TTS_SPEED, MAX_TTS_SPEED),
                 ttsAccent = TtsAccent.fromName(prefs[KEY_TTS_ACCENT]),
                 preferredTtsEngine = prefs[KEY_PREFERRED_TTS_ENGINE].orEmpty().trim(),
+                voiceProviderMode = VoiceProviderMode.fromName(prefs[KEY_VOICE_PROVIDER_MODE]),
+                aiVoiceModel = sanitizeAiVoiceModel(prefs[KEY_AI_VOICE_MODEL]),
+                aiVoiceEndpoint = prefs[KEY_AI_VOICE_ENDPOINT].orEmpty().trim(),
                 readerFontSizeSp = (prefs[KEY_READER_FONT_SIZE_SP] ?: DEFAULT_READER_FONT_SIZE_SP)
                     .coerceIn(MIN_READER_FONT_SIZE_SP, MAX_READER_FONT_SIZE_SP),
                 autoNameAfterScan = prefs[KEY_AUTO_NAME_AFTER_SCAN] ?: true,
+                autoOcrAfterImport = prefs[KEY_AUTO_OCR_AFTER_IMPORT] ?: true,
                 autoCheckUpdates = prefs[KEY_AUTO_CHECK_UPDATES] ?: true,
                 lastUpdateCheckMs = prefs[KEY_LAST_UPDATE_CHECK_MS] ?: 0L,
                 skippedUpdateVersion = prefs[KEY_SKIPPED_UPDATE_VERSION].orEmpty().trim()
@@ -134,9 +143,28 @@ class SettingsDataStore(
         }
     }
 
+    suspend fun setVoiceProviderMode(mode: VoiceProviderMode) {
+        dataStore.edit { prefs ->
+            prefs[KEY_VOICE_PROVIDER_MODE] = mode.name
+        }
+    }
+
+    suspend fun setAiVoiceConfig(model: String, endpoint: String) {
+        dataStore.edit { prefs ->
+            prefs[KEY_AI_VOICE_MODEL] = sanitizeAiVoiceModel(model)
+            prefs[KEY_AI_VOICE_ENDPOINT] = endpoint.trim()
+        }
+    }
+
     suspend fun setAutoNameAfterScan(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[KEY_AUTO_NAME_AFTER_SCAN] = enabled
+        }
+    }
+
+    suspend fun setAutoOcrAfterImport(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_AUTO_OCR_AFTER_IMPORT] = enabled
         }
     }
 
@@ -169,6 +197,7 @@ class SettingsDataStore(
 
     companion object {
         const val DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
+        const val DEFAULT_AI_VOICE_MODEL = "gemini-2.5-flash-preview-tts"
         const val DEFAULT_TTS_SPEED = 1.0f
         const val MIN_TTS_SPEED = 0.6f
         const val MAX_TTS_SPEED = 1.5f
@@ -192,8 +221,12 @@ class SettingsDataStore(
         private val KEY_TTS_SPEED = floatPreferencesKey("tts_speed")
         private val KEY_TTS_ACCENT = stringPreferencesKey("tts_accent")
         private val KEY_PREFERRED_TTS_ENGINE = stringPreferencesKey("preferred_tts_engine")
+        private val KEY_VOICE_PROVIDER_MODE = stringPreferencesKey("voice_provider_mode")
+        private val KEY_AI_VOICE_MODEL = stringPreferencesKey("ai_voice_model")
+        private val KEY_AI_VOICE_ENDPOINT = stringPreferencesKey("ai_voice_endpoint")
         private val KEY_READER_FONT_SIZE_SP = floatPreferencesKey("reader_font_size_sp")
         private val KEY_AUTO_NAME_AFTER_SCAN = booleanPreferencesKey("auto_name_after_scan")
+        private val KEY_AUTO_OCR_AFTER_IMPORT = booleanPreferencesKey("auto_ocr_after_import")
         private val KEY_AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         private val KEY_LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
         private val KEY_SKIPPED_UPDATE_VERSION = stringPreferencesKey("skipped_update_version")
@@ -201,6 +234,11 @@ class SettingsDataStore(
         fun sanitizeModelName(raw: String?): String {
             val cleaned = raw?.trim()?.removePrefix("models/")?.trim().orEmpty()
             return cleaned.ifEmpty { DEFAULT_GEMINI_MODEL }
+        }
+
+        fun sanitizeAiVoiceModel(raw: String?): String {
+            val cleaned = raw?.trim()?.removePrefix("models/")?.trim().orEmpty()
+            return cleaned.ifEmpty { DEFAULT_AI_VOICE_MODEL }
         }
     }
 }

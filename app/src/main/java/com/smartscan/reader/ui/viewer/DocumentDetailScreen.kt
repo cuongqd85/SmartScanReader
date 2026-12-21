@@ -139,6 +139,7 @@ fun DocumentDetailScreen(
     viewModel: DocumentDetailViewModel,
     scannerHelper: DocumentScannerHelper,
     autoTitledOnOpen: Boolean = false,
+    initialPageIndex: Int = 0,
     onBack: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -230,6 +231,7 @@ fun DocumentDetailScreen(
         pageCount = { pages.size.coerceAtLeast(1) }
     )
     val thumbListState = rememberLazyListState()
+    var didApplyInitialPage by remember(initialPageIndex) { mutableStateOf(false) }
 
     val safeCurrentIndex = if (pages.isNotEmpty()) {
         pagerState.currentPage.coerceIn(0, pages.lastIndex)
@@ -238,7 +240,20 @@ fun DocumentDetailScreen(
     }
     val currentPage = pages.getOrNull(safeCurrentIndex)
 
-    LaunchedEffect(safeCurrentIndex, pages.size) {
+    LaunchedEffect(pages.size, initialPageIndex) {
+        if (pages.isNotEmpty() && !didApplyInitialPage) {
+            didApplyInitialPage = true
+            val target = initialPageIndex.coerceIn(0, pages.lastIndex)
+            if (pagerState.currentPage != target) {
+                pagerState.scrollToPage(target)
+            }
+            viewModel.selectPage(target)
+            thumbListState.scrollToItem(target)
+        }
+    }
+
+    LaunchedEffect(safeCurrentIndex, pages.size, didApplyInitialPage) {
+        if (!didApplyInitialPage) return@LaunchedEffect
         viewModel.selectPage(safeCurrentIndex)
         if (pages.isNotEmpty() && safeCurrentIndex < pages.size) {
             thumbListState.animateScrollToItem(safeCurrentIndex)
@@ -299,7 +314,7 @@ fun DocumentDetailScreen(
                                     }
                                     viewerMode = ViewerMode.READER
                                 },
-                                enabled = currentPage != null && state.ocrProgress == null
+                                enabled = currentPage != null && state.ocrProgress == null && state.backgroundOcrProgress == null
                             )
                             DropdownMenuItem(
                                 text = { Text("OCR toàn bộ tài liệu (Offline)") },
@@ -309,7 +324,7 @@ fun DocumentDetailScreen(
                                     viewModel.runOcrForAllPages(OcrMode.MLKIT_OFFLINE)
                                     viewerMode = ViewerMode.READER
                                 },
-                                enabled = pages.isNotEmpty() && state.ocrProgress == null
+                                enabled = pages.isNotEmpty() && state.ocrProgress == null && state.backgroundOcrProgress == null
                             )
                             DropdownMenuItem(
                                 text = { Text("OCR toàn bộ tài liệu (AI Pro)") },
@@ -319,7 +334,7 @@ fun DocumentDetailScreen(
                                     viewModel.runOcrForAllPages(OcrMode.GEMINI_PRO)
                                     viewerMode = ViewerMode.READER
                                 },
-                                enabled = pages.isNotEmpty() && state.ocrProgress == null
+                                enabled = pages.isNotEmpty() && state.ocrProgress == null && state.backgroundOcrProgress == null
                             )
                             HorizontalDivider()
                             DropdownMenuItem(
@@ -406,6 +421,66 @@ fun DocumentDetailScreen(
                         .padding(innerPadding)
                         .background(MaterialTheme.colorScheme.surfaceContainer)
                 ) {
+                    // Thanh trạng thái OCR nền không chặn thao tác (cập nhật thời gian thực khi người dùng mở tài liệu)
+                    state.backgroundOcrProgress?.let { bg ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        )
+                                        val detailText = if (bg.currentPage > 0 && bg.totalPages > 0) {
+                                            "Đang OCR nền (${bg.engineLabel}) • ${bg.pageLabel} (${bg.currentPage}/${bg.totalPages})"
+                                        } else {
+                                            "Đang chuẩn bị OCR nền (${bg.engineLabel})..."
+                                        }
+                                        Text(
+                                            text = detailText,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { viewModel.cancelBackgroundOcr() },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                    ) {
+                                        Text(
+                                            text = "Hủy",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        )
+                                    }
+                                }
+                                if (bg.totalPages > 0 && bg.currentPage > 0) {
+                                    LinearProgressIndicator(
+                                        progress = { (bg.currentPage.toFloat() / bg.totalPages.toFloat()).coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                        }
+                    }
+
                     // Thanh chuyển chế độ Ảnh/PDF | Reader
                     Surface(
                         color = MaterialTheme.colorScheme.surface,
@@ -479,6 +554,7 @@ fun DocumentDetailScreen(
                             },
                             onToggleSpeakParagraph = { item -> viewModel.toggleSpeakParagraph(item) },
                             onStopTts = { viewModel.stopTts() },
+                            onCycleShadowingRepeat = { viewModel.cycleShadowingRepeat() },
                             onNotify = { viewModel.notifyMessage(it) },
                             modifier = Modifier.weight(1f)
                         )
@@ -667,6 +743,8 @@ fun DocumentDetailScreen(
                                 onToggleAutoNext = viewModel::toggleReadAlongAutoNext,
                                 onToggleTranslation = viewModel::toggleReadAlongTranslation,
                                 onToggleSpeed = viewModel::toggleReadAlongSpeed,
+                                onSelectRepeatCount = viewModel::setShadowingRepeat,
+                                onSelectShadowingPause = viewModel::setShadowingPause,
                                 onOpenDetails = viewModel::openDetailsForReadAlongParagraph,
                                 onRequestTranslate = {
                                     activeReadAlongItem?.let { item ->
@@ -890,6 +968,8 @@ fun DocumentDetailScreen(
             onSpeakWord = { word -> viewModel.speakWord(word) },
             onStopTts = { viewModel.stopTts() },
             onSelectAccent = { accent -> viewModel.setTtsAccent(accent) },
+            onSelectRepeatCount = viewModel::setShadowingRepeat,
+            onSelectShadowingPause = viewModel::setShadowingPause,
             onSaveVocab = { word, meaning, ipa, contextSentence ->
                 viewModel.saveVocabWord(word, meaning, ipa, contextSentence)
             }

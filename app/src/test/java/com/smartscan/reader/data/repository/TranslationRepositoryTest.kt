@@ -2,6 +2,7 @@ package com.smartscan.reader.data.repository
 
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.dao.OcrDao
+import com.smartscan.reader.data.local.dao.ParagraphSearchRow
 import com.smartscan.reader.data.local.dao.TranslationDao
 import com.smartscan.reader.data.local.entity.ParagraphEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
@@ -73,6 +74,11 @@ class TranslationRepositoryTest {
         }
 
         override suspend fun updatePageOcrStatus(pageId: String, status: String, source: String) = Unit
+
+        override suspend fun searchParagraphs(
+            escapedQuery: String,
+            limit: Int
+        ): List<ParagraphSearchRow> = emptyList()
     }
 
     private class FakeGeminiTranslationApi(

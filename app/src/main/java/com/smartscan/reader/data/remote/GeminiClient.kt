@@ -4,6 +4,9 @@ import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.domain.translate.SentenceExplanation
 import com.smartscan.reader.domain.translate.VocabSuggestion
 import com.smartscan.reader.domain.translate.WordLookupResult
+import com.smartscan.reader.domain.tts.AiSpeechSynthesizer
+import com.smartscan.reader.domain.tts.SynthesizedAudio
+import com.smartscan.reader.domain.tts.WavEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -92,7 +95,43 @@ private data class GeminiResponseContent(
 @Serializable
 private data class GeminiResponsePart(
     val text: String? = null,
-    val thought: Boolean? = null
+    val thought: Boolean? = null,
+    val inlineData: GeminiResponseInlineData? = null,
+    @SerialName("inline_data") val inlineDataSnake: GeminiResponseInlineData? = null
+)
+
+@Serializable
+private data class GeminiResponseInlineData(
+    val mimeType: String? = null,
+    @SerialName("mime_type") val mimeTypeSnake: String? = null,
+    val data: String? = null
+)
+
+@Serializable
+private data class GeminiAudioGenerateRequest(
+    val contents: List<GeminiContent>,
+    val generationConfig: GeminiAudioGenerationConfig
+)
+
+@Serializable
+private data class GeminiAudioGenerationConfig(
+    val responseModalities: List<String> = listOf("AUDIO"),
+    val speechConfig: GeminiSpeechConfig
+)
+
+@Serializable
+private data class GeminiSpeechConfig(
+    val voiceConfig: GeminiVoiceConfig
+)
+
+@Serializable
+private data class GeminiVoiceConfig(
+    val prebuiltVoiceConfig: GeminiPrebuiltVoiceConfig
+)
+
+@Serializable
+private data class GeminiPrebuiltVoiceConfig(
+    val voiceName: String
 )
 
 @Serializable
@@ -187,7 +226,7 @@ class GeminiClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val baseUrl: String = DEFAULT_BASE_URL,
     private val json: Json = defaultJson()
-) : GeminiOcrApi, GeminiTranslationApi {
+) : GeminiOcrApi, GeminiTranslationApi, AiSpeechSynthesizer {
 
     override suspend fun extractParagraphsFromImage(
         apiKey: String,
@@ -508,6 +547,77 @@ class GeminiClient(
         }
     }
 
+    override suspend fun synthesizeSpeech(
+        apiKey: String,
+        model: String,
+        text: String,
+        voiceName: String,
+        customEndpoint: String
+    ): Result<SynthesizedAudio> = withContext(Dispatchers.IO) {
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Nội dung cần đọc đang trống."))
+        }
+        val cleanEndpoint = customEndpoint.trim()
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty() && cleanEndpoint.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Chưa cấu hình Gemini API Key cho giọng đọc AI.")
+            )
+        }
+        val cleanModel = SettingsDataStore.sanitizeAiVoiceModel(model)
+        val url = cleanEndpoint.ifEmpty {
+            "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent"
+        }
+        val payload = GeminiAudioGenerateRequest(
+            contents = listOf(
+                GeminiContent(
+                    parts = listOf(
+                        GeminiPart(
+                            text = "Read the following English text clearly and naturally:\n$cleanText"
+                        )
+                    )
+                )
+            ),
+            generationConfig = GeminiAudioGenerationConfig(
+                responseModalities = listOf("AUDIO"),
+                speechConfig = GeminiSpeechConfig(
+                    voiceConfig = GeminiVoiceConfig(
+                        prebuiltVoiceConfig = GeminiPrebuiltVoiceConfig(
+                            voiceName = voiceName.trim().ifEmpty { "Kore" }
+                        )
+                    )
+                )
+            )
+        )
+        val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA_TYPE)
+        val requestBuilder = Request.Builder()
+            .url(url)
+            .post(body)
+        if (cleanKey.isNotEmpty()) {
+            requestBuilder.header("x-goog-api-key", cleanKey)
+        }
+
+        runCatching {
+            httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                val responseBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw GeminiRequestException(
+                        code = response.code,
+                        message = mapHttpErrorMessage(response.code, cleanModel, parseErrorDetail(responseBody))
+                    )
+                }
+                parseAudioResponse(responseBody, json)
+            }
+        }.recoverCatching { err ->
+            throw when (err) {
+                is GeminiRequestException -> err
+                is IOException -> IOException("Không thể kết nối mạng để tạo giọng đọc AI.", err)
+                else -> err
+            }
+        }
+    }
+
     private fun parseErrorDetail(responseBody: String): String? {
         if (responseBody.isBlank()) return null
         return runCatching {
@@ -736,6 +846,38 @@ Rules:
                 meaning = meaning,
                 usageNote = raw.usageNote.trim()
             )
+        }
+
+        internal fun parseAudioResponse(
+            responseBody: String,
+            json: Json = defaultJson()
+        ): SynthesizedAudio {
+            val envelope = json.decodeFromString<GeminiGenerateResponse>(responseBody)
+            if (envelope.error != null) {
+                throw GeminiRequestException(
+                    code = envelope.error.code ?: 500,
+                    message = envelope.error.message ?: "Lỗi tổng hợp giọng đọc từ Gemini API."
+                )
+            }
+            val inlineAudio = envelope.candidates
+                .flatMap { it.content?.parts.orEmpty() }
+                .firstNotNullOfOrNull { part -> part.inlineData ?: part.inlineDataSnake }
+                ?: throw IllegalStateException("Model hiện tại không trả dữ liệu âm thanh (AUDIO).")
+
+            val base64Data = inlineAudio.data?.trim().orEmpty()
+            if (base64Data.isEmpty()) {
+                throw IllegalStateException("Dữ liệu âm thanh từ Gemini API đang trống.")
+            }
+            val mimeType = (inlineAudio.mimeType ?: inlineAudio.mimeTypeSnake)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: "audio/L16;rate=24000"
+            val rawBytes = Base64.getDecoder().decode(base64Data)
+            val wavBytes = WavEncoder.ensureWavBytes(rawBytes, mimeType)
+            if (wavBytes.size <= 44) {
+                throw IllegalStateException("Dữ liệu âm thanh WAV không hợp lệ.")
+            }
+            return SynthesizedAudio(wavBytes = wavBytes, mimeType = "audio/wav")
         }
 
         private val EXCLUDED_MODEL_KEYWORDS = listOf(

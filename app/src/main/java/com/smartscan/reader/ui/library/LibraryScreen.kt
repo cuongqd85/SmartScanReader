@@ -80,6 +80,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,7 +91,9 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.local.entity.SourceType
+import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
+import com.smartscan.reader.domain.search.ContentSearchHit
 import com.smartscan.reader.ui.common.BusyProgressDialog
 import com.smartscan.reader.ui.common.ConfirmDeleteDialog
 import com.smartscan.reader.ui.common.FormatUtils
@@ -103,7 +108,7 @@ import java.io.File
 fun LibraryScreen(
     viewModel: LibraryViewModel,
     scannerHelper: DocumentScannerHelper,
-    onOpenDocument: (documentId: String, autoTitled: Boolean) -> Unit
+    onOpenDocument: (documentId: String, autoTitled: Boolean, initialPageIndex: Int) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -118,7 +123,9 @@ fun LibraryScreen(
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
             when (event) {
-                is LibraryEvent.OpenDocument -> onOpenDocument(event.documentId, event.autoTitled)
+                is LibraryEvent.OpenDocument -> {
+                    onOpenDocument(event.documentId, event.autoTitled, event.initialPageIndex)
+                }
                 is LibraryEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
             }
         }
@@ -266,7 +273,7 @@ fun LibraryScreen(
             OutlinedTextField(
                 value = state.searchQuery,
                 onValueChange = viewModel::updateSearchQuery,
-                placeholder = { Text("Tìm tài liệu hoặc thư mục...") },
+                placeholder = { Text("Tìm tài liệu, thư mục hoặc nội dung...") },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Rounded.Search,
@@ -347,6 +354,22 @@ fun LibraryScreen(
                     )
                 }
 
+                state.searchQuery.isNotBlank() -> {
+                    SearchResultsList(
+                        documents = state.documents,
+                        contentHits = state.contentHits,
+                        isSearchingContent = state.isSearchingContent,
+                        activeDocumentOcr = state.activeDocumentOcr,
+                        onOpenDocument = { docId, pageIdx ->
+                            onOpenDocument(docId, false, pageIdx)
+                        },
+                        onRename = { renameTarget = it },
+                        onMoveFolder = { folderTarget = it },
+                        onShare = shareDocument,
+                        onDelete = { deleteTarget = it }
+                    )
+                }
+
                 state.documents.isEmpty() -> {
                     Box(
                         modifier = Modifier
@@ -379,7 +402,8 @@ fun LibraryScreen(
                         items(state.documents, key = { it.id }) { doc ->
                             DocumentGridCard(
                                 document = doc,
-                                onClick = { onOpenDocument(doc.id, false) },
+                                ocrProgress = state.activeDocumentOcr[doc.id],
+                                onClick = { onOpenDocument(doc.id, false, 0) },
                                 onRename = { renameTarget = doc },
                                 onMoveFolder = { folderTarget = doc },
                                 onShare = { shareDocument(doc) },
@@ -403,7 +427,8 @@ fun LibraryScreen(
                         items(state.documents, key = { it.id }) { doc ->
                             DocumentListCard(
                                 document = doc,
-                                onClick = { onOpenDocument(doc.id, false) },
+                                ocrProgress = state.activeDocumentOcr[doc.id],
+                                onClick = { onOpenDocument(doc.id, false, 0) },
                                 onRename = { renameTarget = doc },
                                 onMoveFolder = { folderTarget = doc },
                                 onShare = { shareDocument(doc) },
@@ -529,6 +554,7 @@ private fun EmptyLibraryState(
 @Composable
 private fun DocumentGridCard(
     document: DocumentEntity,
+    ocrProgress: OcrProgress? = null,
     onClick: () -> Unit,
     onRename: () -> Unit,
     onMoveFolder: () -> Unit,
@@ -564,6 +590,14 @@ private fun DocumentGridCard(
                         .align(Alignment.TopStart)
                         .padding(8.dp)
                 )
+                ocrProgress?.let { progress ->
+                    OcrProgressBadge(
+                        progress = progress,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                    )
+                }
                 PageCountBadge(
                     pageCount = document.pageCount,
                     modifier = Modifier
@@ -633,6 +667,7 @@ private fun DocumentGridCard(
 @Composable
 private fun DocumentListCard(
     document: DocumentEntity,
+    ocrProgress: OcrProgress? = null,
     onClick: () -> Unit,
     onRename: () -> Unit,
     onMoveFolder: () -> Unit,
@@ -688,6 +723,9 @@ private fun DocumentListCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    ocrProgress?.let { progress ->
+                        OcrProgressBadge(progress = progress)
+                    }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
@@ -792,6 +830,225 @@ private fun SourceBadge(sourceType: String, modifier: Modifier = Modifier) {
                 } else {
                     MaterialTheme.colorScheme.onPrimaryContainer
                 }
+            )
+        }
+    }
+}
+
+@Composable
+private fun SearchResultsList(
+    documents: List<DocumentEntity>,
+    contentHits: List<ContentSearchHit>,
+    isSearchingContent: Boolean,
+    activeDocumentOcr: Map<String, OcrProgress>,
+    onOpenDocument: (documentId: String, initialPageIndex: Int) -> Unit,
+    onRename: (DocumentEntity) -> Unit,
+    onMoveFolder: (DocumentEntity) -> Unit,
+    onShare: (DocumentEntity) -> Unit,
+    onDelete: (DocumentEntity) -> Unit
+) {
+    if (documents.isEmpty() && contentHits.isEmpty() && !isSearchingContent) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "Không tìm thấy tài liệu hoặc nội dung phù hợp",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+        return
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = 4.dp,
+            bottom = 96.dp
+        ),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        if (documents.isNotEmpty()) {
+            item(key = "header_docs") {
+                Text(
+                    text = "Tài liệu khớp tên / thư mục (${documents.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                )
+            }
+            items(documents, key = { "doc_${it.id}" }) { doc ->
+                DocumentListCard(
+                    document = doc,
+                    ocrProgress = activeDocumentOcr[doc.id],
+                    onClick = { onOpenDocument(doc.id, 0) },
+                    onRename = { onRename(doc) },
+                    onMoveFolder = { onMoveFolder(doc) },
+                    onShare = { onShare(doc) },
+                    onDelete = { onDelete(doc) }
+                )
+            }
+        }
+
+        if (isSearchingContent || contentHits.isNotEmpty()) {
+            item(key = "header_content") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = if (documents.isNotEmpty()) 10.dp else 4.dp, bottom = 2.dp)
+                ) {
+                    Text(
+                        text = if (contentHits.isNotEmpty()) {
+                            "Khớp trong nội dung tài liệu (${contentHits.size})"
+                        } else {
+                            "Khớp trong nội dung tài liệu"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (isSearchingContent) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp
+                        )
+                    }
+                }
+            }
+            items(contentHits, key = { "hit_${it.paragraphId}_${it.matchedTranslation}" }) { hit ->
+                ContentSearchHitCard(
+                    hit = hit,
+                    onClick = { onOpenDocument(hit.documentId, hit.pageIndex) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContentSearchHitCard(
+    hit: ContentSearchHit,
+    onClick: () -> Unit
+) {
+    val highlightBg = MaterialTheme.colorScheme.primaryContainer
+    val highlightFg = MaterialTheme.colorScheme.onPrimaryContainer
+    val annotatedSnippet = remember(hit.snippet, hit.matchStart, hit.matchEnd, highlightBg, highlightFg) {
+        buildAnnotatedString {
+            append(hit.snippet)
+            if (hit.matchStart in 0 until hit.matchEnd && hit.matchEnd <= hit.snippet.length) {
+                addStyle(
+                    style = SpanStyle(
+                        background = highlightBg,
+                        color = highlightFg,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    start = hit.matchStart,
+                    end = hit.matchEnd
+                )
+            }
+        }
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = hit.documentTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (hit.matchedTranslation) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = "Bản dịch",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = "Trang ${hit.pageIndex + 1}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            Text(
+                text = annotatedSnippet,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun OcrProgressBadge(progress: OcrProgress, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        shape = RoundedCornerShape(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(10.dp),
+                strokeWidth = 1.5.dp,
+                color = MaterialTheme.colorScheme.onTertiaryContainer
+            )
+            val label = if (progress.currentPage > 0 && progress.totalPages > 0) {
+                "OCR ${progress.currentPage}/${progress.totalPages}"
+            } else {
+                "OCR..."
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer
             )
         }
     }

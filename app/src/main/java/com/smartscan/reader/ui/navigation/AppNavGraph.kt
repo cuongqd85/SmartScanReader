@@ -158,14 +158,21 @@ fun AppNavGraph(container: AppContainer) {
                             pdfImportHelper = container.pdfImportHelper,
                             settingsDataStore = container.settingsDataStore,
                             sampleDocumentGenerator = container.sampleDocumentGenerator,
-                            smartTitleGenerator = container.smartTitleGenerator
+                            smartTitleGenerator = container.smartTitleGenerator,
+                            ocrRepository = container.ocrRepository
                         )
                     )
                     LibraryScreen(
                         viewModel = vm,
                         scannerHelper = container.documentScannerHelper,
-                        onOpenDocument = { docId, autoTitled ->
-                            navController.navigate(Routes.documentDetail(docId, autoTitled = autoTitled))
+                        onOpenDocument = { docId, autoTitled, initialPageIndex ->
+                            navController.navigate(
+                                Routes.documentDetail(
+                                    documentId = docId,
+                                    autoTitled = autoTitled,
+                                    initialPageIndex = initialPageIndex
+                                )
+                            )
                         }
                     )
                 }
@@ -191,6 +198,7 @@ fun AppNavGraph(container: AppContainer) {
                             offlineTranslator = container.mlKitTranslator,
                             geminiApi = container.geminiClient,
                             ttsManager = container.ttsManager,
+                            aiVoiceManager = container.aiVoiceTtsManager,
                             updateChecker = container.appUpdateChecker,
                             updateDownloader = container.appUpdateDownloader,
                             exportsDir = container.exportsCacheDir,
@@ -207,15 +215,22 @@ fun AppNavGraph(container: AppContainer) {
                         navArgument(Routes.ARG_AUTO_TITLED) {
                             type = NavType.BoolType
                             defaultValue = false
+                        },
+                        navArgument(Routes.ARG_INITIAL_PAGE) {
+                            type = NavType.IntType
+                            defaultValue = 0
                         }
                     )
                 ) { entry ->
                     val documentId = entry.arguments?.getString(Routes.ARG_DOCUMENT_ID)
                         ?: return@composable
                     val autoTitled = entry.arguments?.getBoolean(Routes.ARG_AUTO_TITLED) ?: false
+                    val initialPageIndex = (entry.arguments?.getInt(Routes.ARG_INITIAL_PAGE) ?: 0)
+                        .coerceAtLeast(0)
                     val vm: DocumentDetailViewModel = viewModel(
                         factory = DocumentDetailViewModel.factory(
                             documentId = documentId,
+                            initialPageIndex = initialPageIndex,
                             repository = container.documentRepository,
                             ocrRepository = container.ocrRepository,
                             translationRepository = container.translationRepository,
@@ -231,6 +246,7 @@ fun AppNavGraph(container: AppContainer) {
                         viewModel = vm,
                         scannerHelper = container.documentScannerHelper,
                         autoTitledOnOpen = autoTitled,
+                        initialPageIndex = initialPageIndex,
                         onBack = { navController.popBackStack() }
                     )
                 }

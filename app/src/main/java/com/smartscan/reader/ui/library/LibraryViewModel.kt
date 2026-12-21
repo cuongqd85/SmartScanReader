@@ -5,19 +5,22 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.repository.DocumentRepository
+import com.smartscan.reader.data.repository.OcrProgress
+import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.ScanResultData
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
+import com.smartscan.reader.domain.search.ContentSearchHit
 import com.smartscan.reader.ui.common.FormatUtils
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
-import java.io.File
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -25,14 +28,25 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.File
 
 /** Giá trị đặc biệt cho bộ lọc thư mục "Chung" (tài liệu chưa gắn thư mục). */
 const val FOLDER_FILTER_UNCATEGORIZED = "__UNCATEGORIZED__"
 
 data class LibraryUiState(
     val documents: List<DocumentEntity> = emptyList(),
+    val contentHits: List<ContentSearchHit> = emptyList(),
+    val isSearchingContent: Boolean = false,
+    val activeDocumentOcr: Map<String, OcrProgress> = emptyMap(),
     val totalDocumentCount: Int = 0,
     val folders: List<String> = emptyList(),
     val searchQuery: String = "",
@@ -42,17 +56,28 @@ data class LibraryUiState(
     val busyMessage: String? = null
 )
 
+private data class ContentSearchState(
+    val hits: List<ContentSearchHit> = emptyList(),
+    val isSearching: Boolean = false
+)
+
 sealed interface LibraryEvent {
-    data class OpenDocument(val documentId: String, val autoTitled: Boolean = false) : LibraryEvent
+    data class OpenDocument(
+        val documentId: String,
+        val autoTitled: Boolean = false,
+        val initialPageIndex: Int = 0
+    ) : LibraryEvent
     data class ShowMessage(val message: String) : LibraryEvent
 }
 
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class LibraryViewModel(
     private val repository: DocumentRepository,
     private val pdfImportHelper: PdfImportHelper,
     private val settingsDataStore: SettingsDataStore? = null,
     private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator(),
-    private val smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator()
+    private val smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator(),
+    private val ocrRepository: OcrRepository? = null
 ) : ViewModel() {
 
     private val searchQuery = MutableStateFlow("")
@@ -63,7 +88,31 @@ class LibraryViewModel(
     private val _events = MutableSharedFlow<LibraryEvent>()
     val events: SharedFlow<LibraryEvent> = _events.asSharedFlow()
 
-    val uiState: StateFlow<LibraryUiState> = combine(
+    private val activeOcrFlow: StateFlow<Map<String, OcrProgress>> =
+        ocrRepository?.activeDocumentOcr ?: MutableStateFlow(emptyMap())
+
+    private val contentSearchFlow = combine(
+        searchQuery.debounce(160).distinctUntilChanged(),
+        selectedFolder,
+        repository.observeAllDocuments()
+    ) { query, folder, _ ->
+        query.trim() to folder
+    }.flatMapLatest { (trimmedQuery, folder) ->
+        val repo = ocrRepository
+        if (repo == null || trimmedQuery.isEmpty()) {
+            flowOf(ContentSearchState())
+        } else {
+            flow {
+                emit(ContentSearchState(isSearching = true))
+                val hits = runCatching {
+                    repo.searchContent(rawQuery = trimmedQuery, selectedFolder = folder)
+                }.getOrDefault(emptyList())
+                emit(ContentSearchState(hits = hits, isSearching = false))
+            }
+        }
+    }
+
+    private val baseStateFlow = combine(
         repository.observeAllDocuments(),
         repository.observeFolders(),
         searchQuery,
@@ -89,11 +138,22 @@ class LibraryViewModel(
             searchQuery = query,
             selectedFolder = folder,
             isGridView = grid,
-            isLoading = false,
-            busyMessage = busyMessage.value
+            isLoading = false
         )
-    }.combine(busyMessage) { state, busy ->
-        state.copy(busyMessage = busy)
+    }
+
+    val uiState: StateFlow<LibraryUiState> = combine(
+        baseStateFlow,
+        contentSearchFlow,
+        activeOcrFlow,
+        busyMessage
+    ) { base, contentSearch, activeOcr, busy ->
+        base.copy(
+            contentHits = if (base.searchQuery.isBlank()) emptyList() else contentSearch.hits,
+            isSearchingContent = if (base.searchQuery.isBlank()) false else contentSearch.isSearching,
+            activeDocumentOcr = activeOcr,
+            busyMessage = busy
+        )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
@@ -161,11 +221,18 @@ class LibraryViewModel(
                     }
                 }
                 busyMessage.value = null
-                val savedMsg = if (usedSmartTitle) {
+                val autoOcrEnabled = settings?.autoOcrAfterImport ?: true
+                val startedAutoOcr = if (autoOcrEnabled) {
+                    ocrRepository?.enqueueBackgroundOcr(finalDoc.id, OcrMode.MLKIT_OFFLINE) == true
+                } else {
+                    false
+                }
+                val baseMsg = if (usedSmartTitle) {
                     "Đã tự đặt tên: \"${finalDoc.title}\""
                 } else {
                     "Đã lưu \"${finalDoc.title}\" (${finalDoc.pageCount} trang)"
                 }
+                val savedMsg = if (startedAutoOcr) "$baseMsg • Đang OCR nền..." else baseMsg
                 _events.emit(LibraryEvent.ShowMessage(savedMsg))
                 _events.emit(LibraryEvent.OpenDocument(finalDoc.id, autoTitled = usedSmartTitle))
             }.onFailure { err ->
@@ -229,9 +296,18 @@ class LibraryViewModel(
                 val saved = repository.saveImportedPdf(imported, folderName = targetFolder)
                 busyMessage.value = null
                 saved.onSuccess { doc ->
-                    _events.emit(
-                        LibraryEvent.ShowMessage("Đã nhập \"${doc.title}\" (${doc.pageCount} trang)")
-                    )
+                    val autoOcrEnabled = settingsDataStore?.getSettings()?.autoOcrAfterImport ?: true
+                    val startedAutoOcr = if (autoOcrEnabled) {
+                        ocrRepository?.enqueueBackgroundOcr(doc.id, OcrMode.MLKIT_OFFLINE) == true
+                    } else {
+                        false
+                    }
+                    val message = if (startedAutoOcr) {
+                        "Đã nhập \"${doc.title}\" (${doc.pageCount} trang) • Đang OCR nền..."
+                    } else {
+                        "Đã nhập \"${doc.title}\" (${doc.pageCount} trang)"
+                    }
+                    _events.emit(LibraryEvent.ShowMessage(message))
                     _events.emit(LibraryEvent.OpenDocument(doc.id))
                 }.onFailure { err ->
                     repository.documentDirectory(docId).deleteRecursively()
@@ -266,6 +342,7 @@ class LibraryViewModel(
 
     fun deleteDocument(documentId: String) {
         viewModelScope.launch {
+            ocrRepository?.cancelBackgroundOcr(documentId)
             repository.deleteDocument(documentId)
                 .onSuccess { _events.emit(LibraryEvent.ShowMessage("Đã xóa tài liệu")) }
                 .onFailure { _events.emit(LibraryEvent.ShowMessage(it.message ?: "Không thể xóa tài liệu")) }
@@ -284,7 +361,8 @@ class LibraryViewModel(
             pdfImportHelper: PdfImportHelper,
             settingsDataStore: SettingsDataStore,
             sampleDocumentGenerator: SampleDocumentGenerator,
-            smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator()
+            smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator(),
+            ocrRepository: OcrRepository? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -293,7 +371,8 @@ class LibraryViewModel(
                     pdfImportHelper = pdfImportHelper,
                     settingsDataStore = settingsDataStore,
                     sampleDocumentGenerator = sampleDocumentGenerator,
-                    smartTitleGenerator = smartTitleGenerator
+                    smartTitleGenerator = smartTitleGenerator,
+                    ocrRepository = ocrRepository
                 ) as T
             }
         }

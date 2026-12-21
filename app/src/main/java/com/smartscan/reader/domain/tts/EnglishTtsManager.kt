@@ -7,8 +7,14 @@ import android.os.Build
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.entity.SentenceEntity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -16,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 
@@ -70,18 +77,60 @@ data class TtsPlaybackState(
     val hasEnglishVoice: Boolean = false,
     val englishAvailabilityLabel: String? = null,
     val issueType: TtsIssueType = TtsIssueType.NONE,
-    val errorMessage: String? = null
-)
+    val errorMessage: String? = null,
+    val shadowingRepeat: RepeatCount = RepeatCount.ONCE,
+    val shadowingPause: ShadowingPause = ShadowingPause.MEDIUM,
+    val currentRepeatIteration: Int = 0,
+    val isShadowingPause: Boolean = false,
+    val activeVoiceSource: TtsVoiceSource = TtsVoiceSource.DEVICE,
+    val isSynthesizingAi: Boolean = false,
+    val voiceFallbackNotice: String? = null
+) {
+    val shadowingStatusLabel: String?
+        get() = ShadowingController.formatStatusLabel(
+            repeatCount = shadowingRepeat,
+            currentIteration = currentRepeatIteration,
+            isPausingForRepeat = isShadowingPause
+        )
+}
+
+private sealed interface ReplayRequest {
+    data class Text(
+        val text: String,
+        val rateOverride: Float?,
+        val accentOverride: TtsAccent?,
+        val allowRepeat: Boolean
+    ) : ReplayRequest
+
+    data class Sentence(
+        val sentenceId: String,
+        val text: String,
+        val paragraphId: String?,
+        val rateOverride: Float?,
+        val accentOverride: TtsAccent?
+    ) : ReplayRequest
+
+    data class Paragraph(
+        val paragraphId: String,
+        val sentences: List<SentenceEntity>,
+        val fallbackText: String,
+        val rateOverride: Float?,
+        val accentOverride: TtsAccent?
+    ) : ReplayRequest
+}
 
 class EnglishTtsManager(
-    context: Context
+    context: Context,
+    private val aiVoiceManager: AiVoiceTtsManager? = null,
+    private val settingsProvider: (suspend () -> AppSettings)? = null,
+    private val managerScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 ) {
     private val appContext = context.applicationContext
 
     private val _state = MutableStateFlow(TtsPlaybackState())
     val state: StateFlow<TtsPlaybackState> = _state.asStateFlow()
 
-    // Phát ra paragraphId khi toàn bộ các câu của một lượt speakParagraph kết thúc tự nhiên (không bị stop/error).
+    // Phát ra paragraphId khi toàn bộ lượt speakParagraph (kể cả số lần lặp shadowing) kết thúc tự nhiên.
     private val _completedParagraphEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val completedParagraphEvents: SharedFlow<String> = _completedParagraphEvents.asSharedFlow()
 
@@ -98,6 +147,13 @@ class EnglishTtsManager(
     private var bestFallbackPackage: String? = null
     private var currentAttemptPackage: String? = null
     private var preferredEngineApplied: String = ""
+
+    @Volatile
+    private var playbackGeneration: Long = 0L
+    private var activeReplayRequest: ReplayRequest? = null
+    private var currentIteration: Int = 0
+    private var shadowingJob: Job? = null
+    private var aiSynthesisJob: Job? = null
 
     init {
         refreshAvailableEnginesInternal()
@@ -190,6 +246,24 @@ class EnglishTtsManager(
         if (forceReinit && needsReinit) {
             reinitializeWithEngineSelection()
         }
+    }
+
+    fun setShadowingRepeat(repeatCount: RepeatCount) {
+        _state.update { state ->
+            state.copy(
+                shadowingRepeat = repeatCount,
+                currentRepeatIteration = if (repeatCount == RepeatCount.ONCE) 0 else state.currentRepeatIteration,
+                isShadowingPause = if (repeatCount == RepeatCount.ONCE) false else state.isShadowingPause
+            )
+        }
+        if (repeatCount == RepeatCount.ONCE && _state.value.isShadowingPause) {
+            // Hủy nhịp chờ nếu người dùng tắt lặp ngay lúc đang nghỉ
+            stop()
+        }
+    }
+
+    fun setShadowingPause(pause: ShadowingPause) {
+        _state.update { it.copy(shadowingPause = pause) }
     }
 
     fun ensureInitialized() {
@@ -344,9 +418,6 @@ class EnglishTtsManager(
             }
             if (!isMissing) {
                 action?.invoke()
-            } else {
-                // Nếu vẫn có engine khác hoặc người dùng chủ động phát, xóa action để tránh gọi speak im lặng.
-                // Thông báo lỗi đã hiển thị rõ nút tải dữ liệu / mở cài đặt TTS.
             }
         }
 
@@ -371,17 +442,27 @@ class EnglishTtsManager(
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
                 val meta = utteranceId?.let { synchronized(utteranceMeta) { utteranceMeta[it] } }
+                    ?: return
                 _state.update {
                     it.copy(
                         isSpeaking = true,
-                        activeParagraphId = meta?.first,
-                        activeSentenceId = meta?.second,
+                        activeParagraphId = meta.first,
+                        activeSentenceId = meta.second,
+                        activeVoiceSource = TtsVoiceSource.DEVICE,
+                        isSynthesizingAi = false,
+                        isShadowingPause = false,
+                        currentRepeatIteration = if (it.shadowingRepeat != RepeatCount.ONCE) {
+                            currentIteration.coerceAtLeast(1)
+                        } else {
+                            0
+                        },
                         errorMessage = null
                     )
                 }
             }
 
             override fun onDone(utteranceId: String?) {
+                val gen = playbackGeneration
                 val isFinal = utteranceId == null || utteranceId == lastUtteranceId
                 val completedParagraph = synchronized(utteranceMeta) {
                     utteranceId?.let { utteranceMeta.remove(it) }
@@ -394,16 +475,7 @@ class EnglishTtsManager(
                     }
                 }
                 if (isFinal) {
-                    _state.update {
-                        it.copy(
-                            isSpeaking = false,
-                            activeParagraphId = null,
-                            activeSentenceId = null
-                        )
-                    }
-                    if (!completedParagraph.isNullOrBlank()) {
-                        _completedParagraphEvents.tryEmit(completedParagraph)
-                    }
+                    handleUtteranceCompleted(gen = gen, completedParagraphId = completedParagraph)
                 }
             }
 
@@ -423,12 +495,15 @@ class EnglishTtsManager(
                         activeBatchParagraphId = null
                     }
                 }
-                if (!interrupted) {
+                if (!interrupted && shadowingJob?.isActive != true && aiSynthesisJob?.isActive != true) {
                     _state.update {
                         it.copy(
                             isSpeaking = false,
                             activeParagraphId = null,
-                            activeSentenceId = null
+                            activeSentenceId = null,
+                            currentRepeatIteration = 0,
+                            isShadowingPause = false,
+                            isSynthesizingAi = false
                         )
                     }
                 }
@@ -436,11 +511,81 @@ class EnglishTtsManager(
         })
     }
 
+    private fun handleUtteranceCompleted(gen: Long, completedParagraphId: String?) {
+        if (gen != playbackGeneration) return
+        val replay = activeReplayRequest
+        val repeatSetting = _state.value.shadowingRepeat
+        val pauseSetting = _state.value.shadowingPause
+        val allowRepeat = replay != null && (replay !is ReplayRequest.Text || replay.allowRepeat)
+
+        if (allowRepeat) {
+            when (val next = ShadowingController.nextAction(repeatSetting, pauseSetting, currentIteration)) {
+                is ShadowingNextAction.PauseThenRepeat -> {
+                    val finishedAttempt = currentIteration.coerceAtLeast(1)
+                    val activePId = when (replay) {
+                        is ReplayRequest.Paragraph -> replay.paragraphId
+                        is ReplayRequest.Sentence -> replay.paragraphId
+                        else -> null
+                    }
+                    val activeSId = when (replay) {
+                        is ReplayRequest.Sentence -> replay.sentenceId
+                        else -> _state.value.activeSentenceId
+                    }
+                    _state.update {
+                        it.copy(
+                            isSpeaking = true,
+                            activeParagraphId = activePId,
+                            activeSentenceId = activeSId,
+                            currentRepeatIteration = finishedAttempt,
+                            isShadowingPause = true,
+                            isSynthesizingAi = false
+                        )
+                    }
+                    shadowingJob?.cancel()
+                    shadowingJob = managerScope.launch {
+                        delay(next.pauseMs)
+                        if (gen != playbackGeneration) return@launch
+                        currentIteration = next.nextIteration
+                        _state.update {
+                            it.copy(
+                                currentRepeatIteration = currentIteration,
+                                isShadowingPause = false
+                            )
+                        }
+                        executeReplayAttempt(replay!!, gen)
+                    }
+                    return
+                }
+                ShadowingNextAction.Finish -> Unit
+            }
+        }
+
+        // Kết thúc hoàn toàn
+        activeReplayRequest = null
+        currentIteration = 0
+        _state.update {
+            it.copy(
+                isSpeaking = false,
+                activeParagraphId = null,
+                activeSentenceId = null,
+                currentRepeatIteration = 0,
+                isShadowingPause = false,
+                isSynthesizingAi = false
+            )
+        }
+        if (!completedParagraphId.isNullOrBlank()) {
+            _completedParagraphEvents.tryEmit(completedParagraphId)
+        }
+    }
+
     private fun handlePlaybackError(utteranceId: String?) {
         synchronized(utteranceMeta) {
             utteranceId?.let { utteranceMeta.remove(it) }
             activeBatchParagraphId = null
         }
+        activeReplayRequest = null
+        currentIteration = 0
+        shadowingJob?.cancel()
         val engineLabel = _state.value.activeEngineLabel
         val current = tts
         val availability = current?.let { evaluateEngineEnglishAvailability(it, _state.value.accent) }
@@ -450,6 +595,9 @@ class EnglishTtsManager(
                 isSpeaking = false,
                 activeParagraphId = null,
                 activeSentenceId = null,
+                currentRepeatIteration = 0,
+                isShadowingPause = false,
+                isSynthesizingAi = false,
                 hasEnglishVoice = !isMissing,
                 issueType = if (isMissing) TtsIssueType.MISSING_ENGLISH_DATA else TtsIssueType.PLAYBACK_ERROR,
                 errorMessage = if (isMissing) {
@@ -520,22 +668,14 @@ class EnglishTtsManager(
     ) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        runWhenReady { engine ->
-            stopInternal(engine)
-            val availability = applyPlaybackParams(engine, rateOverride, accentOverride)
-            if (availability.status != TtsEnglishStatus.AVAILABLE) {
-                reportMissingEnglishData(availability)
-                return@runWhenReady
-            }
-            val uid = "txt_${UUID.randomUUID()}"
-            synchronized(utteranceMeta) {
-                utteranceMeta.clear()
-                utteranceMeta[uid] = null to null
-                activeBatchParagraphId = null
-            }
-            lastUtteranceId = uid
-            engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, uid)
-        }
+        startNewPlayback(
+            ReplayRequest.Text(
+                text = clean,
+                rateOverride = rateOverride,
+                accentOverride = accentOverride,
+                allowRepeat = false
+            )
+        )
     }
 
     fun speakSentence(
@@ -547,22 +687,15 @@ class EnglishTtsManager(
     ) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        runWhenReady { engine ->
-            stopInternal(engine)
-            val availability = applyPlaybackParams(engine, rateOverride, accentOverride)
-            if (availability.status != TtsEnglishStatus.AVAILABLE) {
-                reportMissingEnglishData(availability)
-                return@runWhenReady
-            }
-            val uid = "sent_${UUID.randomUUID()}"
-            synchronized(utteranceMeta) {
-                utteranceMeta.clear()
-                utteranceMeta[uid] = paragraphId to sentenceId
-                activeBatchParagraphId = null
-            }
-            lastUtteranceId = uid
-            engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, uid)
-        }
+        startNewPlayback(
+            ReplayRequest.Sentence(
+                sentenceId = sentenceId,
+                text = clean,
+                paragraphId = paragraphId,
+                rateOverride = rateOverride,
+                accentOverride = accentOverride
+            )
+        )
     }
 
     fun speakParagraph(
@@ -573,70 +706,402 @@ class EnglishTtsManager(
         accentOverride: TtsAccent? = null
     ) {
         val playableSentences = sentences.filter { it.text.isNotBlank() }
-        if (playableSentences.isEmpty()) {
-            val cleanFallback = fallbackText.trim()
-            if (cleanFallback.isEmpty()) return
-            runWhenReady { engine ->
-                stopInternal(engine)
-                val availability = applyPlaybackParams(engine, rateOverride, accentOverride)
-                if (availability.status != TtsEnglishStatus.AVAILABLE) {
-                    reportMissingEnglishData(availability)
-                    return@runWhenReady
-                }
-                val uid = "para_${UUID.randomUUID()}"
-                synchronized(utteranceMeta) {
-                    utteranceMeta.clear()
-                    utteranceMeta[uid] = paragraphId to null
-                    activeBatchParagraphId = paragraphId
-                }
-                lastUtteranceId = uid
-                engine.speak(cleanFallback, TextToSpeech.QUEUE_FLUSH, null, uid)
-            }
-            return
-        }
+        val cleanFallback = fallbackText.trim()
+        if (playableSentences.isEmpty() && cleanFallback.isEmpty()) return
+        startNewPlayback(
+            ReplayRequest.Paragraph(
+                paragraphId = paragraphId,
+                sentences = playableSentences,
+                fallbackText = cleanFallback,
+                rateOverride = rateOverride,
+                accentOverride = accentOverride
+            )
+        )
+    }
 
-        runWhenReady { engine ->
-            stopInternal(engine)
-            val availability = applyPlaybackParams(engine, rateOverride, accentOverride)
-            if (availability.status != TtsEnglishStatus.AVAILABLE) {
-                reportMissingEnglishData(availability)
-                return@runWhenReady
-            }
-            synchronized(utteranceMeta) {
-                utteranceMeta.clear()
-                activeBatchParagraphId = paragraphId
-            }
-            var finalUid: String? = null
-            playableSentences.forEachIndexed { index, sentence ->
-                val uid = "para_${index}_${UUID.randomUUID()}"
-                synchronized(utteranceMeta) {
-                    utteranceMeta[uid] = paragraphId to sentence.id
+    private fun startNewPlayback(request: ReplayRequest) {
+        cancelActivePlaybackInternals()
+        val gen = ++playbackGeneration
+        activeReplayRequest = request
+        currentIteration = 1
+        _state.update {
+            it.copy(
+                currentRepeatIteration = if (it.shadowingRepeat != RepeatCount.ONCE &&
+                    (request !is ReplayRequest.Text || request.allowRepeat)
+                ) {
+                    1
+                } else {
+                    0
+                },
+                isShadowingPause = false,
+                voiceFallbackNotice = null
+            )
+        }
+        executeReplayAttempt(request, gen)
+    }
+
+    private fun executeReplayAttempt(request: ReplayRequest, gen: Long) {
+        if (gen != playbackGeneration) return
+        val aiManager = aiVoiceManager
+        val loadSettings = settingsProvider
+        if (aiManager != null && loadSettings != null) {
+            aiSynthesisJob?.cancel()
+            aiSynthesisJob = managerScope.launch {
+                val settings = runCatching { loadSettings() }.getOrNull()
+                if (gen != playbackGeneration) return@launch
+                if (settings != null && settings.voiceProviderMode == VoiceProviderMode.AI_PREFERRED) {
+                    tryAiPlaybackWithFallback(aiManager, settings, request, gen)
+                } else {
+                    speakWithDeviceTts(request, gen)
                 }
-                finalUid = uid
-                val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                engine.speak(sentence.text.trim(), queueMode, null, uid)
             }
-            lastUtteranceId = finalUid
+        } else {
+            speakWithDeviceTts(request, gen)
         }
     }
 
-    fun stop() {
+    private suspend fun tryAiPlaybackWithFallback(
+        aiManager: AiVoiceTtsManager,
+        settings: AppSettings,
+        request: ReplayRequest,
+        gen: Long
+    ) {
+        when (request) {
+            is ReplayRequest.Text -> {
+                val accent = request.accentOverride ?: _state.value.accent
+                val speed = (request.rateOverride ?: _state.value.speechRate)
+                    .coerceIn(SettingsDataStore.MIN_TTS_SPEED, SettingsDataStore.MAX_TTS_SPEED)
+                playSingleAiUtterance(
+                    aiManager = aiManager,
+                    settings = settings,
+                    text = request.text,
+                    accent = accent,
+                    speed = speed,
+                    paragraphId = null,
+                    sentenceId = null,
+                    gen = gen,
+                    onSuccessComplete = { handleUtteranceCompleted(gen, completedParagraphId = null) },
+                    onFallbackToDevice = { reason ->
+                        fallbackNotice(reason)
+                        speakWithDeviceTts(request, gen)
+                    }
+                )
+            }
+
+            is ReplayRequest.Sentence -> {
+                val accent = request.accentOverride ?: _state.value.accent
+                val speed = (request.rateOverride ?: _state.value.speechRate)
+                    .coerceIn(SettingsDataStore.MIN_TTS_SPEED, SettingsDataStore.MAX_TTS_SPEED)
+                playSingleAiUtterance(
+                    aiManager = aiManager,
+                    settings = settings,
+                    text = request.text,
+                    accent = accent,
+                    speed = speed,
+                    paragraphId = request.paragraphId,
+                    sentenceId = request.sentenceId,
+                    gen = gen,
+                    onSuccessComplete = { handleUtteranceCompleted(gen, completedParagraphId = null) },
+                    onFallbackToDevice = { reason ->
+                        fallbackNotice(reason)
+                        speakWithDeviceTts(request, gen)
+                    }
+                )
+            }
+
+            is ReplayRequest.Paragraph -> {
+                val accent = request.accentOverride ?: _state.value.accent
+                val speed = (request.rateOverride ?: _state.value.speechRate)
+                    .coerceIn(SettingsDataStore.MIN_TTS_SPEED, SettingsDataStore.MAX_TTS_SPEED)
+                val queue = if (request.sentences.isNotEmpty()) {
+                    request.sentences.map { it.id to it.text.trim() }
+                } else {
+                    listOf(null to request.fallbackText)
+                }
+                playParagraphSequenceAi(
+                    aiManager = aiManager,
+                    settings = settings,
+                    request = request,
+                    queue = queue,
+                    index = 0,
+                    accent = accent,
+                    speed = speed,
+                    gen = gen
+                )
+            }
+        }
+    }
+
+    private fun playParagraphSequenceAi(
+        aiManager: AiVoiceTtsManager,
+        settings: AppSettings,
+        request: ReplayRequest.Paragraph,
+        queue: List<Pair<String?, String>>,
+        index: Int,
+        accent: TtsAccent,
+        speed: Float,
+        gen: Long
+    ) {
+        if (gen != playbackGeneration) return
+        if (index >= queue.size) {
+            handleUtteranceCompleted(gen, completedParagraphId = request.paragraphId)
+            return
+        }
+        val (sentenceId, sentenceText) = queue[index]
+        aiSynthesisJob = managerScope.launch {
+            playSingleAiUtterance(
+                aiManager = aiManager,
+                settings = settings,
+                text = sentenceText,
+                accent = accent,
+                speed = speed,
+                paragraphId = request.paragraphId,
+                sentenceId = sentenceId,
+                gen = gen,
+                onSuccessComplete = {
+                    playParagraphSequenceAi(
+                        aiManager = aiManager,
+                        settings = settings,
+                        request = request,
+                        queue = queue,
+                        index = index + 1,
+                        accent = accent,
+                        speed = speed,
+                        gen = gen
+                    )
+                },
+                onFallbackToDevice = { reason ->
+                    fallbackNotice(reason)
+                    val remainingSentences = queue.drop(index).mapNotNull { (sId, text) ->
+                        sId?.let { id ->
+                            request.sentences.firstOrNull { it.id == id }
+                                ?: SentenceEntity(
+                                    id = id,
+                                    paragraphId = request.paragraphId,
+                                    orderIndex = index,
+                                    text = text
+                                )
+                        }
+                    }
+                    val fallbackRequest = ReplayRequest.Paragraph(
+                        paragraphId = request.paragraphId,
+                        sentences = remainingSentences,
+                        fallbackText = sentenceText,
+                        rateOverride = request.rateOverride,
+                        accentOverride = request.accentOverride
+                    )
+                    speakWithDeviceTts(fallbackRequest, gen)
+                }
+            )
+        }
+    }
+
+    private suspend fun playSingleAiUtterance(
+        aiManager: AiVoiceTtsManager,
+        settings: AppSettings,
+        text: String,
+        accent: TtsAccent,
+        speed: Float,
+        paragraphId: String?,
+        sentenceId: String?,
+        gen: Long,
+        onSuccessComplete: () -> Unit,
+        onFallbackToDevice: (String) -> Unit
+    ) {
+        if (gen != playbackGeneration) return
+        _state.update {
+            it.copy(
+                isSpeaking = true,
+                isSynthesizingAi = true,
+                activeParagraphId = paragraphId,
+                activeSentenceId = sentenceId,
+                activeVoiceSource = TtsVoiceSource.AI_GEMINI,
+                isShadowingPause = false,
+                errorMessage = null
+            )
+        }
+        val resolvedResult = aiManager.getOrSynthesizeAudio(
+            text = text,
+            accent = accent,
+            settingsOverride = settings
+        )
+        if (gen != playbackGeneration) return
+        val resolved = resolvedResult.getOrElse { err ->
+            _state.update { it.copy(isSynthesizingAi = false) }
+            onFallbackToDevice(
+                "Giọng AI chưa khả dụng (${err.message ?: "lỗi mạng/model"}) — đã chuyển sang giọng thiết bị."
+            )
+            return
+        }
+
+        _state.update {
+            it.copy(
+                isSpeaking = true,
+                isSynthesizingAi = false,
+                activeParagraphId = paragraphId,
+                activeSentenceId = sentenceId,
+                activeVoiceSource = if (resolved.fromCache) TtsVoiceSource.AI_CACHE else TtsVoiceSource.AI_GEMINI,
+                isShadowingPause = false,
+                errorMessage = null
+            )
+        }
+
+        aiManager.playAudioFile(
+            file = resolved.audioFile,
+            speed = speed,
+            onComplete = {
+                if (gen == playbackGeneration) {
+                    onSuccessComplete()
+                }
+            },
+            onError = { err ->
+                if (gen == playbackGeneration) {
+                    onFallbackToDevice(
+                        "Không phát được audio AI (${err.message ?: "lỗi player"}) — đã chuyển sang giọng thiết bị."
+                    )
+                }
+            }
+        )
+    }
+
+    private fun fallbackNotice(message: String) {
+        _state.update {
+            it.copy(
+                activeVoiceSource = TtsVoiceSource.DEVICE,
+                isSynthesizingAi = false,
+                voiceFallbackNotice = message
+            )
+        }
+    }
+
+    private fun speakWithDeviceTts(request: ReplayRequest, gen: Long) {
+        if (gen != playbackGeneration) return
+        when (request) {
+            is ReplayRequest.Text -> {
+                runWhenReady { engine ->
+                    if (gen != playbackGeneration) return@runWhenReady
+                    stopDeviceInternal(engine)
+                    val availability = applyPlaybackParams(engine, request.rateOverride, request.accentOverride)
+                    if (availability.status != TtsEnglishStatus.AVAILABLE) {
+                        reportMissingEnglishData(availability)
+                        return@runWhenReady
+                    }
+                    val uid = "txt_${UUID.randomUUID()}"
+                    synchronized(utteranceMeta) {
+                        utteranceMeta.clear()
+                        utteranceMeta[uid] = null to null
+                        activeBatchParagraphId = null
+                    }
+                    lastUtteranceId = uid
+                    engine.speak(request.text, TextToSpeech.QUEUE_FLUSH, null, uid)
+                }
+            }
+
+            is ReplayRequest.Sentence -> {
+                runWhenReady { engine ->
+                    if (gen != playbackGeneration) return@runWhenReady
+                    stopDeviceInternal(engine)
+                    val availability = applyPlaybackParams(engine, request.rateOverride, request.accentOverride)
+                    if (availability.status != TtsEnglishStatus.AVAILABLE) {
+                        reportMissingEnglishData(availability)
+                        return@runWhenReady
+                    }
+                    val uid = "sent_${UUID.randomUUID()}"
+                    synchronized(utteranceMeta) {
+                        utteranceMeta.clear()
+                        utteranceMeta[uid] = request.paragraphId to request.sentenceId
+                        activeBatchParagraphId = null
+                    }
+                    lastUtteranceId = uid
+                    engine.speak(request.text, TextToSpeech.QUEUE_FLUSH, null, uid)
+                }
+            }
+
+            is ReplayRequest.Paragraph -> {
+                if (request.sentences.isEmpty()) {
+                    runWhenReady { engine ->
+                        if (gen != playbackGeneration) return@runWhenReady
+                        stopDeviceInternal(engine)
+                        val availability = applyPlaybackParams(engine, request.rateOverride, request.accentOverride)
+                        if (availability.status != TtsEnglishStatus.AVAILABLE) {
+                            reportMissingEnglishData(availability)
+                            return@runWhenReady
+                        }
+                        val uid = "para_${UUID.randomUUID()}"
+                        synchronized(utteranceMeta) {
+                            utteranceMeta.clear()
+                            utteranceMeta[uid] = request.paragraphId to null
+                            activeBatchParagraphId = request.paragraphId
+                        }
+                        lastUtteranceId = uid
+                        engine.speak(request.fallbackText, TextToSpeech.QUEUE_FLUSH, null, uid)
+                    }
+                } else {
+                    runWhenReady { engine ->
+                        if (gen != playbackGeneration) return@runWhenReady
+                        stopDeviceInternal(engine)
+                        val availability = applyPlaybackParams(engine, request.rateOverride, request.accentOverride)
+                        if (availability.status != TtsEnglishStatus.AVAILABLE) {
+                            reportMissingEnglishData(availability)
+                            return@runWhenReady
+                        }
+                        synchronized(utteranceMeta) {
+                            utteranceMeta.clear()
+                            activeBatchParagraphId = request.paragraphId
+                        }
+                        var finalUid: String? = null
+                        request.sentences.forEachIndexed { index, sentence ->
+                            val uid = "para_${index}_${UUID.randomUUID()}"
+                            synchronized(utteranceMeta) {
+                                utteranceMeta[uid] = request.paragraphId to sentence.id
+                            }
+                            finalUid = uid
+                            val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                            engine.speak(sentence.text.trim(), queueMode, null, uid)
+                        }
+                        lastUtteranceId = finalUid
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cancelActivePlaybackInternals() {
+        playbackGeneration++
+        shadowingJob?.cancel()
+        shadowingJob = null
+        aiSynthesisJob?.cancel()
+        aiSynthesisJob = null
+        aiVoiceManager?.stopPlayback()
         synchronized(this) {
             pendingAction = null
             activeBatchParagraphId = null
         }
-        tts?.let { stopInternal(it) }
+        tts?.let { stopDeviceInternal(it) }
+    }
+
+    fun stop() {
+        cancelActivePlaybackInternals()
+        activeReplayRequest = null
+        currentIteration = 0
         _state.update {
             it.copy(
                 isSpeaking = false,
                 activeParagraphId = null,
-                activeSentenceId = null
+                activeSentenceId = null,
+                currentRepeatIteration = 0,
+                isShadowingPause = false,
+                isSynthesizingAi = false
             )
         }
     }
 
     fun consumeError() {
         _state.update { it.copy(errorMessage = null) }
+    }
+
+    fun consumeVoiceFallbackNotice() {
+        _state.update { it.copy(voiceFallbackNotice = null) }
     }
 
     fun shutdown() {
@@ -677,11 +1142,16 @@ class EnglishTtsManager(
     }
 
     private fun reportMissingEnglishData(availability: TtsEnglishAvailability) {
+        activeReplayRequest = null
+        currentIteration = 0
         _state.update {
             it.copy(
                 isSpeaking = false,
                 activeParagraphId = null,
                 activeSentenceId = null,
+                currentRepeatIteration = 0,
+                isShadowingPause = false,
+                isSynthesizingAi = false,
                 hasEnglishVoice = false,
                 englishAvailabilityLabel = availability.summaryLabel,
                 issueType = TtsIssueType.MISSING_ENGLISH_DATA,
@@ -690,7 +1160,7 @@ class EnglishTtsManager(
         }
     }
 
-    private fun stopInternal(engine: TextToSpeech) {
+    private fun stopDeviceInternal(engine: TextToSpeech) {
         synchronized(utteranceMeta) {
             utteranceMeta.clear()
             activeBatchParagraphId = null

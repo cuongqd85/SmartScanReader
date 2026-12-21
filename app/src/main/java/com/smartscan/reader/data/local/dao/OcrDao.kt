@@ -9,6 +9,16 @@ import com.smartscan.reader.data.local.entity.ParagraphEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
 import kotlinx.coroutines.flow.Flow
 
+data class ParagraphSearchRow(
+    val paragraphId: String,
+    val documentId: String,
+    val documentTitle: String,
+    val folderName: String,
+    val pageIndex: Int,
+    val text: String,
+    val translatedText: String?
+)
+
 @Dao
 interface OcrDao {
 
@@ -72,6 +82,24 @@ interface OcrDao {
 
     @Query("UPDATE pages SET ocrStatus = :status, ocrSource = :source WHERE id = :pageId")
     suspend fun updatePageOcrStatus(pageId: String, status: String, source: String)
+
+    @Query(
+        "SELECT p.id AS paragraphId, " +
+            "d.id AS documentId, " +
+            "d.title AS documentTitle, " +
+            "d.folderName AS folderName, " +
+            "pg.pageIndex AS pageIndex, " +
+            "p.text AS text, " +
+            "p.translatedText AS translatedText " +
+            "FROM paragraphs p " +
+            "INNER JOIN pages pg ON p.pageId = pg.id " +
+            "INNER JOIN documents d ON pg.documentId = d.id " +
+            "WHERE p.text LIKE '%' || :escapedQuery || '%' ESCAPE '\\' " +
+            "OR (p.translatedText IS NOT NULL AND p.translatedText LIKE '%' || :escapedQuery || '%' ESCAPE '\\') " +
+            "ORDER BY d.updatedAt DESC, pg.pageIndex ASC, p.orderIndex ASC " +
+            "LIMIT :limit"
+    )
+    suspend fun searchParagraphs(escapedQuery: String, limit: Int = 80): List<ParagraphSearchRow>
 
     @Transaction
     suspend fun replacePageOcrResults(

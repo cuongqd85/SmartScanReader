@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.BookmarkAdded
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.SlowMotionVideo
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
@@ -56,8 +57,11 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.smartscan.reader.domain.translate.VocabSuggestion
+import com.smartscan.reader.domain.tts.RepeatCount
+import com.smartscan.reader.domain.tts.ShadowingPause
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.TtsPlaybackState
+import com.smartscan.reader.domain.tts.TtsVoiceSource
 import com.smartscan.reader.ui.viewer.SentenceSheetUiState
 
 private data class SentenceWordToken(
@@ -97,6 +101,8 @@ fun SentenceActionSheet(
     onSpeakWord: (String) -> Unit,
     onStopTts: () -> Unit,
     onSelectAccent: (TtsAccent) -> Unit,
+    onSelectRepeatCount: (RepeatCount) -> Unit,
+    onSelectShadowingPause: (ShadowingPause) -> Unit,
     onSaveVocab: (word: String, meaning: String, ipa: String, contextSentence: String) -> Unit
 ) {
     val modalState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -233,6 +239,84 @@ fun SentenceActionSheet(
                         onClick = { onSelectAccent(accent) },
                         label = { Text(accent.shortLabel) }
                     )
+                }
+            }
+
+            // Chế độ luyện Shadowing / Lặp câu (A-B Repeat)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Repeat,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Lặp Shadowing:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    RepeatCount.entries.forEach { option ->
+                        FilterChip(
+                            selected = ttsState.shadowingRepeat == option,
+                            onClick = { onSelectRepeatCount(option) },
+                            label = { Text(option.label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                if (ttsState.shadowingRepeat != RepeatCount.ONCE) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Khoảng nghỉ đọc theo:",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        ShadowingPause.entries.forEach { pause ->
+                            FilterChip(
+                                selected = ttsState.shadowingPause == pause,
+                                onClick = { onSelectShadowingPause(pause) },
+                                label = { Text(pause.label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                }
+                val liveStatus = when {
+                    isSpeakingThisSentence && ttsState.isSynthesizingAi -> "Đang tổng hợp giọng AI..."
+                    isSpeakingThisSentence && ttsState.shadowingStatusLabel != null -> buildString {
+                        append(ttsState.shadowingStatusLabel)
+                        if (ttsState.activeVoiceSource != TtsVoiceSource.DEVICE) {
+                            append(" • ${ttsState.activeVoiceSource.label}")
+                        }
+                    }
+                    isSpeakingThisSentence && ttsState.activeVoiceSource != TtsVoiceSource.DEVICE ->
+                        "Đang phát • ${ttsState.activeVoiceSource.label}"
+                    else -> null
+                }
+                if (liveStatus != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = liveStatus,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
             }
 

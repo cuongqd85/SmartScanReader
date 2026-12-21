@@ -283,4 +283,64 @@ class GeminiClientTest {
         assertEquals("tỉ mỉ, kỹ lưỡng", lookup.meaning)
         assertTrue(lookup.usageNote.contains("chính xác"))
     }
+
+    @Test
+    fun synthesizeSpeechWrapsPcmToWavAndSupportsCustomEndpointAndErrorsWhenNoAudio() = runTest {
+        val pcmBytes = ByteArray(128) { it.toByte() }
+        val base64Pcm = java.util.Base64.getEncoder().encodeToString(pcmBytes)
+        val audioJson = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [{
+                    "inlineData": {
+                      "mimeType": "audio/L16;codec=pcm;rate=24000",
+                      "data": "$base64Pcm"
+                    }
+                  }]
+                }
+              }]
+            }
+        """.trimIndent()
+
+        var captured: Request? = null
+        val client = GeminiClient(
+            httpClient = mockClient(200, audioJson) { captured = it }
+        )
+
+        val audio = client.synthesizeSpeech(
+            apiKey = "TEST_KEY_AUDIO",
+            model = "models/gemini-2.5-flash-preview-tts",
+            text = "Shadowing helps you speak fluently.",
+            voiceName = "Kore",
+            customEndpoint = ""
+        ).getOrThrow()
+
+        assertTrue(com.smartscan.reader.domain.tts.WavEncoder.isWavFormat(audio.wavBytes))
+        assertEquals(44 + pcmBytes.size, audio.wavBytes.size)
+        assertEquals("TEST_KEY_AUDIO", captured?.header("x-goog-api-key"))
+        assertTrue(captured?.url?.encodedPath?.endsWith("/models/gemini-2.5-flash-preview-tts:generateContent") == true)
+
+        // Custom endpoint override
+        val customClient = GeminiClient(
+            httpClient = mockClient(200, audioJson) { captured = it }
+        )
+        customClient.synthesizeSpeech(
+            apiKey = "",
+            model = "ignored",
+            text = "Hello",
+            voiceName = "Puck",
+            customEndpoint = "https://proxy.example.com/v1/audio"
+        ).getOrThrow()
+        assertEquals("https://proxy.example.com/v1/audio", captured?.url?.toString())
+        assertNull(captured?.header("x-goog-api-key"))
+
+        // Model returning text only (no audio part) -> failure for graceful fallback
+        val textOnlyClient = GeminiClient(
+            httpClient = mockClient(200, """{"candidates":[{"content":{"parts":[{"text":"Not audio"}]}}]}""")
+        )
+        assertTrue(
+            textOnlyClient.synthesizeSpeech("KEY", "gemini-3-flash-preview", "Hello", "Kore").isFailure
+        )
+    }
 }

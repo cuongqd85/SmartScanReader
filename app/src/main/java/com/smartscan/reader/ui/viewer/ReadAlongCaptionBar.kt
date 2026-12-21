@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoMode
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
@@ -43,7 +44,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.smartscan.reader.data.repository.ParagraphWithSentences
 import com.smartscan.reader.domain.tts.ReadAlongController
+import com.smartscan.reader.domain.tts.RepeatCount
+import com.smartscan.reader.domain.tts.ShadowingPause
 import com.smartscan.reader.domain.tts.TtsPlaybackState
+import com.smartscan.reader.domain.tts.TtsVoiceSource
 
 @Composable
 fun ReadAlongCaptionBar(
@@ -62,6 +66,8 @@ fun ReadAlongCaptionBar(
     onToggleAutoNext: () -> Unit,
     onToggleTranslation: () -> Unit,
     onToggleSpeed: () -> Unit,
+    onSelectRepeatCount: (RepeatCount) -> Unit,
+    onSelectShadowingPause: (ShadowingPause) -> Unit,
     onOpenDetails: () -> Unit,
     onRequestTranslate: () -> Unit,
     modifier: Modifier = Modifier
@@ -148,12 +154,22 @@ fun ReadAlongCaptionBar(
                         },
                         shape = RoundedCornerShape(10.dp)
                     ) {
-                        Text(
-                            text = if (isPlayingCurrent) {
-                                "Đang đọc • Khổ ${activeParagraphIndex + 1}/${paragraphs.size}"
+                        val badgeText = buildString {
+                            if (ttsState.isSynthesizingAi && isPlayingCurrent) {
+                                append("Đang tạo giọng AI...")
+                            } else if (isPlayingCurrent && ttsState.shadowingStatusLabel != null) {
+                                append(ttsState.shadowingStatusLabel)
+                            } else if (isPlayingCurrent) {
+                                append("Đang đọc • Khổ ${activeParagraphIndex + 1}/${paragraphs.size}")
                             } else {
-                                "Khổ ${activeParagraphIndex + 1}/${paragraphs.size}"
-                            },
+                                append("Khổ ${activeParagraphIndex + 1}/${paragraphs.size}")
+                            }
+                            if (isPlayingCurrent && ttsState.activeVoiceSource != TtsVoiceSource.DEVICE) {
+                                append(" • ${ttsState.activeVoiceSource.label}")
+                            }
+                        }
+                        Text(
+                            text = badgeText,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = if (isPlayingCurrent) {
@@ -335,6 +351,49 @@ fun ReadAlongCaptionBar(
                             )
                         }
                     )
+                }
+
+                // Thanh luyện Shadowing / Lặp câu (A-B Repeat)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Repeat,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "Lặp:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    RepeatCount.entries.forEach { option ->
+                        FilterChip(
+                            selected = ttsState.shadowingRepeat == option,
+                            onClick = { onSelectRepeatCount(option) },
+                            label = { Text(option.label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                    if (ttsState.shadowingRepeat != RepeatCount.ONCE) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Nghỉ:",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        ShadowingPause.entries.forEach { pause ->
+                            FilterChip(
+                                selected = ttsState.shadowingPause == pause,
+                                onClick = { onSelectShadowingPause(pause) },
+                                label = { Text(pause.label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
                 }
             }
         }
