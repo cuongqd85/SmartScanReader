@@ -21,6 +21,9 @@ interface DocumentDao {
     @Query("SELECT * FROM documents WHERE id = :documentId")
     suspend fun getDocumentById(documentId: String): DocumentEntity?
 
+    @Query("SELECT COUNT(*) FROM documents")
+    suspend fun count(): Int
+
     @Query("SELECT DISTINCT folderName FROM documents WHERE folderName != '' ORDER BY folderName ASC")
     fun observeFolders(): Flow<List<String>>
 

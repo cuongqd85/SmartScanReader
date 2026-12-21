@@ -119,7 +119,9 @@ data class AppSettings(
     val cloudUploadQueue: List<CloudUploadTask> = emptyList(),
     val autoCheckUpdates: Boolean = true,
     val lastUpdateCheckMs: Long = 0L,
-    val skippedUpdateVersion: String = ""
+    val skippedUpdateVersion: String = "",
+    val englishStudyAddonEnabled: Boolean = false,
+    val hasCompletedOnboarding: Boolean = false
 ) {
     fun cloudAccountFor(provider: CloudProviderType): CloudAccountConfig {
         return cloudAccounts.firstOrNull { it.provider == provider }
@@ -271,7 +273,9 @@ class SettingsDataStore(
                 cloudUploadQueue = parsedCloudQueue,
                 autoCheckUpdates = prefs[KEY_AUTO_CHECK_UPDATES] ?: true,
                 lastUpdateCheckMs = prefs[KEY_LAST_UPDATE_CHECK_MS] ?: 0L,
-                skippedUpdateVersion = prefs[KEY_SKIPPED_UPDATE_VERSION].orEmpty().trim()
+                skippedUpdateVersion = prefs[KEY_SKIPPED_UPDATE_VERSION].orEmpty().trim(),
+                englishStudyAddonEnabled = prefs[KEY_ENGLISH_STUDY_ADDON_ENABLED] ?: false,
+                hasCompletedOnboarding = prefs[KEY_HAS_COMPLETED_ONBOARDING] ?: false
             )
         }
 
@@ -649,6 +653,19 @@ class SettingsDataStore(
         }
     }
 
+    suspend fun completeOnboarding(enableEnglishAddon: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_HAS_COMPLETED_ONBOARDING] = true
+            prefs[KEY_ENGLISH_STUDY_ADDON_ENABLED] = enableEnglishAddon
+        }
+    }
+
+    suspend fun setEnglishStudyAddonEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_ENGLISH_STUDY_ADDON_ENABLED] = enabled
+        }
+    }
+
     suspend fun setReaderFontSizeSp(sizeSp: Float) {
         dataStore.edit { prefs ->
             prefs[KEY_READER_FONT_SIZE_SP] = sizeSp.coerceIn(
@@ -709,6 +726,8 @@ class SettingsDataStore(
         private val KEY_AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         private val KEY_LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
         private val KEY_SKIPPED_UPDATE_VERSION = stringPreferencesKey("skipped_update_version")
+        private val KEY_ENGLISH_STUDY_ADDON_ENABLED = booleanPreferencesKey("english_study_addon_enabled")
+        private val KEY_HAS_COMPLETED_ONBOARDING = booleanPreferencesKey("has_completed_onboarding")
 
         fun sanitizeModelName(raw: String?): String {
             val cleaned = raw?.trim()?.removePrefix("models/")?.trim().orEmpty()

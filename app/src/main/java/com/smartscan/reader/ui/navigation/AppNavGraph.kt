@@ -11,8 +11,8 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.LibraryBooks
+import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -42,15 +42,19 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.smartscan.reader.AppContainer
 import com.smartscan.reader.BuildConfig
+import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.domain.cloud.CloudUploadEvent
+import com.smartscan.reader.domain.onboarding.OnboardingDecision
+import com.smartscan.reader.domain.onboarding.OnboardingResolver
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.share.IncomingSharePayload
 import com.smartscan.reader.domain.update.AppUpdateInfo
 import com.smartscan.reader.domain.update.UpdateCheckResult
 import com.smartscan.reader.domain.update.UpdateDownloadState
 import com.smartscan.reader.ui.common.BusyProgressDialog
+import com.smartscan.reader.ui.common.OnboardingModeDialog
 import com.smartscan.reader.ui.common.PostScanSaveDraft
 import com.smartscan.reader.ui.common.PostScanSaveSheet
 import com.smartscan.reader.ui.common.PreparedPdfExport
@@ -74,11 +78,18 @@ private data class TopLevelDestination(
     val icon: ImageVector
 )
 
-private val topLevelDestinations = listOf(
+private val scanOnlyDestinations = listOf(
     TopLevelDestination(Routes.LIBRARY, "Thư viện", Icons.AutoMirrored.Rounded.LibraryBooks),
-    TopLevelDestination(Routes.VOCAB, "Từ vựng", Icons.Rounded.Style),
     TopLevelDestination(Routes.SETTINGS, "Cài đặt", Icons.Rounded.Settings)
 )
+
+private val fullStudyDestinations = listOf(
+    TopLevelDestination(Routes.LIBRARY, "Thư viện", Icons.AutoMirrored.Rounded.LibraryBooks),
+    TopLevelDestination(Routes.VOCAB, "Học TA", Icons.Rounded.School),
+    TopLevelDestination(Routes.SETTINGS, "Cài đặt", Icons.Rounded.Settings)
+)
+
+private val allTopLevelRoutes = setOf(Routes.LIBRARY, Routes.VOCAB, Routes.SETTINGS)
 
 @Composable
 fun AppNavGraph(
@@ -92,16 +103,21 @@ fun AppNavGraph(
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
-    val showBottomBar = topLevelDestinations.any { dest ->
-        currentDestination?.hierarchy?.any { it.route == dest.route } == true
-    }
+    val showBottomBar = currentDestination?.hierarchy?.any { it.route in allTopLevelRoutes } == true
 
     val scope = rememberCoroutineScope()
     val globalSnackbarHostState = remember { SnackbarHostState() }
     val allDocuments by container.documentRepository.observeAllDocuments()
         .collectAsStateWithLifecycle(initialValue = emptyList())
-    val appSettings by container.settingsDataStore.settingsFlow
-        .collectAsStateWithLifecycle(initialValue = com.smartscan.reader.data.local.AppSettings())
+    val appSettingsState by container.settingsDataStore.settingsFlow
+        .collectAsStateWithLifecycle(initialValue = null)
+    val appSettings = appSettingsState ?: AppSettings()
+    val visibleDestinations = if (appSettings.englishStudyAddonEnabled) {
+        fullStudyDestinations
+    } else {
+        scanOnlyDestinations
+    }
+    var showOnboardingDialog by remember { mutableStateOf(false) }
     var autoUpdateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var autoDownloadState by remember { mutableStateOf<UpdateDownloadState>(UpdateDownloadState.Idle) }
     var autoDownloadJob by remember { mutableStateOf<Job?>(null) }
@@ -212,6 +228,45 @@ fun AppNavGraph(
         }
     }
 
+    // Tự nhận diện người dùng nâng cấp từ v1.0–v1.8 để không mất tab Học Tiếng Anh;
+    // chỉ hiện hộp thoại chọn chế độ lần đầu cho người cài mới chưa có dữ liệu.
+    LaunchedEffect(Unit) {
+        val settings = container.settingsDataStore.getSettings()
+        if (!settings.hasCompletedOnboarding) {
+            val vocabCount = container.vocabRepository.count()
+            val documentCount = container.documentRepository.getDocumentCount()
+            when (
+                val decision = OnboardingResolver.resolve(
+                    hasCompletedOnboarding = settings.hasCompletedOnboarding,
+                    vocabCount = vocabCount,
+                    documentCount = documentCount
+                )
+            ) {
+                OnboardingDecision.AlreadyCompleted -> Unit
+                is OnboardingDecision.AutoCompleteExistingUser -> {
+                    container.settingsDataStore.completeOnboarding(decision.enableEnglishAddon)
+                }
+                OnboardingDecision.ShowOnboardingDialog -> {
+                    showOnboardingDialog = true
+                }
+            }
+        }
+    }
+
+    // Nếu tắt công tắc Học Tiếng Anh khi đang đứng ở route VOCAB, điều hướng an toàn về Thư viện.
+    LaunchedEffect(appSettingsState?.englishStudyAddonEnabled, currentDestination?.route) {
+        val loaded = appSettingsState ?: return@LaunchedEffect
+        if (!loaded.englishStudyAddonEnabled && currentDestination?.route == Routes.VOCAB) {
+            navController.navigate(Routes.LIBRARY) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = false
+                }
+                launchSingleTop = true
+                restoreState = false
+            }
+        }
+    }
+
     // Kiểm tra cập nhật tự động nhẹ nhàng khi mở app (giãn cách tối thiểu 12 giờ)
     LaunchedEffect(Unit) {
         val settings = container.settingsDataStore.getSettings()
@@ -239,7 +294,7 @@ fun AppNavGraph(
         bottomBar = {
             if (showBottomBar) {
                 NavigationBar {
-                    topLevelDestinations.forEach { destination ->
+                    visibleDestinations.forEach { destination ->
                         val selected = currentDestination?.hierarchy?.any {
                             it.route == destination.route
                         } == true
@@ -607,6 +662,17 @@ fun AppNavGraph(
 
     shareBusyMessage?.let { msg ->
         BusyProgressDialog(message = msg)
+    }
+
+    if (showOnboardingDialog && sharePayload == null && sharePostScanDraft == null) {
+        OnboardingModeDialog(
+            onSelectMode = { enableEnglishAddon ->
+                showOnboardingDialog = false
+                scope.launch {
+                    container.settingsDataStore.completeOnboarding(enableEnglishAddon)
+                }
+            }
+        )
     }
 
     autoUpdateInfo?.let { info ->

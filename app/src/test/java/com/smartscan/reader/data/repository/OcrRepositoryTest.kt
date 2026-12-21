@@ -47,6 +47,7 @@ class OcrRepositoryTest {
             docs.map { it.firstOrNull { d -> d.id == documentId } }
         override suspend fun getDocumentById(documentId: String): DocumentEntity? =
             docs.value.firstOrNull { it.id == documentId }
+        override suspend fun count(): Int = docs.value.size
         override fun observeFolders(): Flow<List<String>> = docs.map { emptyList() }
         override suspend fun upsertDocument(document: DocumentEntity) {
             docs.value = docs.value.filterNot { it.id == document.id } + document

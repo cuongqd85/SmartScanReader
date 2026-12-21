@@ -46,6 +46,10 @@ class DocumentRepository(
         documentDao.getDocumentById(documentId)
     }
 
+    suspend fun getDocumentCount(): Int = withContext(ioDispatcher) {
+        documentDao.count()
+    }
+
     suspend fun getPages(documentId: String): List<PageEntity> = withContext(ioDispatcher) {
         documentDao.getPagesByDocument(documentId)
     }

@@ -88,6 +88,7 @@ fun ReaderPane(
     defaultOcrMode: OcrMode,
     hasGeminiApiKey: Boolean,
     isOcrBusy: Boolean,
+    englishStudyAddonEnabled: Boolean = true,
     ttsState: TtsPlaybackState,
     learningState: ReaderLearningState,
     detectedLanguage: DocumentLanguage = DocumentLanguage.UNKNOWN,
@@ -298,18 +299,20 @@ fun ReaderPane(
                     }
                 }
 
-                FilterChip(
-                    selected = ttsState.shadowingRepeat != RepeatCount.ONCE,
-                    onClick = onCycleShadowingRepeat,
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Repeat,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    },
-                    label = { Text("Lặp ${ttsState.shadowingRepeat.label}") }
-                )
+                if (englishStudyAddonEnabled) {
+                    FilterChip(
+                        selected = ttsState.shadowingRepeat != RepeatCount.ONCE,
+                        onClick = onCycleShadowingRepeat,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Repeat,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        label = { Text("Lặp ${ttsState.shadowingRepeat.label}") }
+                    )
+                }
 
                 FilterChip(
                     selected = isSepia,
@@ -418,28 +421,30 @@ fun ReaderPane(
         }
 
         // Thanh trạng thái lặp Shadowing khi đang đọc khổ trong Reader
-        ttsState.shadowingStatusLabel?.takeIf { ttsState.isSpeaking }?.let { statusLabel ->
-            Surface(
-                color = MaterialTheme.colorScheme.tertiaryContainer,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 5.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+        if (englishStudyAddonEnabled) {
+            ttsState.shadowingStatusLabel?.takeIf { ttsState.isSpeaking }?.let { statusLabel ->
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "Shadowing: $statusLabel",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer
-                    )
-                    Text(
-                        text = "Nghỉ ${ttsState.shadowingPause.label}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Shadowing: $statusLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Text(
+                            text = "Nghỉ ${ttsState.shadowingPause.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                    }
                 }
             }
         }
@@ -469,6 +474,7 @@ fun ReaderPane(
                         selectedMode = selectedModeForRun,
                         hasGeminiApiKey = hasGeminiApiKey,
                         isOcrBusy = isOcrBusy,
+                        englishStudyAddonEnabled = englishStudyAddonEnabled,
                         onModeChange = { selectedModeForRun = it },
                         onRunPageOcr = { onRunPageOcr(selectedModeForRun) },
                         onRunAllPagesOcr = { onRunAllPagesOcr(selectedModeForRun) }
@@ -512,10 +518,10 @@ fun ReaderPane(
                                     )
                                 }
                                 Text(
-                                    text = if (isVietnameseDoc) {
-                                        "Hồ sơ Tiếng Việt • Chạm khổ để copy"
-                                    } else {
-                                        "Chạm câu để dịch, nghe & học từ"
+                                    text = when {
+                                        isVietnameseDoc -> "Hồ sơ Tiếng Việt • Chạm khổ để copy"
+                                        !englishStudyAddonEnabled -> "Chạm câu để dịch nhanh hoặc copy"
+                                        else -> "Chạm câu để dịch, nghe & học từ"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -606,6 +612,7 @@ private fun ReaderEmptyState(
     selectedMode: OcrMode,
     hasGeminiApiKey: Boolean,
     isOcrBusy: Boolean,
+    englishStudyAddonEnabled: Boolean = true,
     onModeChange: (OcrMode) -> Unit,
     onRunPageOcr: () -> Unit,
     onRunAllPagesOcr: () -> Unit
@@ -644,7 +651,11 @@ private fun ReaderEmptyState(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Chạy OCR để đọc mượt dạng sách, dịch song ngữ từng câu/khổ, nghe phát âm TTS và lưu từ vựng.",
+                    text = if (englishStudyAddonEnabled) {
+                        "Chạy OCR để đọc mượt dạng sách, dịch song ngữ từng câu/khổ, nghe phát âm TTS và lưu từ vựng."
+                    } else {
+                        "Chạy OCR để đọc văn bản sạch, copy từng câu/khổ, tóm tắt AI, dịch nhanh và xuất Searchable PDF."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center

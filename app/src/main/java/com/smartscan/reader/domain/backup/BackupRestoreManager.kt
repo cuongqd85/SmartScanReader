@@ -142,7 +142,9 @@ data class SettingsBackup(
     val safDefaultFolderLabel: String = "",
     val aiProviders: List<AiProviderBackupItem> = emptyList(),
     val aiTaskRouting: AiTaskRoutingBackup? = null,
-    val cloudDestinations: List<CloudDestinationBackupItem> = emptyList()
+    val cloudDestinations: List<CloudDestinationBackupItem> = emptyList(),
+    /** Tùy chọn Add-on Học Tiếng Anh (nullable để tương thích ngược v1 & v2 cũ không có trường này). */
+    val englishStudyAddonEnabled: Boolean? = null
 )
 
 data class BackupSummary(
@@ -561,7 +563,8 @@ class BackupRestoreManager(
                     audioProviderId = aiTaskRouting.audioProviderId,
                     autoFallbackEnabled = aiTaskRouting.autoFallbackEnabled
                 ),
-                cloudDestinations = mappedCloudDestinations
+                cloudDestinations = mappedCloudDestinations,
+                englishStudyAddonEnabled = englishStudyAddonEnabled
             )
         }
 
@@ -596,6 +599,9 @@ class BackupRestoreManager(
             dataStore.setPromptSaveDestinationAfterScan(backup.promptSaveDestinationAfterScan)
             if (backup.safDefaultTreeUri.isNotBlank() || backup.safDefaultFolderLabel.isNotBlank()) {
                 dataStore.setSafDefaultFolder(backup.safDefaultTreeUri, backup.safDefaultFolderLabel)
+            }
+            backup.englishStudyAddonEnabled?.let { enabled ->
+                dataStore.setEnglishStudyAddonEnabled(enabled)
             }
 
             var restoredAnySecret = false

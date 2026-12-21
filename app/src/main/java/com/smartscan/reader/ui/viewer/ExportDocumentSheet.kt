@@ -58,6 +58,7 @@ import com.smartscan.reader.domain.scanner.PdfQualityPreset
 fun ExportDocumentSheet(
     documentTitle: String,
     hasAnyOcr: Boolean,
+    englishStudyAddonEnabled: Boolean = true,
     defaultQualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD,
     safDefaultFolderLabel: String = "",
     hasSafDefaultFolder: Boolean = false,
@@ -210,7 +211,11 @@ fun ExportDocumentSheet(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Lưu ý: Tài liệu chưa có kết quả OCR. Hãy chạy OCR để mở khóa Searchable PDF, PDF Song ngữ và File Text (.txt).",
+                        text = if (englishStudyAddonEnabled) {
+                            "Lưu ý: Tài liệu chưa có kết quả OCR. Hãy chạy OCR để mở khóa Searchable PDF, PDF Song ngữ và File Text (.txt)."
+                        } else {
+                            "Lưu ý: Tài liệu chưa có kết quả OCR. Hãy chạy OCR để mở khóa Searchable PDF và File Text (.txt)."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -218,7 +223,10 @@ fun ExportDocumentSheet(
                 }
             }
 
-            ExportFormat.entries.forEach { format ->
+            val availableFormats = remember(englishStudyAddonEnabled) {
+                ExportFormat.entries.filter { englishStudyAddonEnabled || it != ExportFormat.BILINGUAL_PDF }
+            }
+            availableFormats.forEach { format ->
                 val enabled = !format.requiresOcr || hasAnyOcr
                 ExportOptionCard(
                     icon = when (format) {

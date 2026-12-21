@@ -178,6 +178,16 @@ class DocumentDetailViewModel(
                 ttsManager.setSpeechRate(settings.ttsSpeed)
                 ttsManager.setAccent(settings.ttsAccent)
                 ttsManager.setPreferredEngine(settings.preferredTtsEngine, forceReinit = true)
+                if (!settings.englishStudyAddonEnabled) {
+                    if (overlayInteractionMode.value == OverlayInteractionMode.READ_ALONG) {
+                        overlayInteractionMode.value = OverlayInteractionMode.DETAILS
+                        readAlongManuallyStopped = true
+                        ttsManager.stop()
+                    }
+                    if (ttsManager.state.value.shadowingRepeat != RepeatCount.ONCE) {
+                        ttsManager.setShadowingRepeat(RepeatCount.ONCE)
+                    }
+                }
             }
         }
         viewModelScope.launch {
@@ -344,6 +354,9 @@ class DocumentDetailViewModel(
     }
 
     fun setOverlayInteractionMode(mode: OverlayInteractionMode) {
+        if (mode == OverlayInteractionMode.READ_ALONG && !uiState.value.settings.englishStudyAddonEnabled) {
+            return
+        }
         overlayInteractionMode.value = mode
         if (mode == OverlayInteractionMode.READ_ALONG) {
             overlayParagraphId.value = null

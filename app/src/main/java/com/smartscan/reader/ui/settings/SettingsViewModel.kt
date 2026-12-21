@@ -542,6 +542,21 @@ class SettingsViewModel(
         }
     }
 
+    fun setEnglishStudyAddonEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setEnglishStudyAddonEnabled(enabled)
+            _uiState.update {
+                it.copy(
+                    statusMessage = if (enabled) {
+                        "Đã bật Tiện ích Học Tiếng Anh — tab Học TA đã xuất hiện!"
+                    } else {
+                        "Đã tắt Tiện ích Học Tiếng Anh — giao diện tối giản 2 tab."
+                    }
+                )
+            }
+        }
+    }
+
     fun exportBackup(outputStreamProvider: () -> OutputStream?, includeApiKey: Boolean) {
         val manager = backupRestoreManager ?: return
         val current = _uiState.value.backupStatus

@@ -652,6 +652,7 @@ fun DocumentDetailScreen(
                             defaultOcrMode = state.settings.defaultOcrMode,
                             hasGeminiApiKey = state.settings.hasAnyVisionAiProvider,
                             isOcrBusy = state.ocrProgress != null || state.busyMessage != null,
+                            englishStudyAddonEnabled = state.settings.englishStudyAddonEnabled,
                             ttsState = state.ttsState,
                             learningState = state.learningState,
                             detectedLanguage = state.detectedLanguage,
@@ -917,13 +918,19 @@ fun DocumentDetailScreen(
                             }
                         }
 
-                        val activeOverlayMode = state.overlayInteractionMode
-                        val isReadAlongOverlay = state.overlayEnabled &&
+                        val englishStudyEnabled = state.settings.englishStudyAddonEnabled
+                        val activeOverlayMode = if (englishStudyEnabled) {
+                            state.overlayInteractionMode
+                        } else {
+                            OverlayInteractionMode.DETAILS
+                        }
+                        val isReadAlongOverlay = englishStudyEnabled &&
+                            state.overlayEnabled &&
                             currentHasValidBbox &&
                             activeOverlayMode == OverlayInteractionMode.READ_ALONG
 
-                        // Thanh chuyển chế độ tương tác Chi tiết | Nghe trực tiếp khi bật Overlay
-                        if (state.overlayEnabled && currentHasValidBbox) {
+                        // Thanh chuyển chế độ tương tác Chi tiết | Nghe trực tiếp khi bật Overlay (chỉ khi bật Add-on Học Tiếng Anh)
+                        if (englishStudyEnabled && state.overlayEnabled && currentHasValidBbox) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1012,7 +1019,11 @@ fun DocumentDetailScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "Chạm vào khung chữ để dịch, copy & phân tích",
+                                    text = if (englishStudyEnabled) {
+                                        "Chạm vào khung chữ để dịch, copy & phân tích"
+                                    } else {
+                                        "Chạm vào khung chữ để xem, copy & dịch nhanh"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
@@ -1281,6 +1292,7 @@ fun DocumentDetailScreen(
             item = target,
             isTranslating = state.learningState.translatingParagraphIds.contains(target.paragraph.id),
             ttsState = state.ttsState,
+            englishStudyAddonEnabled = state.settings.englishStudyAddonEnabled,
             onDismiss = { viewModel.dismissOverlaySheet() },
             onTranslateParagraph = { forceRefresh ->
                 viewModel.translateParagraph(
@@ -1311,6 +1323,7 @@ fun DocumentDetailScreen(
             ttsState = state.ttsState,
             savedWordsLower = state.learningState.savedWordsLower,
             hasGeminiApiKey = state.settings.hasAnyTextAiProvider,
+            englishStudyAddonEnabled = state.settings.englishStudyAddonEnabled,
             onDismiss = { viewModel.dismissSentenceSheet() },
             onCopyOriginal = { text ->
                 copyPlainText(context, "Câu tiếng Anh", text)
@@ -1383,6 +1396,7 @@ fun DocumentDetailScreen(
         ExportDocumentSheet(
             documentTitle = state.document!!.title,
             hasAnyOcr = hasAnyOcr,
+            englishStudyAddonEnabled = state.settings.englishStudyAddonEnabled,
             defaultQualityPreset = state.settings.pdfQualityPreset,
             safDefaultFolderLabel = state.settings.safDefaultFolderLabel,
             hasSafDefaultFolder = state.settings.safDefaultTreeUri.isNotBlank(),

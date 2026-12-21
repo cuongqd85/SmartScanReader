@@ -525,6 +525,83 @@ class BackupRestoreManagerTest {
         assertEquals(AppIconOption.DEFAULT_MRC_STUDY.name, applied?.appIconOption)
         assertEquals(true, applied?.autoEnhanceTextOnImport)
         assertEquals(true, applied?.namingStripAccents)
+        assertNull(applied?.englishStudyAddonEnabled)
         assertTrue(applied?.aiProviders?.isEmpty() == true)
+    }
+
+    @Test
+    fun schemaV2RoundTripsEnglishStudyAddonFlagAndIsBackwardCompatibleWithOlderV2() = runTest {
+        val vocab = FakeVocabDao()
+        val cache = FakeTranslationDao()
+
+        // 1. Round-trip khi bật Add-on (true)
+        val enabledExporter = BackupRestoreManager(
+            vocabDao = vocab,
+            translationDao = cache,
+            settingsProvider = {
+                AppSettings(
+                    englishStudyAddonEnabled = true,
+                    hasCompletedOnboarding = true
+                )
+            },
+            settingsApplier = { _, _ -> false }
+        )
+        val enabledOut = ByteArrayOutputStream()
+        enabledExporter.exportToStream(enabledOut).getOrThrow()
+
+        var restoredBackup: SettingsBackup? = null
+        val restorer = BackupRestoreManager(
+            vocabDao = FakeVocabDao(),
+            translationDao = FakeTranslationDao(),
+            settingsProvider = { AppSettings(englishStudyAddonEnabled = false) },
+            settingsApplier = { backup, _ ->
+                restoredBackup = backup
+                false
+            }
+        )
+        val enabledSummary = restorer.restoreFromStream(ByteArrayInputStream(enabledOut.toByteArray())).getOrThrow()
+        assertEquals(2, enabledSummary.sourceSchemaVersion)
+        assertEquals(true, restoredBackup?.englishStudyAddonEnabled)
+
+        // 2. Round-trip khi tắt Add-on (false)
+        val disabledExporter = BackupRestoreManager(
+            vocabDao = vocab,
+            translationDao = cache,
+            settingsProvider = {
+                AppSettings(
+                    englishStudyAddonEnabled = false,
+                    hasCompletedOnboarding = true
+                )
+            },
+            settingsApplier = { _, _ -> false }
+        )
+        val disabledOut = ByteArrayOutputStream()
+        disabledExporter.exportToStream(disabledOut).getOrThrow()
+        restorer.restoreFromStream(ByteArrayInputStream(disabledOut.toByteArray())).getOrThrow()
+        assertEquals(false, restoredBackup?.englishStudyAddonEnabled)
+
+        // 3. Tương thích ngược file backup Schema v2 cũ KHÔNG có trường englishStudyAddonEnabled
+        val legacyV2Out = ByteArrayOutputStream()
+        ZipOutputStream(legacyV2Out).use { zos ->
+            zos.putNextEntry(ZipEntry(BackupRestoreManager.ENTRY_MANIFEST))
+            zos.write(
+                """{"version":2,"author":"Nguyen Hoang Cuong","appVersionName":"1.8.0","appVersionCode":13,"exportedAt":9999,"vocabCount":0,"translationCacheCount":0}"""
+                    .toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry(BackupRestoreManager.ENTRY_SETTINGS))
+            zos.write(
+                """{"geminiModel":"gemini-3-flash-preview","themeMode":"LIGHT","appIconOption":"DEFAULT_MRC_STUDY","autoEnhanceTextOnImport":true,"pdfQualityPreset":"STANDARD"}"""
+                    .toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+        }
+        val legacyV2Summary = restorer.restoreFromStream(ByteArrayInputStream(legacyV2Out.toByteArray())).getOrThrow()
+        assertEquals(2, legacyV2Summary.sourceSchemaVersion)
+        assertTrue(legacyV2Summary.settingsRestored)
+        assertNull(
+            "Older v2 backup missing englishStudyAddonEnabled must decode as null so current preference is preserved",
+            restoredBackup?.englishStudyAddonEnabled
+        )
     }
 }

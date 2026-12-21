@@ -89,6 +89,7 @@ fun SentenceActionSheet(
     ttsState: TtsPlaybackState,
     savedWordsLower: Set<String>,
     hasGeminiApiKey: Boolean,
+    englishStudyAddonEnabled: Boolean = true,
     onDismiss: () -> Unit,
     onCopyOriginal: (String) -> Unit,
     onCopyTranslation: (String) -> Unit,
@@ -131,11 +132,15 @@ fun SentenceActionSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Học & Dịch câu",
+                        text = if (englishStudyAddonEnabled) "Học & Dịch câu" else "Dịch nhanh & Copy câu",
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = "Chạm vào bất kỳ từ tiếng Anh nào để tra nghĩa nhanh",
+                        text = if (englishStudyAddonEnabled) {
+                            "Chạm vào bất kỳ từ tiếng Anh nào để tra nghĩa nhanh"
+                        } else {
+                            "Xem bản dịch theo ngữ cảnh hoặc sao chép nhanh"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -242,35 +247,9 @@ fun SentenceActionSheet(
                 }
             }
 
-            // Chế độ luyện Shadowing / Lặp câu (A-B Repeat)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Repeat,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = "Lặp Shadowing:",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    RepeatCount.entries.forEach { option ->
-                        FilterChip(
-                            selected = ttsState.shadowingRepeat == option,
-                            onClick = { onSelectRepeatCount(option) },
-                            label = { Text(option.label, style = MaterialTheme.typography.labelSmall) }
-                        )
-                    }
-                }
-                if (ttsState.shadowingRepeat != RepeatCount.ONCE) {
+            // Chế độ luyện Shadowing / Lặp câu (A-B Repeat) — chỉ hiển thị khi bật Add-on Học Tiếng Anh
+            if (englishStudyAddonEnabled) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -278,44 +257,72 @@ fun SentenceActionSheet(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Repeat,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
                         Text(
-                            text = "Khoảng nghỉ đọc theo:",
+                            text = "Lặp Shadowing:",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        ShadowingPause.entries.forEach { pause ->
+                        RepeatCount.entries.forEach { option ->
                             FilterChip(
-                                selected = ttsState.shadowingPause == pause,
-                                onClick = { onSelectShadowingPause(pause) },
-                                label = { Text(pause.label, style = MaterialTheme.typography.labelSmall) }
+                                selected = ttsState.shadowingRepeat == option,
+                                onClick = { onSelectRepeatCount(option) },
+                                label = { Text(option.label, style = MaterialTheme.typography.labelSmall) }
                             )
                         }
                     }
-                }
-                val liveStatus = when {
-                    isSpeakingThisSentence && ttsState.isSynthesizingAi -> "Đang tổng hợp giọng AI..."
-                    isSpeakingThisSentence && ttsState.shadowingStatusLabel != null -> buildString {
-                        append(ttsState.shadowingStatusLabel)
-                        if (ttsState.activeVoiceSource != TtsVoiceSource.DEVICE) {
-                            append(" • ${ttsState.activeVoiceSource.label}")
+                    if (ttsState.shadowingRepeat != RepeatCount.ONCE) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Khoảng nghỉ đọc theo:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            ShadowingPause.entries.forEach { pause ->
+                                FilterChip(
+                                    selected = ttsState.shadowingPause == pause,
+                                    onClick = { onSelectShadowingPause(pause) },
+                                    label = { Text(pause.label, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
                         }
                     }
-                    isSpeakingThisSentence && ttsState.activeVoiceSource != TtsVoiceSource.DEVICE ->
-                        "Đang phát • ${ttsState.activeVoiceSource.label}"
-                    else -> null
-                }
-                if (liveStatus != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text(
-                            text = liveStatus,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
+                    val liveStatus = when {
+                        isSpeakingThisSentence && ttsState.isSynthesizingAi -> "Đang tổng hợp giọng AI..."
+                        isSpeakingThisSentence && ttsState.shadowingStatusLabel != null -> buildString {
+                            append(ttsState.shadowingStatusLabel)
+                            if (ttsState.activeVoiceSource != TtsVoiceSource.DEVICE) {
+                                append(" • ${ttsState.activeVoiceSource.label}")
+                            }
+                        }
+                        isSpeakingThisSentence && ttsState.activeVoiceSource != TtsVoiceSource.DEVICE ->
+                            "Đang phát • ${ttsState.activeVoiceSource.label}"
+                        else -> null
+                    }
+                    if (liveStatus != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = liveStatus,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -330,6 +337,7 @@ fun SentenceActionSheet(
                     isSaved = savedWordsLower.contains(
                         (sheetState.wordLookup?.word ?: sheetState.selectedWord).trim().lowercase()
                     ),
+                    showSaveButton = englishStudyAddonEnabled,
                     onSpeak = { word -> onSpeakWord(word) },
                     onSave = { word, meaning, ipa ->
                         onSaveVocab(word, meaning, ipa, sheetState.sentence.text)
@@ -470,124 +478,127 @@ fun SentenceActionSheet(
                 }
             }
 
-            // Phân tích ngữ pháp & từ vựng (AI)
-            if (sheetState.explanation == null) {
-                Button(
-                    onClick = onExplainSentence,
-                    enabled = !sheetState.isExplaining,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (sheetState.isExplaining) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Đang phân tích ngữ pháp & từ vựng...")
-                    } else {
-                        Icon(
-                            Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Phân tích ngữ pháp & từ vựng")
-                    }
-                }
-
-                if (!hasGeminiApiKey && sheetState.explainError == null) {
-                    Text(
-                        text = "Tính năng phân tích sâu dùng AI API Key (Gemini, OpenRouter, OpenAI, Claude, Groq... trong Cài đặt).",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                sheetState.explainError?.let { err ->
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        shape = RoundedCornerShape(10.dp),
+            // Phân tích ngữ pháp & từ vựng (AI) — chỉ hiển thị khi bật Add-on Học Tiếng Anh
+            if (englishStudyAddonEnabled) {
+                if (sheetState.explanation == null) {
+                    Button(
+                        onClick = onExplainSentence,
+                        enabled = !sheetState.isExplaining,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(12.dp)
-                        )
-                    }
-                }
-            } else {
-                val explanation = sheetState.explanation
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
+                        if (sheetState.isExplaining) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Đang phân tích ngữ pháp & từ vựng...")
+                        } else {
                             Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
+                                Icons.Rounded.AutoAwesome,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(18.dp)
                             )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Phân tích ngữ pháp & từ vựng")
+                        }
+                    }
+
+                    if (!hasGeminiApiKey && sheetState.explainError == null) {
+                        Text(
+                            text = "Tính năng phân tích sâu dùng AI API Key (Gemini, OpenRouter, OpenAI, Claude, Groq... trong Cài đặt).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    sheetState.explainError?.let { err ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
                             Text(
-                                text = "Phân tích ngữ pháp & từ vựng",
-                                style = MaterialTheme.typography.titleSmall
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(12.dp)
                             )
                         }
-
-                        if (explanation.grammarNotes.isNotBlank()) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.surface,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
+                    }
+                } else {
+                    val explanation = sheetState.explanation
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    Text(
-                                        text = "Cấu trúc ngữ pháp",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = explanation.grammarNotes,
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Phân tích ngữ pháp & từ vựng",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
                             }
-                        }
 
-                        if (explanation.keyVocabulary.isNotEmpty()) {
-                            Text(
-                                text = "Từ & cụm từ quan trọng",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            explanation.keyVocabulary.forEach { vocab ->
-                                val isSaved = savedWordsLower.contains(vocab.word.trim().lowercase())
-                                VocabSuggestionRow(
-                                    item = vocab,
-                                    isSaved = isSaved,
-                                    onSpeak = { onSpeakWord(vocab.word) },
-                                    onSave = {
-                                        onSaveVocab(
-                                            vocab.word,
-                                            vocab.meaning,
-                                            vocab.ipa,
-                                            sheetState.sentence.text
+                            if (explanation.grammarNotes.isNotBlank()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surface,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(12.dp)) {
+                                        Text(
+                                            text = "Cấu trúc ngữ pháp",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = explanation.grammarNotes,
+                                            style = MaterialTheme.typography.bodyMedium
                                         )
                                     }
+                                }
+                            }
+
+                            if (explanation.keyVocabulary.isNotEmpty()) {
+                                Text(
+                                    text = "Từ & cụm từ quan trọng",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
                                 )
+                                explanation.keyVocabulary.forEach { vocab ->
+                                    val isSaved = savedWordsLower.contains(vocab.word.trim().lowercase())
+                                    VocabSuggestionRow(
+                                        item = vocab,
+                                        isSaved = isSaved,
+                                        showSaveButton = englishStudyAddonEnabled,
+                                        onSpeak = { onSpeakWord(vocab.word) },
+                                        onSave = {
+                                            onSaveVocab(
+                                                vocab.word,
+                                                vocab.meaning,
+                                                vocab.ipa,
+                                                sheetState.sentence.text
+                                            )
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -604,6 +615,7 @@ private fun WordLookupCard(
     isLoading: Boolean,
     error: String?,
     isSaved: Boolean,
+    showSaveButton: Boolean = true,
     onSpeak: (String) -> Unit,
     onSave: (word: String, meaning: String, ipa: String) -> Unit,
     onRetry: () -> Unit,
@@ -712,22 +724,24 @@ private fun WordLookupCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        FilledTonalButton(
-                            onClick = { onSave(lookup.word, lookup.meaning, lookup.ipa) },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    if (showSaveButton) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
                         ) {
-                            Icon(
-                                imageVector = if (isSaved) Icons.Rounded.BookmarkAdded else Icons.Rounded.BookmarkAdd,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isSaved) "Cập nhật từ đã lưu" else "+ Lưu từ")
+                            FilledTonalButton(
+                                onClick = { onSave(lookup.word, lookup.meaning, lookup.ipa) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isSaved) Icons.Rounded.BookmarkAdded else Icons.Rounded.BookmarkAdd,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (isSaved) "Cập nhật từ đã lưu" else "+ Lưu từ")
+                            }
                         }
                     }
                 }
@@ -740,6 +754,7 @@ private fun WordLookupCard(
 private fun VocabSuggestionRow(
     item: VocabSuggestion,
     isSaved: Boolean,
+    showSaveButton: Boolean = true,
     onSpeak: () -> Unit,
     onSave: () -> Unit
 ) {
@@ -790,17 +805,19 @@ private fun VocabSuggestionRow(
                             modifier = Modifier.size(18.dp)
                         )
                     }
-                    TextButton(
-                        onClick = onSave,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isSaved) Icons.Rounded.BookmarkAdded else Icons.Rounded.BookmarkAdd,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (isSaved) "Đã lưu" else "+ Lưu")
+                    if (showSaveButton) {
+                        TextButton(
+                            onClick = onSave,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isSaved) Icons.Rounded.BookmarkAdded else Icons.Rounded.BookmarkAdd,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(if (isSaved) "Đã lưu" else "+ Lưu")
+                        }
                     }
                 }
             }

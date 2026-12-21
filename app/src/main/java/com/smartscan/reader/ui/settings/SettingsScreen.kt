@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.FolderCopy
@@ -257,6 +258,231 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // 0a. Tiện ích mở rộng (Add-ons) — Học Tiếng Anh & Gói Dịch Offline
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                ),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Extension,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column(modifier = Modifier.padding(start = 12.dp)) {
+                            Text(
+                                text = "Tiện ích mở rộng (Add-ons)",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Tùy chỉnh chế độ Scan tối giản hoặc mở rộng bộ công cụ học Tiếng Anh",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Công tắc Học Tiếng Anh
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Học Tiếng Anh",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Surface(
+                                    color = if (state.settings.englishStudyAddonEnabled) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHighest
+                                    },
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text(
+                                        text = if (state.settings.englishStudyAddonEnabled) "Đang bật" else "Tắt",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (state.settings.englishStudyAddonEnabled) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "0 MB cài thêm — mở khóa tab Học TA, luyện nghe Read-Along, Shadowing, Flashcard & PDF song ngữ",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.settings.englishStudyAddonEnabled,
+                            onCheckedChange = viewModel::setEnglishStudyAddonEnabled
+                        )
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                    // Gói Dịch Offline (Standard vs Full)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Translate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (BuildConfig.HAS_OFFLINE_TRANSLATE) {
+                                "Dịch Offline Anh – Việt (ML Kit)"
+                            } else {
+                                "Gói Dịch Offline"
+                            },
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    if (!BuildConfig.HAS_OFFLINE_TRANSLATE) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(
+                                text = "Bản Siêu nhẹ (dịch qua AI Online)",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Nếu cần dịch không cần mạng, bạn có thể cài đè bản full (Full Offline) từ GitHub Releases — giữ nguyên toàn bộ tài liệu & dữ liệu.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        val modelStatusLabel = when (state.offlineModelState) {
+                            OfflineModelState.DOWNLOADED -> "Đã tải sẵn sàng trên máy"
+                            OfflineModelState.NOT_DOWNLOADED -> "Chưa tải gói ngôn ngữ (~30 MB)"
+                            OfflineModelState.DOWNLOADING -> "Đang tải gói Anh – Việt..."
+                            OfflineModelState.ERROR -> "Tải thất bại"
+                            OfflineModelState.UNKNOWN -> "Đang kiểm tra..."
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
+                                        Icons.Rounded.CloudDone
+                                    } else {
+                                        Icons.Rounded.CloudDownload
+                                    },
+                                    contentDescription = null,
+                                    tint = if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = modelStatusLabel,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                            IconButton(
+                                onClick = { viewModel.refreshOfflineModelStatus() },
+                                enabled = state.offlineModelState != OfflineModelState.DOWNLOADING
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Kiểm tra lại trạng thái gói dịch"
+                                )
+                            }
+                        }
+
+                        state.offlineModelError?.let { err ->
+                            Spacer(modifier = Modifier.height(8.dp))
+                            StatusBanner(isError = true, message = err)
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
+                            OutlinedButton(
+                                onClick = { viewModel.deleteOfflineModel() },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Xóa gói dịch Offline", color = MaterialTheme.colorScheme.error)
+                            }
+                        } else {
+                            Button(
+                                onClick = { viewModel.downloadOfflineModel() },
+                                enabled = state.offlineModelState != OfflineModelState.DOWNLOADING,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (state.offlineModelState == OfflineModelState.DOWNLOADING) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Đang tải gói Anh – Việt...")
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CloudDownload,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Tải gói dịch Offline Anh – Việt")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 0. Giao diện ứng dụng & Nền đọc Reader (Sáng / Tối / Hệ thống / Giấy vàng Sepia)
             SettingsCard(
                 icon = Icons.Rounded.Palette,
@@ -779,11 +1005,19 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Reader & TTS (hỗ trợ chọn Engine trên Android 11-16 / HyperOS)
+            // 2. Reader & TTS (ẩn cài đặt TTS & Shadowing khi tắt Add-on Học Tiếng Anh)
             SettingsCard(
                 icon = Icons.AutoMirrored.Rounded.MenuBook,
-                title = "Hiển thị Reader & Đọc TTS",
-                subtitle = "Cỡ chữ mặc định, tốc độ, giọng tiếng Anh và quản lý TTS Engine hệ thống"
+                title = if (state.settings.englishStudyAddonEnabled) {
+                    "Hiển thị Reader & Đọc TTS"
+                } else {
+                    "Hiển thị Reader"
+                },
+                subtitle = if (state.settings.englishStudyAddonEnabled) {
+                    "Cỡ chữ mặc định, tốc độ, giọng tiếng Anh và quản lý TTS Engine hệ thống"
+                } else {
+                    "Cỡ chữ mặc định khi đọc văn bản OCR"
+                }
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -838,12 +1072,13 @@ fun SettingsScreen(
                     )
                 }
 
-                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+                if (state.settings.englishStudyAddonEnabled) {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
 
-                Text(
-                    text = "Tốc độ phát âm mặc định (TTS)",
-                    style = MaterialTheme.typography.bodyMedium
-                )
+                    Text(
+                        text = "Tốc độ phát âm mặc định (TTS)",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                 Spacer(modifier = Modifier.height(6.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingsDataStore.PRESET_TTS_SPEEDS.forEach { speed ->
@@ -1052,6 +1287,7 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Nghe thử giọng tiếng Anh")
                 }
+                }
             }
 
             // 2b. Chế độ màu lọc mặc định & tự đặt tên sau scan
@@ -1240,119 +1476,6 @@ fun SettingsScreen(
                 onRetryQueue = viewModel::retryAllCloudUploads,
                 onClearFailedQueue = viewModel::clearFailedCloudUploads
             )
-
-            // 3. Dịch Offline Anh – Việt (ML Kit)
-            SettingsCard(
-                icon = Icons.Rounded.Translate,
-                title = "Dịch Offline Anh – Việt (ML Kit)",
-                subtitle = if (BuildConfig.HAS_OFFLINE_TRANSLATE) {
-                    "Tự động dùng khi không có AI API Key hoặc mất kết nối mạng (~30 MB)."
-                } else {
-                    "Bản Siêu nhẹ không kèm gói dịch Offline để giảm dung lượng APK."
-                }
-            ) {
-                if (!BuildConfig.HAS_OFFLINE_TRANSLATE) {
-                    StatusBanner(
-                        isError = false,
-                        message = "Đang dùng bản Standard (Siêu nhẹ) — ưu tiên Dịch AI Online. Nếu cần dịch không mạng, bạn có thể cài đè bản Full Offline từ GitHub Releases (giữ nguyên toàn bộ dữ liệu)."
-                    )
-                } else {
-                    val modelStatusLabel = when (state.offlineModelState) {
-                        OfflineModelState.DOWNLOADED -> "Đã tải sẵn sàng trên máy"
-                        OfflineModelState.NOT_DOWNLOADED -> "Chưa tải gói ngôn ngữ"
-                        OfflineModelState.DOWNLOADING -> "Đang tải gói Anh – Việt..."
-                        OfflineModelState.ERROR -> "Tải thất bại"
-                        OfflineModelState.UNKNOWN -> "Đang kiểm tra..."
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
-                                    Icons.Rounded.CloudDone
-                                } else {
-                                    Icons.Rounded.CloudDownload
-                                },
-                                contentDescription = null,
-                                tint = if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text(
-                                text = modelStatusLabel,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        }
-                        IconButton(
-                            onClick = { viewModel.refreshOfflineModelStatus() },
-                            enabled = state.offlineModelState != OfflineModelState.DOWNLOADING
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Kiểm tra lại trạng thái gói dịch"
-                            )
-                        }
-                    }
-
-                    state.offlineModelError?.let { err ->
-                        Spacer(modifier = Modifier.height(8.dp))
-                        StatusBanner(isError = true, message = err)
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
-                        OutlinedButton(
-                            onClick = { viewModel.deleteOfflineModel() },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Xóa gói dịch Offline", color = MaterialTheme.colorScheme.error)
-                        }
-                    } else {
-                        Button(
-                            onClick = { viewModel.downloadOfflineModel() },
-                            enabled = state.offlineModelState != OfflineModelState.DOWNLOADING,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            if (state.offlineModelState == OfflineModelState.DOWNLOADING) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Đang tải gói Anh – Việt...")
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.CloudDownload,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Tải gói dịch Offline Anh – Việt")
-                            }
-                        }
-                    }
-                }
-            }
 
             // 4. Bộ nhớ cục bộ & Cache dịch
             SettingsCard(
@@ -1653,7 +1776,11 @@ fun SettingsScreen(
             SettingsCard(
                 icon = Icons.Rounded.Info,
                 title = "Thông tin ứng dụng",
-                subtitle = "SmartScan Reader — Công cụ quét tài liệu & đọc tiếng Anh"
+                subtitle = if (state.settings.englishStudyAddonEnabled) {
+                    "SmartScan Reader — Công cụ quét tài liệu & học tiếng Anh"
+                } else {
+                    "SmartScan Reader — Quét, OCR & Quản lý tài liệu thông minh"
+                }
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

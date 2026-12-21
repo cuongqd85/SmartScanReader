@@ -51,6 +51,8 @@ class DocumentRepositoryTest {
         override suspend fun getDocumentById(documentId: String): DocumentEntity? =
             documentsFlow.value.firstOrNull { it.id == documentId }
 
+        override suspend fun count(): Int = documentsFlow.value.size
+
         override fun observeFolders(): Flow<List<String>> =
             documentsFlow.map { list ->
                 list.map { it.folderName }.filter { it.isNotEmpty() }.distinct().sorted()

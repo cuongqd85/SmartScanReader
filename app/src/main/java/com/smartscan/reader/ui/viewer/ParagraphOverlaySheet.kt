@@ -62,6 +62,7 @@ fun ParagraphOverlaySheet(
     item: ParagraphWithSentences,
     isTranslating: Boolean,
     ttsState: TtsPlaybackState,
+    englishStudyAddonEnabled: Boolean = true,
     onDismiss: () -> Unit,
     onTranslateParagraph: (forceRefresh: Boolean) -> Unit,
     onToggleSpeakParagraph: () -> Unit,
@@ -111,7 +112,11 @@ fun ParagraphOverlaySheet(
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = "Chạm vào từng câu để chọn, nghe hoặc phân tích ngữ pháp",
+                        text = if (englishStudyAddonEnabled) {
+                            "Chạm vào từng câu để chọn, nghe hoặc phân tích ngữ pháp"
+                        } else {
+                            "Chạm vào từng câu để chọn, copy hoặc dịch nhanh"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -415,19 +420,29 @@ fun ParagraphOverlaySheet(
                 }
             }
 
-            // Nút mở phân tích sâu câu đang chọn (ngữ pháp, từ vựng, tra từng từ)
+            // Nút mở phân tích sâu câu đang chọn (hoặc dịch nhanh khi tắt Add-on Học Tiếng Anh)
             if (selectedSentence != null) {
                 Button(
-                    onClick = { onOpenSentenceAnalysis(selectedSentence, true) },
+                    onClick = { onOpenSentenceAnalysis(selectedSentence, englishStudyAddonEnabled) },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(
-                        Icons.Rounded.AutoAwesome,
+                        imageVector = if (englishStudyAddonEnabled) {
+                            Icons.Rounded.AutoAwesome
+                        } else {
+                            Icons.Rounded.Translate
+                        },
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Phân tích câu & tra từ vựng")
+                    Text(
+                        if (englishStudyAddonEnabled) {
+                            "Phân tích câu & tra từ vựng"
+                        } else {
+                            "Dịch nhanh & copy câu"
+                        }
+                    )
                 }
             }
         }
