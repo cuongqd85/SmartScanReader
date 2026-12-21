@@ -9,7 +9,7 @@
   - Android SDK: `C:\Users\Mr Cuong\AppData\Local\Android\Sdk` (Android CLI `1.1.17123800`)
   - Máy ảo AVD: **`medium_phone`** — **Android 16 (API 36, `google_apis_playstore` `x86_64`)** (`emulator-5554`)
   - Git: `C:\Users\Mr Cuong\AppData\Local\Programs\MinGit\cmd\git.exe`
-  - Release Keystore: `G:\My Drive\Ca nhan\Antigravaty\_keystores\smartscan-release.jks` (đặt ngoài thư mục Git repo, đồng bộ đa máy qua Google Drive, chỉ tham chiếu trong `local.properties` — không bao giờ commit; PKCS12 RSA 2048-bit, alias `smartscan`, `CN=Nguyen Hoang Cuong`, cert SHA-256 `25dbbea471a0bf537ad6536049e3d46aa85d9835ebfd908c65c6b0cec1cab22b`)
+  - Release Keystore: `keystore/smartscan-release.jks` (trong thư mục dự án, được `.gitignore` bỏ qua qua quy tắc `*.jks`, đồng bộ đa máy qua Google Drive và trỏ bằng đường dẫn tương đối trong `local.properties` — không bao giờ commit; PKCS12 RSA 2048-bit, alias `smartscan`, `CN=Nguyen Hoang Cuong`, cert SHA-256 `25dbbea471a0bf537ad6536049e3d46aa85d9835ebfd908c65c6b0cec1cab22b`)
 
 ---
 
@@ -83,6 +83,6 @@ Tổng số tăng từ **197 tests / 35 suites** (`v1.6.0`) lên **209 tests / 3
 
 ## 6. Trạng thái phát hành & lưu ý nâng cấp Keystore
 
-1. **Ký Release APK (`smartscan-release.jks` + `apksigner verify`):** ✅ **Đã hoàn tất** — Keystore được lưu tại `G:\My Drive\Ca nhan\Antigravaty\_keystores\smartscan-release.jks` (ngoài Git repo) để đồng bộ đa máy qua Google Drive.
-   - *Lưu ý cài đặt lần đầu từ keystore mới:* Nếu điện thoại đang cài bản `v1.3.0` ký bằng keystore cũ ở máy trước, hãy vào **Cài đặt → Sao lưu dữ liệu (`.zip`)**, gỡ bản cũ 1 lần rồi cài `app-arm64-v8a-release.apk` (sau đó khôi phục `.zip`). Từ `v1.7.0` trở đi, mọi bản cập nhật ký bằng keystore Google Drive này sẽ In-App Update đè mượt mà (hoặc có thể chép đè keystore cũ lên cùng đường dẫn `_keystores\smartscan-release.jks` và build lại nếu muốn nâng đè trực tiếp từ `v1.3.0`).
+1. **Ký Release APK (`smartscan-release.jks` + `apksigner verify`):** ✅ **Đã hoàn tất** — Keystore được lưu tại `keystore/smartscan-release.jks` (trong thư mục dự án, được `.gitignore` loại trừ hoàn toàn khỏi Git) để đồng bộ đa máy qua Google Drive.
+   - *Lưu ý cài đặt lần đầu từ keystore mới:* Nếu điện thoại đang cài bản `v1.3.0` ký bằng keystore cũ ở máy trước, hãy vào **Cài đặt → Sao lưu dữ liệu (`.zip`)**, gỡ bản cũ 1 lần rồi cài `app-arm64-v8a-release.apk` (sau đó khôi phục `.zip`). Từ `v1.7.0` trở đi, mọi bản cập nhật ký bằng keystore Google Drive này sẽ In-App Update đè mượt mà (hoặc có thể chép đè keystore cũ lên đúng `keystore/smartscan-release.jks` và build lại nếu muốn nâng đè trực tiếp từ `v1.3.0`).
 2. **Đẩy GitHub (`main` + tag `v1.7.0`):** ✅ **Đã đẩy lên `origin`** (`https://github.com/cuongqd85/SmartScanReader.git`). Máy hiện tại chưa cài `gh` CLI nên tạo trang GitHub Release `v1.7.0` và đính kèm APK qua liên kết trực tiếp: `https://github.com/cuongqd85/SmartScanReader/releases/new?tag=v1.7.0`.
