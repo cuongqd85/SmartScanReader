@@ -18,12 +18,19 @@ import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.ParagraphWithSentences
 import com.smartscan.reader.data.repository.TranslationRepository
 import com.smartscan.reader.data.repository.VocabRepository
+import com.smartscan.reader.domain.cloud.CloudProviderType
+import com.smartscan.reader.domain.cloud.CloudUploadManager
+import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.export.BilingualPdfExporter
 import com.smartscan.reader.domain.export.ExportFormat
 import com.smartscan.reader.domain.export.PlainTextExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.scanner.ScanResultData
+import com.smartscan.reader.ui.common.PostScanOutputFormat
+import com.smartscan.reader.ui.common.PostScanSaveCoordinator
+import com.smartscan.reader.ui.common.PreparedPdfExport
 import com.smartscan.reader.domain.translate.SentenceExplanation
 import com.smartscan.reader.domain.translate.WordLookupResult
 import com.smartscan.reader.domain.tts.EnglishTtsManager
@@ -114,6 +121,7 @@ sealed interface DocumentDetailEvent {
         val subject: String,
         val chooserTitle: String
     ) : DocumentDetailEvent
+    data class LaunchSafCreateDocument(val prepared: PreparedPdfExport) : DocumentDetailEvent
     data object DocumentDeleted : DocumentDetailEvent
 }
 
@@ -129,6 +137,9 @@ class DocumentDetailViewModel(
     private val exportsDir: File,
     private val searchablePdfExporter: SearchablePdfExporter = SearchablePdfExporter(),
     private val bilingualPdfExporter: BilingualPdfExporter = BilingualPdfExporter(),
+    private val safStorageConnector: SafStorageConnector? = null,
+    private val cloudUploadManager: CloudUploadManager? = null,
+    private val postScanSaveCoordinator: PostScanSaveCoordinator? = null,
     initialPageIndex: Int = 0
 ) : ViewModel() {
 
@@ -462,11 +473,14 @@ class DocumentDetailViewModel(
         }
     }
 
-    fun exportDocument(format: ExportFormat) {
+    fun exportDocument(
+        format: ExportFormat,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
+    ) {
         if (busyMessage.value != null || ocrProgress.value != null) return
         val doc = uiState.value.document ?: return
 
-        if (format == ExportFormat.ORIGINAL_PDF) {
+        if (format == ExportFormat.ORIGINAL_PDF && qualityPreset == PdfQualityPreset.HIGH) {
             viewModelScope.launch {
                 _events.emit(
                     DocumentDetailEvent.ShareExportedFile(
@@ -482,26 +496,41 @@ class DocumentDetailViewModel(
 
         viewModelScope.launch {
             busyMessage.value = when (format) {
-                ExportFormat.SEARCHABLE_PDF -> "Đang tạo Searchable PDF..."
+                ExportFormat.SEARCHABLE_PDF -> "Đang tạo Searchable PDF (${qualityPreset.shortLabel})..."
                 ExportFormat.BILINGUAL_PDF -> "Đang tạo PDF Song ngữ Anh – Việt..."
                 ExportFormat.PLAIN_TEXT -> "Đang xuất file văn bản (.txt)..."
-                ExportFormat.ORIGINAL_PDF -> "Đang chuẩn bị PDF..."
+                ExportFormat.ORIGINAL_PDF -> "Đang tối ưu PDF (${qualityPreset.shortLabel})..."
             }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val exportPages = ocrRepository.getDocumentExportPages(documentId)
-                    val totalParagraphs = exportPages.sumOf { it.paragraphs.size }
-                    require(totalParagraphs > 0) {
-                        "Tài liệu chưa có văn bản OCR. Hãy chạy OCR trước khi xuất ${format.displayName}."
-                    }
                     when (format) {
-                        ExportFormat.SEARCHABLE_PDF ->
-                            searchablePdfExporter.export(doc.title, exportPages, exportsDir).getOrThrow()
-                        ExportFormat.BILINGUAL_PDF ->
+                        ExportFormat.ORIGINAL_PDF -> {
+                            val outFile = File(exportsDir, "${doc.id}_${qualityPreset.name.lowercase()}.pdf")
+                            repository.exportCompressedPdf(doc.id, outFile, qualityPreset).getOrElse {
+                                File(doc.pdfPath)
+                            }
+                        }
+                        ExportFormat.SEARCHABLE_PDF -> {
+                            val exportPages = ocrRepository.getDocumentExportPages(documentId)
+                            require(exportPages.sumOf { it.paragraphs.size } > 0) {
+                                "Tài liệu chưa có văn bản OCR. Hãy chạy OCR trước khi xuất ${format.displayName}."
+                            }
+                            searchablePdfExporter.export(doc.title, exportPages, exportsDir, qualityPreset).getOrThrow()
+                        }
+                        ExportFormat.BILINGUAL_PDF -> {
+                            val exportPages = ocrRepository.getDocumentExportPages(documentId)
+                            require(exportPages.sumOf { it.paragraphs.size } > 0) {
+                                "Tài liệu chưa có văn bản OCR. Hãy chạy OCR trước khi xuất ${format.displayName}."
+                            }
                             bilingualPdfExporter.export(doc.title, exportPages, exportsDir).getOrThrow()
-                        ExportFormat.PLAIN_TEXT ->
+                        }
+                        ExportFormat.PLAIN_TEXT -> {
+                            val exportPages = ocrRepository.getDocumentExportPages(documentId)
+                            require(exportPages.sumOf { it.paragraphs.size } > 0) {
+                                "Tài liệu chưa có văn bản OCR. Hãy chạy OCR trước khi xuất ${format.displayName}."
+                            }
                             PlainTextExporter.exportToFile(doc.title, exportPages, exportsDir).getOrThrow()
-                        ExportFormat.ORIGINAL_PDF -> File(doc.pdfPath)
+                        }
                     }
                 }
             }
@@ -522,6 +551,97 @@ class DocumentDetailViewModel(
                     )
                 )
             }
+        }
+    }
+
+    fun saveDocumentToDefaultSaf(qualityPreset: PdfQualityPreset) {
+        val doc = uiState.value.document ?: return
+        val connector = safStorageConnector ?: return
+        val coordinator = postScanSaveCoordinator ?: return
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang chuẩn bị & lưu vào thư mục máy..."
+            val result = runCatching {
+                val treeUri = settingsDataStore.getSettings().safDefaultTreeUri
+                require(treeUri.isNotBlank()) {
+                    "Chưa chọn thư mục mặc định. Hãy vào Cài đặt → Liên kết Cloud & Nơi lưu mặc định."
+                }
+                val prepared = coordinator.preparePdfFile(
+                    doc = doc,
+                    outputFormat = PostScanOutputFormat.ORIGINAL_PDF,
+                    qualityPreset = qualityPreset,
+                    onProgress = { msg -> busyMessage.value = msg }
+                )
+                val saved = connector.saveFileToTreeUri(
+                    treeUriString = treeUri,
+                    sourceFile = prepared.file,
+                    desiredFileName = prepared.suggestedFileName
+                ).getOrElse { err ->
+                    if (prepared.isTemporary) runCatching { prepared.file.delete() }
+                    throw err
+                }
+                if (prepared.isTemporary) runCatching { prepared.file.delete() }
+                "Đã lưu \"${saved.fileName}\" vào \"${saved.folderLabel}\""
+            }
+            busyMessage.value = null
+            result.onSuccess { _events.emit(DocumentDetailEvent.ShowMessage(it)) }
+                .onFailure { _events.emit(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể lưu vào thư mục máy.")) }
+        }
+    }
+
+    fun prepareSafPickerExport(qualityPreset: PdfQualityPreset) {
+        val doc = uiState.value.document ?: return
+        val coordinator = postScanSaveCoordinator ?: return
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang chuẩn bị tệp PDF..."
+            val result = runCatching {
+                coordinator.preparePdfFile(
+                    doc = doc,
+                    outputFormat = PostScanOutputFormat.ORIGINAL_PDF,
+                    qualityPreset = qualityPreset,
+                    onProgress = { msg -> busyMessage.value = msg }
+                )
+            }
+            busyMessage.value = null
+            result.onSuccess { prepared ->
+                _events.emit(DocumentDetailEvent.LaunchSafCreateDocument(prepared))
+            }.onFailure { err ->
+                _events.emit(DocumentDetailEvent.ShowMessage(err.message ?: "Không thể chuẩn bị PDF."))
+            }
+        }
+    }
+
+    fun writePreparedPdfToSafUri(targetUri: android.net.Uri, prepared: PreparedPdfExport) {
+        val connector = safStorageConnector ?: return
+        viewModelScope.launch {
+            busyMessage.value = "Đang lưu tệp PDF..."
+            val res = connector.writeFileToDocumentUri(targetUri, prepared.file)
+            if (prepared.isTemporary) runCatching { prepared.file.delete() }
+            busyMessage.value = null
+            res.onSuccess {
+                _events.emit(DocumentDetailEvent.ShowMessage("Đã lưu \"${prepared.suggestedFileName}\" thành công"))
+            }.onFailure { err ->
+                _events.emit(DocumentDetailEvent.ShowMessage(err.message ?: "Không thể ghi tệp PDF."))
+            }
+        }
+    }
+
+    fun uploadDocumentToCloud(provider: CloudProviderType, qualityPreset: PdfQualityPreset) {
+        val doc = uiState.value.document ?: return
+        val coordinator = postScanSaveCoordinator ?: return
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang chuẩn bị tải lên ${provider.displayName}..."
+            val res = coordinator.uploadExistingOrCompressedToCloud(
+                doc = doc,
+                provider = provider,
+                qualityPreset = qualityPreset,
+                onProgress = { msg -> busyMessage.value = msg }
+            )
+            busyMessage.value = null
+            res.onSuccess { _events.emit(DocumentDetailEvent.ShowMessage(it)) }
+                .onFailure { _events.emit(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể tải lên Cloud.")) }
         }
     }
 
@@ -1291,6 +1411,9 @@ class DocumentDetailViewModel(
             exportsDir: File,
             searchablePdfExporter: SearchablePdfExporter = SearchablePdfExporter(),
             bilingualPdfExporter: BilingualPdfExporter = BilingualPdfExporter(),
+            safStorageConnector: SafStorageConnector? = null,
+            cloudUploadManager: CloudUploadManager? = null,
+            postScanSaveCoordinator: PostScanSaveCoordinator? = null,
             initialPageIndex: Int = 0
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -1306,6 +1429,9 @@ class DocumentDetailViewModel(
                     exportsDir = exportsDir,
                     searchablePdfExporter = searchablePdfExporter,
                     bilingualPdfExporter = bilingualPdfExporter,
+                    safStorageConnector = safStorageConnector,
+                    cloudUploadManager = cloudUploadManager,
+                    postScanSaveCoordinator = postScanSaveCoordinator,
                     initialPageIndex = initialPageIndex
                 ) as T
             }

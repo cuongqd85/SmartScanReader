@@ -126,6 +126,7 @@ import com.smartscan.reader.domain.viewer.ZoomTransform
 import com.smartscan.reader.ui.common.BusyProgressDialog
 import com.smartscan.reader.ui.common.ConfirmDeleteDialog
 import com.smartscan.reader.ui.common.MoveFolderDialog
+import com.smartscan.reader.ui.common.PreparedPdfExport
 import com.smartscan.reader.ui.common.RenameDocumentDialog
 import com.smartscan.reader.ui.common.ShareHelper
 import com.smartscan.reader.ui.common.TtsFixDialog
@@ -168,6 +169,19 @@ fun DocumentDetailScreen(
     var dismissedQualityWarning by remember { mutableStateOf(false) }
     var holdingCompareOriginal by remember { mutableStateOf(false) }
     var autoTitleNoticeShown by remember { mutableStateOf(false) }
+    var pendingSafCreate by remember { mutableStateOf<PreparedPdfExport?>(null) }
+
+    val safCreateLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        val pending = pendingSafCreate
+        pendingSafCreate = null
+        if (uri != null && pending != null) {
+            viewModel.writePreparedPdfToSafUri(uri, pending)
+        } else if (pending != null && pending.isTemporary) {
+            runCatching { pending.file.delete() }
+        }
+    }
 
     LaunchedEffect(autoTitledOnOpen, state.document?.title) {
         val docTitle = state.document?.title ?: return@LaunchedEffect
@@ -206,6 +220,10 @@ fun DocumentDetailScreen(
                     ).onFailure { err ->
                         snackbarHostState.showSnackbar(err.message ?: "Không thể chia sẻ file.")
                     }
+                }
+                is DocumentDetailEvent.LaunchSafCreateDocument -> {
+                    pendingSafCreate = event.prepared
+                    safCreateLauncher.launch(event.prepared.suggestedFileName)
                 }
                 DocumentDetailEvent.DocumentDeleted -> onBack()
             }
@@ -1295,9 +1313,29 @@ fun DocumentDetailScreen(
         ExportDocumentSheet(
             documentTitle = state.document!!.title,
             hasAnyOcr = hasAnyOcr,
+            defaultQualityPreset = state.settings.pdfQualityPreset,
+            safDefaultFolderLabel = state.settings.safDefaultFolderLabel,
+            hasSafDefaultFolder = state.settings.safDefaultTreeUri.isNotBlank(),
+            cloudAccounts = state.settings.cloudAccounts,
             onSelectFormat = { format ->
                 showExportSheet = false
-                viewModel.exportDocument(format)
+                viewModel.exportDocument(format, state.settings.pdfQualityPreset)
+            },
+            onSelectFormatWithPreset = { format, preset ->
+                showExportSheet = false
+                viewModel.exportDocument(format, preset)
+            },
+            onSaveToSafDefault = { preset ->
+                showExportSheet = false
+                viewModel.saveDocumentToDefaultSaf(preset)
+            },
+            onSaveViaSafPicker = { preset ->
+                showExportSheet = false
+                viewModel.prepareSafPickerExport(preset)
+            },
+            onUploadToCloud = { provider, preset ->
+                showExportSheet = false
+                viewModel.uploadDocumentToCloud(provider, preset)
             },
             onDismiss = { showExportSheet = false }
         )

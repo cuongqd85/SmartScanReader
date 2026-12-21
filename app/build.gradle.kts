@@ -39,6 +39,10 @@ val hasReleaseSigning = releaseStoreFile != null &&
     releaseKeyAlias != null &&
     releaseKeyPassword != null
 
+val gdriveOAuthClientId = readSigningProperty("SMARTSCAN_GDRIVE_CLIENT_ID").orEmpty()
+val onedriveOAuthClientId = readSigningProperty("SMARTSCAN_ONEDRIVE_CLIENT_ID").orEmpty()
+val dropboxOAuthClientId = readSigningProperty("SMARTSCAN_DROPBOX_CLIENT_ID").orEmpty()
+
 val buildTimeLabel: String = ZonedDateTime.now(ZoneId.of("Asia/Ho_Chi_Minh"))
     .format(DateTimeFormatter.ofPattern("HH'h'mm, dd/MM/yy", Locale.ENGLISH))
 
@@ -50,10 +54,13 @@ android {
         applicationId = "com.smartscan.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10
-        versionName = "1.5.0"
+        versionCode = 11
+        versionName = "1.6.0"
 
         buildConfigField("String", "BUILD_TIME_LABEL", "\"$buildTimeLabel\"")
+        buildConfigField("String", "GDRIVE_OAUTH_CLIENT_ID", "\"${gdriveOAuthClientId.replace("\"", "\\\"")}\"")
+        buildConfigField("String", "ONEDRIVE_OAUTH_CLIENT_ID", "\"${onedriveOAuthClientId.replace("\"", "\\\"")}\"")
+        buildConfigField("String", "DROPBOX_OAUTH_CLIENT_ID", "\"${dropboxOAuthClientId.replace("\"", "\\\"")}\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

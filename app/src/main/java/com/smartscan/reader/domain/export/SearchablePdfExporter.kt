@@ -9,6 +9,7 @@ import com.smartscan.reader.data.local.entity.ParagraphEntity
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.PdfLayoutCalculator
 import com.smartscan.reader.domain.scanner.PdfPagePlacement
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
 import java.io.File
 import java.io.FileOutputStream
@@ -155,6 +156,12 @@ interface SearchablePdfBackend {
         pages: List<ExportPageData>,
         outputTempFile: File
     ): Int
+
+    fun writeSearchablePdf(
+        pages: List<ExportPageData>,
+        outputTempFile: File,
+        maxBitmapDimension: Int
+    ): Int = writeSearchablePdf(pages, outputTempFile)
 }
 
 /**
@@ -165,13 +172,20 @@ interface SearchablePdfBackend {
  * (<0.4% độ đục) nhưng vẫn tạo đầy đủ text stream & ToUnicode CMap để tìm kiếm/copy.
  */
 class AndroidSearchablePdfBackend(
-    private val maxBitmapDimension: Int = 2480
+    private val defaultMaxBitmapDimension: Int = PdfQualityPreset.HIGH.maxBitmapDimension
 ) : SearchablePdfBackend {
 
     override fun writeSearchablePdf(
         pages: List<ExportPageData>,
         outputTempFile: File
+    ): Int = writeSearchablePdf(pages, outputTempFile, defaultMaxBitmapDimension)
+
+    override fun writeSearchablePdf(
+        pages: List<ExportPageData>,
+        outputTempFile: File,
+        maxBitmapDimension: Int
     ): Int {
+        val safeMaxDim = maxBitmapDimension.coerceIn(600, 4096)
         val pdfDocument = PdfDocument()
         val hiddenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(HIDDEN_TEXT_ALPHA, 0, 0, 0)
@@ -186,7 +200,7 @@ class AndroidSearchablePdfBackend(
                 }
                 val bitmap = ImageFilterProcessor.decodeSampledBitmap(
                     file = imageFile,
-                    maxDimension = maxBitmapDimension
+                    maxDimension = safeMaxDim
                 )
                 try {
                     val placement = PdfLayoutCalculator.calculatePlacement(
@@ -260,7 +274,8 @@ class SearchablePdfExporter(
     fun export(
         documentTitle: String,
         pages: List<ExportPageData>,
-        outputDir: File
+        outputDir: File,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.HIGH
     ): Result<File> = runCatching {
         require(pages.isNotEmpty()) { "Tài liệu chưa có trang nào để xuất Searchable PDF." }
         val totalParagraphs = pages.sumOf { it.paragraphs.size }
@@ -279,7 +294,7 @@ class SearchablePdfExporter(
         val tempFile = File(outputDir, "$fileName.tmp")
 
         try {
-            val written = backend.writeSearchablePdf(pages, tempFile)
+            val written = backend.writeSearchablePdf(pages, tempFile, qualityPreset.maxBitmapDimension)
             check(written == pages.size) {
                 "Số trang Searchable PDF tạo ra ($written) không khớp (${pages.size})"
             }

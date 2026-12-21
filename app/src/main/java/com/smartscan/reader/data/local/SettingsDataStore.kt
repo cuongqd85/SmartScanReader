@@ -15,7 +15,12 @@ import com.smartscan.reader.domain.ai.AiProviderType
 import com.smartscan.reader.domain.ai.AiTaskRouting
 import com.smartscan.reader.domain.ai.AiTaskType
 import com.smartscan.reader.domain.branding.AppIconOption
+import com.smartscan.reader.domain.cloud.CloudAccountConfig
+import com.smartscan.reader.domain.cloud.CloudProviderType
+import com.smartscan.reader.domain.cloud.CloudUploadTask
+import com.smartscan.reader.domain.cloud.PendingOAuthSession
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.VoiceProviderMode
 import kotlinx.coroutines.flow.Flow
@@ -105,10 +110,24 @@ data class AppSettings(
     val namingPreferDocumentDate: Boolean = true,
     val namingUseAiWhenAvailable: Boolean = true,
     val autoOcrAfterImport: Boolean = true,
+    val pdfQualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD,
+    val promptSaveDestinationAfterScan: Boolean = true,
+    val safDefaultTreeUri: String = "",
+    val safDefaultFolderLabel: String = "",
+    val cloudAccounts: List<CloudAccountConfig> = emptyList(),
+    val pendingOAuthSession: PendingOAuthSession? = null,
+    val cloudUploadQueue: List<CloudUploadTask> = emptyList(),
     val autoCheckUpdates: Boolean = true,
     val lastUpdateCheckMs: Long = 0L,
     val skippedUpdateVersion: String = ""
 ) {
+    fun cloudAccountFor(provider: CloudProviderType): CloudAccountConfig {
+        return cloudAccounts.firstOrNull { it.provider == provider }
+            ?: CloudAccountConfig(provider = provider)
+    }
+
+    val connectedCloudAccounts: List<CloudAccountConfig>
+        get() = cloudAccounts.filter { it.isConnected }
     val hasGeminiApiKey: Boolean
         get() = geminiApiKey.isNotBlank() ||
             aiProviders.any { it.enabled && it.type == AiProviderType.GEMINI && it.encryptedApiKey.isNotBlank() }
@@ -193,6 +212,30 @@ class SettingsDataStore(
             } else {
                 AiTaskRouting()
             }
+            val cloudAccountsRaw = prefs[KEY_CLOUD_ACCOUNTS].orEmpty()
+            val parsedCloudAccounts = if (cloudAccountsRaw.isNotBlank()) {
+                runCatching {
+                    settingsJson.decodeFromString<List<CloudAccountConfig>>(cloudAccountsRaw)
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val pendingOAuthRaw = prefs[KEY_PENDING_OAUTH].orEmpty()
+            val parsedPendingOAuth = if (pendingOAuthRaw.isNotBlank()) {
+                runCatching {
+                    settingsJson.decodeFromString<PendingOAuthSession>(pendingOAuthRaw)
+                }.getOrNull()
+            } else {
+                null
+            }
+            val cloudQueueRaw = prefs[KEY_CLOUD_UPLOAD_QUEUE].orEmpty()
+            val parsedCloudQueue = if (cloudQueueRaw.isNotBlank()) {
+                runCatching {
+                    settingsJson.decodeFromString<List<CloudUploadTask>>(cloudQueueRaw)
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
 
             AppSettings(
                 geminiApiKey = decryptedGeminiKey,
@@ -219,6 +262,13 @@ class SettingsDataStore(
                 namingPreferDocumentDate = prefs[KEY_NAMING_PREFER_DOC_DATE] ?: true,
                 namingUseAiWhenAvailable = prefs[KEY_NAMING_USE_AI] ?: true,
                 autoOcrAfterImport = prefs[KEY_AUTO_OCR_AFTER_IMPORT] ?: true,
+                pdfQualityPreset = PdfQualityPreset.fromName(prefs[KEY_PDF_QUALITY_PRESET]),
+                promptSaveDestinationAfterScan = prefs[KEY_PROMPT_SAVE_AFTER_SCAN] ?: true,
+                safDefaultTreeUri = prefs[KEY_SAF_DEFAULT_TREE_URI].orEmpty().trim(),
+                safDefaultFolderLabel = prefs[KEY_SAF_DEFAULT_FOLDER_LABEL].orEmpty().trim(),
+                cloudAccounts = parsedCloudAccounts,
+                pendingOAuthSession = parsedPendingOAuth,
+                cloudUploadQueue = parsedCloudQueue,
                 autoCheckUpdates = prefs[KEY_AUTO_CHECK_UPDATES] ?: true,
                 lastUpdateCheckMs = prefs[KEY_LAST_UPDATE_CHECK_MS] ?: 0L,
                 skippedUpdateVersion = prefs[KEY_SKIPPED_UPDATE_VERSION].orEmpty().trim()
@@ -517,6 +567,70 @@ class SettingsDataStore(
         }
     }
 
+    suspend fun setPdfQualityPreset(preset: PdfQualityPreset) {
+        dataStore.edit { prefs ->
+            prefs[KEY_PDF_QUALITY_PRESET] = preset.name
+        }
+    }
+
+    suspend fun setPromptSaveDestinationAfterScan(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_PROMPT_SAVE_AFTER_SCAN] = enabled
+        }
+    }
+
+    suspend fun setSafDefaultFolder(treeUri: String, folderLabel: String) {
+        dataStore.edit { prefs ->
+            prefs[KEY_SAF_DEFAULT_TREE_URI] = treeUri.trim()
+            prefs[KEY_SAF_DEFAULT_FOLDER_LABEL] = folderLabel.trim()
+        }
+    }
+
+    suspend fun setCloudAccounts(accounts: List<CloudAccountConfig>) {
+        val secured = accounts.map { acc ->
+            acc.copy(
+                encryptedAccessToken = secretCipher.encryptIfNeeded(acc.encryptedAccessToken),
+                encryptedRefreshToken = secretCipher.encryptIfNeeded(acc.encryptedRefreshToken)
+            )
+        }
+        dataStore.edit { prefs ->
+            prefs[KEY_CLOUD_ACCOUNTS] = settingsJson.encodeToString(secured)
+        }
+    }
+
+    suspend fun upsertCloudAccount(account: CloudAccountConfig) {
+        val current = getSettings().cloudAccounts.toMutableList()
+        val secured = account.copy(
+            encryptedAccessToken = secretCipher.encryptIfNeeded(account.encryptedAccessToken),
+            encryptedRefreshToken = secretCipher.encryptIfNeeded(account.encryptedRefreshToken)
+        )
+        val idx = current.indexOfFirst { it.provider == secured.provider }
+        if (idx >= 0) {
+            current[idx] = secured
+        } else {
+            current.add(secured)
+        }
+        dataStore.edit { prefs ->
+            prefs[KEY_CLOUD_ACCOUNTS] = settingsJson.encodeToString(current)
+        }
+    }
+
+    suspend fun setPendingOAuthSession(session: PendingOAuthSession?) {
+        dataStore.edit { prefs ->
+            if (session == null) {
+                prefs.remove(KEY_PENDING_OAUTH)
+            } else {
+                prefs[KEY_PENDING_OAUTH] = settingsJson.encodeToString(session)
+            }
+        }
+    }
+
+    suspend fun setCloudUploadQueue(tasks: List<CloudUploadTask>) {
+        dataStore.edit { prefs ->
+            prefs[KEY_CLOUD_UPLOAD_QUEUE] = settingsJson.encodeToString(tasks)
+        }
+    }
+
     suspend fun setAutoCheckUpdates(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[KEY_AUTO_CHECK_UPDATES] = enabled
@@ -585,6 +699,13 @@ class SettingsDataStore(
         private val KEY_NAMING_PREFER_DOC_DATE = booleanPreferencesKey("naming_prefer_doc_date")
         private val KEY_NAMING_USE_AI = booleanPreferencesKey("naming_use_ai")
         private val KEY_AUTO_OCR_AFTER_IMPORT = booleanPreferencesKey("auto_ocr_after_import")
+        private val KEY_PDF_QUALITY_PRESET = stringPreferencesKey("pdf_quality_preset")
+        private val KEY_PROMPT_SAVE_AFTER_SCAN = booleanPreferencesKey("prompt_save_destination_after_scan")
+        private val KEY_SAF_DEFAULT_TREE_URI = stringPreferencesKey("saf_default_tree_uri")
+        private val KEY_SAF_DEFAULT_FOLDER_LABEL = stringPreferencesKey("saf_default_folder_label")
+        private val KEY_CLOUD_ACCOUNTS = stringPreferencesKey("cloud_accounts_json")
+        private val KEY_PENDING_OAUTH = stringPreferencesKey("cloud_pending_oauth_json")
+        private val KEY_CLOUD_UPLOAD_QUEUE = stringPreferencesKey("cloud_upload_queue_json")
         private val KEY_AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         private val KEY_LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
         private val KEY_SKIPPED_UPDATE_VERSION = stringPreferencesKey("skipped_update_version")

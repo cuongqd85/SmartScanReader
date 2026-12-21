@@ -35,6 +35,8 @@ import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DocumentScanner
@@ -89,6 +91,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.smartscan.reader.data.local.entity.CloudSyncStatus
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.local.entity.SourceType
 import com.smartscan.reader.data.repository.OcrProgress
@@ -98,6 +101,8 @@ import com.smartscan.reader.ui.common.BusyProgressDialog
 import com.smartscan.reader.ui.common.ConfirmDeleteDialog
 import com.smartscan.reader.ui.common.FormatUtils
 import com.smartscan.reader.ui.common.MoveFolderDialog
+import com.smartscan.reader.ui.common.PostScanSaveSheet
+import com.smartscan.reader.ui.common.PreparedPdfExport
 import com.smartscan.reader.ui.common.RenameDocumentDialog
 import com.smartscan.reader.ui.common.ShareHelper
 import kotlinx.coroutines.launch
@@ -119,6 +124,28 @@ fun LibraryScreen(
     var folderTarget by remember { mutableStateOf<DocumentEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<DocumentEntity?>(null) }
     var headerMenuExpanded by remember { mutableStateOf(false) }
+    var pendingSafCreate by remember { mutableStateOf<Pair<PreparedPdfExport, String>?>(null) }
+
+    val safCreateLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        val pending = pendingSafCreate
+        pendingSafCreate = null
+        if (uri != null && pending != null) {
+            viewModel.writePreparedPdfToSafUri(uri, pending.first, pending.second)
+        } else if (pending != null) {
+            if (pending.first.isTemporary) runCatching { pending.first.file.delete() }
+            onOpenDocument(pending.second, false, 0)
+        }
+    }
+
+    val pickSafFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.saveDefaultSafTree(uri)
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
@@ -128,6 +155,17 @@ fun LibraryScreen(
                 }
                 is LibraryEvent.ShowMessage -> {
                     scope.launch { snackbarHostState.showSnackbar(event.message) }
+                }
+                is LibraryEvent.LaunchSafCreateDocument -> {
+                    pendingSafCreate = event.prepared to event.documentId
+                    safCreateLauncher.launch(event.prepared.suggestedFileName)
+                }
+                is LibraryEvent.SharePreparedPdf -> {
+                    ShareHelper.sharePdf(context, event.prepared.file.absolutePath, event.title)
+                        .onFailure { err ->
+                            viewModel.notifyMessage(err.message ?: "Không thể chia sẻ PDF")
+                        }
+                    onOpenDocument(event.documentId, false, 0)
                 }
             }
         }
@@ -368,7 +406,8 @@ fun LibraryScreen(
                         onRename = { renameTarget = it },
                         onMoveFolder = { folderTarget = it },
                         onShare = shareDocument,
-                        onDelete = { deleteTarget = it }
+                        onDelete = { deleteTarget = it },
+                        onRetryCloud = { viewModel.retryCloudUpload(it.id) }
                     )
                 }
 
@@ -409,7 +448,8 @@ fun LibraryScreen(
                                 onRename = { renameTarget = doc },
                                 onMoveFolder = { folderTarget = doc },
                                 onShare = { shareDocument(doc) },
-                                onDelete = { deleteTarget = doc }
+                                onDelete = { deleteTarget = doc },
+                                onRetryCloud = { viewModel.retryCloudUpload(doc.id) }
                             )
                         }
                     }
@@ -434,7 +474,8 @@ fun LibraryScreen(
                                 onRename = { renameTarget = doc },
                                 onMoveFolder = { folderTarget = doc },
                                 onShare = { shareDocument(doc) },
-                                onDelete = { deleteTarget = doc }
+                                onDelete = { deleteTarget = doc },
+                                onRetryCloud = { viewModel.retryCloudUpload(doc.id) }
                             )
                         }
                     }
@@ -445,6 +486,19 @@ fun LibraryScreen(
 
     state.busyMessage?.let { message ->
         BusyProgressDialog(message = message)
+    }
+
+    state.postScanDraft?.let { draft ->
+        PostScanSaveSheet(
+            draft = draft,
+            existingFolders = state.folders,
+            safDefaultFolderLabel = state.settings.safDefaultFolderLabel,
+            hasSafDefaultFolder = state.settings.safDefaultTreeUri.isNotBlank(),
+            cloudAccounts = state.settings.cloudAccounts,
+            onConfirm = { request -> viewModel.confirmPostScanSave(request) },
+            onPickSafFolderFirst = { pickSafFolderLauncher.launch(null) },
+            onDismissOpenViewer = { viewModel.dismissPostScanDraftAndOpen() }
+        )
     }
 
     renameTarget?.let { target ->
@@ -561,7 +615,8 @@ private fun DocumentGridCard(
     onRename: () -> Unit,
     onMoveFolder: () -> Unit,
     onShare: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onRetryCloud: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -597,6 +652,16 @@ private fun DocumentGridCard(
                         progress = progress,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                    )
+                }
+                if (document.cloudSyncStatus != CloudSyncStatus.LOCAL_ONLY) {
+                    CloudSyncBadge(
+                        syncStatus = document.cloudSyncStatus,
+                        remotePath = document.cloudRemotePath,
+                        onRetry = onRetryCloud,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
                             .padding(8.dp)
                     )
                 }
@@ -674,7 +739,8 @@ private fun DocumentListCard(
     onRename: () -> Unit,
     onMoveFolder: () -> Unit,
     onShare: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onRetryCloud: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -727,6 +793,13 @@ private fun DocumentListCard(
                     )
                     ocrProgress?.let { progress ->
                         OcrProgressBadge(progress = progress)
+                    }
+                    if (document.cloudSyncStatus != CloudSyncStatus.LOCAL_ONLY) {
+                        CloudSyncBadge(
+                            syncStatus = document.cloudSyncStatus,
+                            remotePath = document.cloudRemotePath,
+                            onRetry = onRetryCloud
+                        )
                     }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
@@ -847,7 +920,8 @@ private fun SearchResultsList(
     onRename: (DocumentEntity) -> Unit,
     onMoveFolder: (DocumentEntity) -> Unit,
     onShare: (DocumentEntity) -> Unit,
-    onDelete: (DocumentEntity) -> Unit
+    onDelete: (DocumentEntity) -> Unit,
+    onRetryCloud: (DocumentEntity) -> Unit = {}
 ) {
     if (documents.isEmpty() && contentHits.isEmpty() && !isSearchingContent) {
         Box(
@@ -893,7 +967,8 @@ private fun SearchResultsList(
                     onRename = { onRename(doc) },
                     onMoveFolder = { onMoveFolder(doc) },
                     onShare = { onShare(doc) },
-                    onDelete = { onDelete(doc) }
+                    onDelete = { onDelete(doc) },
+                    onRetryCloud = { onRetryCloud(doc) }
                 )
             }
         }
@@ -1051,6 +1126,77 @@ private fun OcrProgressBadge(progress: OcrProgress, modifier: Modifier = Modifie
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onTertiaryContainer
+            )
+        }
+    }
+}
+
+@Composable
+private fun CloudSyncBadge(
+    syncStatus: String,
+    remotePath: String,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val providerHint = remotePath.substringBefore(':', "").takeIf {
+        it.isNotBlank() && remotePath.contains(':')
+    }.orEmpty().ifBlank { "Cloud" }
+    val (bg, fg, label) = when (syncStatus) {
+        CloudSyncStatus.UPLOADING -> Triple(
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer,
+            "Đang tải..."
+        )
+        CloudSyncStatus.SYNCED -> Triple(
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.onPrimaryContainer,
+            providerHint
+        )
+        CloudSyncStatus.FAILED -> Triple(
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
+            "Lỗi tải"
+        )
+        else -> return
+    }
+    Surface(
+        modifier = if (syncStatus == CloudSyncStatus.FAILED) {
+            modifier.clickable(onClick = onRetry)
+        } else {
+            modifier
+        },
+        color = bg,
+        shape = RoundedCornerShape(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            when (syncStatus) {
+                CloudSyncStatus.UPLOADING -> CircularProgressIndicator(
+                    modifier = Modifier.size(9.dp),
+                    strokeWidth = 1.4.dp,
+                    color = fg
+                )
+                CloudSyncStatus.SYNCED -> Icon(
+                    imageVector = Icons.Rounded.CloudDone,
+                    contentDescription = "Đã đồng bộ Cloud",
+                    tint = fg,
+                    modifier = Modifier.size(11.dp)
+                )
+                CloudSyncStatus.FAILED -> Icon(
+                    imageVector = Icons.Rounded.CloudOff,
+                    contentDescription = "Thử lại tải lên Cloud",
+                    tint = fg,
+                    modifier = Modifier.size(11.dp)
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = fg,
+                maxLines = 1
             )
         }
     }

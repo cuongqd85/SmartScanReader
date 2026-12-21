@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.entity.DocumentEntity
@@ -12,14 +13,21 @@ import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.domain.ai.AiDocumentNamingService
+import com.smartscan.reader.domain.cloud.CloudUploadManager
+import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfImportHelper
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.scanner.ScanResultData
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.scanner.TitleNamingOptions
 import com.smartscan.reader.domain.search.ContentSearchHit
 import com.smartscan.reader.ui.common.FormatUtils
+import com.smartscan.reader.ui.common.PostScanSaveCoordinator
+import com.smartscan.reader.ui.common.PostScanSaveDraft
+import com.smartscan.reader.ui.common.PostScanSaveRequest
+import com.smartscan.reader.ui.common.PreparedPdfExport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -55,7 +63,9 @@ data class LibraryUiState(
     val selectedFolder: String? = null,
     val isGridView: Boolean = true,
     val isLoading: Boolean = true,
-    val busyMessage: String? = null
+    val busyMessage: String? = null,
+    val postScanDraft: PostScanSaveDraft? = null,
+    val settings: AppSettings = AppSettings()
 )
 
 private data class ContentSearchState(
@@ -70,6 +80,8 @@ sealed interface LibraryEvent {
         val initialPageIndex: Int = 0
     ) : LibraryEvent
     data class ShowMessage(val message: String) : LibraryEvent
+    data class LaunchSafCreateDocument(val prepared: PreparedPdfExport, val documentId: String) : LibraryEvent
+    data class SharePreparedPdf(val prepared: PreparedPdfExport, val title: String, val documentId: String) : LibraryEvent
 }
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
@@ -80,13 +92,18 @@ class LibraryViewModel(
     private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator(),
     private val smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator(),
     private val aiDocumentNamingService: AiDocumentNamingService? = null,
-    private val ocrRepository: OcrRepository? = null
+    private val ocrRepository: OcrRepository? = null,
+    private val safStorageConnector: SafStorageConnector? = null,
+    private val cloudUploadManager: CloudUploadManager? = null,
+    private val postScanSaveCoordinator: PostScanSaveCoordinator? = null
 ) : ViewModel() {
 
     private val searchQuery = MutableStateFlow("")
     private val selectedFolder = MutableStateFlow<String?>(null)
     private val isGridView = MutableStateFlow(true)
     private val busyMessage = MutableStateFlow<String?>(null)
+    private val postScanDraft = MutableStateFlow<PostScanSaveDraft?>(null)
+    private val settingsState = settingsDataStore?.settingsFlow ?: MutableStateFlow(AppSettings())
 
     private val _events = MutableSharedFlow<LibraryEvent>()
     val events: SharedFlow<LibraryEvent> = _events.asSharedFlow()
@@ -145,17 +162,27 @@ class LibraryViewModel(
         )
     }
 
+    private val extraUiFlow = combine(
+        busyMessage,
+        postScanDraft,
+        settingsState
+    ) { busy, draft, settings ->
+        Triple(busy, draft, settings)
+    }
+
     val uiState: StateFlow<LibraryUiState> = combine(
         baseStateFlow,
         contentSearchFlow,
         activeOcrFlow,
-        busyMessage
-    ) { base, contentSearch, activeOcr, busy ->
+        extraUiFlow
+    ) { base, contentSearch, activeOcr, extra ->
         base.copy(
             contentHits = if (base.searchQuery.isBlank()) emptyList() else contentSearch.hits,
             isSearchingContent = if (base.searchQuery.isBlank()) false else contentSearch.isSearching,
             activeDocumentOcr = activeOcr,
-            busyMessage = busy
+            busyMessage = extra.first,
+            postScanDraft = extra.second,
+            settings = extra.third
         )
     }.stateIn(
         scope = viewModelScope,
@@ -205,6 +232,7 @@ class LibraryViewModel(
                 folderName = targetFolder,
                 initialFilter = targetFilter,
                 autoDeskew = settings?.autoEnhanceTextOnImport == true,
+                qualityPreset = settings?.pdfQualityPreset ?: PdfQualityPreset.STANDARD,
                 onProgress = { current, total ->
                     busyMessage.value = "Đang lưu trang $current/$total..."
                 }
@@ -212,6 +240,8 @@ class LibraryViewModel(
             result.onSuccess { doc ->
                 var finalDoc = doc
                 var usedSmartTitle = false
+                var suggestedTitles: List<String> = emptyList()
+                var suggestedFolder = ""
                 if (autoNameEnabled && doc.coverImagePath.isNotBlank()) {
                     busyMessage.value = "Đang đọc tiêu đề trang 1..."
                     val coverFile = File(doc.coverImagePath)
@@ -243,6 +273,8 @@ class LibraryViewModel(
                         aiResult.onSuccess { rec ->
                             bestTitle = rec.title
                             hasUsefulTitle = true
+                            suggestedTitles = rec.alternativeTitles
+                            suggestedFolder = rec.suggestedFolder
                             repository.updateDocumentAiMetadata(
                                 documentId = doc.id,
                                 docCategory = rec.category,
@@ -272,6 +304,12 @@ class LibraryViewModel(
                             usedSmartTitle = true
                         }
                     }
+                    if (suggestedTitles.isEmpty() && hasUsefulTitle) {
+                        suggestedTitles = listOfNotNull(
+                            smartResult.title.takeIf { it != finalDoc.title },
+                            smartResult.summary.takeIf { it.isNotBlank() && it != finalDoc.title }
+                        )
+                    }
                 }
                 busyMessage.value = null
                 val autoOcrEnabled = settings?.autoOcrAfterImport ?: true
@@ -280,14 +318,25 @@ class LibraryViewModel(
                 } else {
                     false
                 }
-                val baseMsg = if (usedSmartTitle) {
-                    "Đã tự đặt tên: \"${finalDoc.title}\""
+                val promptSave = settings?.promptSaveDestinationAfterScan ?: true
+                if (promptSave && postScanSaveCoordinator != null) {
+                    postScanDraft.value = PostScanSaveDraft(
+                        document = finalDoc,
+                        suggestedTitles = suggestedTitles,
+                        suggestedFolder = suggestedFolder,
+                        autoTitled = usedSmartTitle,
+                        initialQualityPreset = settings?.pdfQualityPreset ?: PdfQualityPreset.STANDARD
+                    )
                 } else {
-                    "Đã lưu \"${finalDoc.title}\" (${finalDoc.pageCount} trang)"
+                    val baseMsg = if (usedSmartTitle) {
+                        "Đã tự đặt tên: \"${finalDoc.title}\""
+                    } else {
+                        "Đã lưu \"${finalDoc.title}\" (${finalDoc.pageCount} trang)"
+                    }
+                    val savedMsg = if (startedAutoOcr) "$baseMsg • Đang OCR nền..." else baseMsg
+                    _events.emit(LibraryEvent.ShowMessage(savedMsg))
+                    _events.emit(LibraryEvent.OpenDocument(finalDoc.id, autoTitled = usedSmartTitle))
                 }
-                val savedMsg = if (startedAutoOcr) "$baseMsg • Đang OCR nền..." else baseMsg
-                _events.emit(LibraryEvent.ShowMessage(savedMsg))
-                _events.emit(LibraryEvent.OpenDocument(finalDoc.id, autoTitled = usedSmartTitle))
             }.onFailure { err ->
                 busyMessage.value = null
                 _events.emit(LibraryEvent.ShowMessage("Lỗi khi lưu bản quét: ${err.message ?: "Không rõ"}"))
@@ -349,19 +398,28 @@ class LibraryViewModel(
                 val saved = repository.saveImportedPdf(imported, folderName = targetFolder)
                 busyMessage.value = null
                 saved.onSuccess { doc ->
-                    val autoOcrEnabled = settingsDataStore?.getSettings()?.autoOcrAfterImport ?: true
+                    val settings = settingsDataStore?.getSettings()
+                    val autoOcrEnabled = settings?.autoOcrAfterImport ?: true
                     val startedAutoOcr = if (autoOcrEnabled) {
                         ocrRepository?.enqueueBackgroundOcr(doc.id, OcrMode.MLKIT_OFFLINE) == true
                     } else {
                         false
                     }
-                    val message = if (startedAutoOcr) {
-                        "Đã nhập \"${doc.title}\" (${doc.pageCount} trang) • Đang OCR nền..."
+                    val promptSave = settings?.promptSaveDestinationAfterScan ?: true
+                    if (promptSave && postScanSaveCoordinator != null) {
+                        postScanDraft.value = PostScanSaveDraft(
+                            document = doc,
+                            initialQualityPreset = settings?.pdfQualityPreset ?: PdfQualityPreset.STANDARD
+                        )
                     } else {
-                        "Đã nhập \"${doc.title}\" (${doc.pageCount} trang)"
+                        val message = if (startedAutoOcr) {
+                            "Đã nhập \"${doc.title}\" (${doc.pageCount} trang) • Đang OCR nền..."
+                        } else {
+                            "Đã nhập \"${doc.title}\" (${doc.pageCount} trang)"
+                        }
+                        _events.emit(LibraryEvent.ShowMessage(message))
+                        _events.emit(LibraryEvent.OpenDocument(doc.id))
                     }
-                    _events.emit(LibraryEvent.ShowMessage(message))
-                    _events.emit(LibraryEvent.OpenDocument(doc.id))
                 }.onFailure { err ->
                     repository.documentDirectory(docId).deleteRecursively()
                     _events.emit(LibraryEvent.ShowMessage("Lỗi lưu PDF: ${err.message ?: "Không rõ"}"))
@@ -402,6 +460,84 @@ class LibraryViewModel(
         }
     }
 
+    fun dismissPostScanDraftAndOpen() {
+        val draft = postScanDraft.value ?: return
+        postScanDraft.value = null
+        viewModelScope.launch {
+            _events.emit(LibraryEvent.OpenDocument(draft.document.id, autoTitled = draft.autoTitled))
+        }
+    }
+
+    fun confirmPostScanSave(request: PostScanSaveRequest) {
+        val coordinator = postScanSaveCoordinator ?: run {
+            dismissPostScanDraftAndOpen()
+            return
+        }
+        postScanDraft.value = null
+        viewModelScope.launch {
+            busyMessage.value = "Đang hoàn tất lưu tài liệu..."
+            val result = coordinator.execute(request) { progress ->
+                busyMessage.value = progress
+            }
+            busyMessage.value = null
+            result.onSuccess { outcome ->
+                _events.emit(LibraryEvent.ShowMessage(outcome.message))
+                when {
+                    outcome.pendingSafCreate != null ->
+                        _events.emit(LibraryEvent.LaunchSafCreateDocument(outcome.pendingSafCreate, outcome.document.id))
+                    outcome.pendingShare != null ->
+                        _events.emit(LibraryEvent.SharePreparedPdf(outcome.pendingShare, outcome.document.title, outcome.document.id))
+                    outcome.shouldOpenViewer ->
+                        _events.emit(LibraryEvent.OpenDocument(outcome.document.id, autoTitled = request.autoTitled))
+                }
+            }.onFailure { err ->
+                _events.emit(LibraryEvent.ShowMessage(err.message ?: "Không thể hoàn tất lưu tài liệu."))
+                _events.emit(LibraryEvent.OpenDocument(request.document.id, autoTitled = request.autoTitled))
+            }
+        }
+    }
+
+    fun saveDefaultSafTree(treeUri: Uri) {
+        val connector = safStorageConnector ?: return
+        val ds = settingsDataStore ?: return
+        viewModelScope.launch {
+            connector.takePersistableTreePermission(treeUri)
+                .onSuccess { label ->
+                    ds.setSafDefaultFolder(treeUri.toString(), label)
+                    _events.emit(LibraryEvent.ShowMessage("Đã đặt thư mục lưu mặc định: \"$label\""))
+                }
+                .onFailure { err ->
+                    _events.emit(LibraryEvent.ShowMessage(err.message ?: "Không thể lưu quyền thư mục."))
+                }
+        }
+    }
+
+    fun writePreparedPdfToSafUri(targetUri: Uri, prepared: PreparedPdfExport, openDocumentId: String?) {
+        val connector = safStorageConnector ?: return
+        viewModelScope.launch {
+            busyMessage.value = "Đang lưu PDF ra thư mục đã chọn..."
+            val res = connector.writeFileToDocumentUri(targetUri, prepared.file)
+            if (prepared.isTemporary) runCatching { prepared.file.delete() }
+            busyMessage.value = null
+            res.onSuccess {
+                _events.emit(LibraryEvent.ShowMessage("Đã lưu \"${prepared.suggestedFileName}\" thành công"))
+                if (openDocumentId != null) {
+                    _events.emit(LibraryEvent.OpenDocument(openDocumentId))
+                }
+            }.onFailure { err ->
+                _events.emit(LibraryEvent.ShowMessage(err.message ?: "Không thể ghi tệp PDF."))
+            }
+        }
+    }
+
+    fun retryCloudUpload(documentId: String) {
+        val manager = cloudUploadManager ?: return
+        viewModelScope.launch {
+            manager.retryDocument(documentId)
+            _events.emit(LibraryEvent.ShowMessage("Đang thử tải lại tài liệu lên Cloud..."))
+        }
+    }
+
     fun notifyMessage(message: String) {
         viewModelScope.launch {
             _events.emit(LibraryEvent.ShowMessage(message))
@@ -416,7 +552,10 @@ class LibraryViewModel(
             sampleDocumentGenerator: SampleDocumentGenerator,
             smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator(),
             aiDocumentNamingService: AiDocumentNamingService? = null,
-            ocrRepository: OcrRepository? = null
+            ocrRepository: OcrRepository? = null,
+            safStorageConnector: SafStorageConnector? = null,
+            cloudUploadManager: CloudUploadManager? = null,
+            postScanSaveCoordinator: PostScanSaveCoordinator? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -427,7 +566,10 @@ class LibraryViewModel(
                     sampleDocumentGenerator = sampleDocumentGenerator,
                     smartTitleGenerator = smartTitleGenerator,
                     aiDocumentNamingService = aiDocumentNamingService,
-                    ocrRepository = ocrRepository
+                    ocrRepository = ocrRepository,
+                    safStorageConnector = safStorageConnector,
+                    cloudUploadManager = cloudUploadManager,
+                    postScanSaveCoordinator = postScanSaveCoordinator
                 ) as T
             }
         }

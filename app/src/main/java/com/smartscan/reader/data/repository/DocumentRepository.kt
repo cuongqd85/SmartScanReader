@@ -11,6 +11,7 @@ import com.smartscan.reader.domain.scanner.ImageQualityResult
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.PdfBuilder
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -58,6 +59,7 @@ class DocumentRepository(
         folderName: String = "",
         initialFilter: PageFilter = PageFilter.ORIGINAL,
         autoDeskew: Boolean = false,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.HIGH,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): Result<DocumentEntity> = withContext(ioDispatcher) {
         runCatching {
@@ -112,9 +114,13 @@ class DocumentRepository(
                     )
                 }
 
-                // Nếu giữ nguyên ảnh gốc và ML Kit đã tạo PDF sẵn thì sao chép thẳng cho nhanh.
+                // Nếu giữ nguyên ảnh gốc và ML Kit đã tạo PDF sẵn (và không chọn nén nhẹ/cân bằng khác) thì sao chép thẳng cho nhanh.
                 var copiedScannerPdf = false
-                if (initialFilter == PageFilter.ORIGINAL && !autoDeskew && pdfStreamProvider != null) {
+                if (initialFilter == PageFilter.ORIGINAL &&
+                    !autoDeskew &&
+                    qualityPreset == PdfQualityPreset.HIGH &&
+                    pdfStreamProvider != null
+                ) {
                     val stream = pdfStreamProvider()
                     if (stream != null) {
                         stream.use { input ->
@@ -127,7 +133,11 @@ class DocumentRepository(
                     }
                 }
                 if (!copiedScannerPdf) {
-                    pdfBuilder.buildPdf(pages.map { File(it.imagePath) }, pdfFile).getOrThrow()
+                    pdfBuilder.buildPdf(
+                        imageFiles = pages.map { File(it.imagePath) },
+                        outputFile = pdfFile,
+                        qualityPreset = qualityPreset
+                    ).getOrThrow()
                 }
 
                 val cleanTitle = title.trim().ifEmpty { "Tài liệu scan" }
@@ -616,7 +626,10 @@ class DocumentRepository(
         }
     }
 
-    suspend fun rebuildDocumentPdf(documentId: String): Result<File> = withContext(ioDispatcher) {
+    suspend fun rebuildDocumentPdf(
+        documentId: String,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
+    ): Result<File> = withContext(ioDispatcher) {
         runCatching {
             val document = documentDao.getDocumentById(documentId)
                 ?: error("Không tìm thấy tài liệu")
@@ -625,7 +638,11 @@ class DocumentRepository(
             val pdfFile = File(
                 document.pdfPath.ifEmpty { File(documentDirectory(documentId), "document.pdf").absolutePath }
             )
-            val built = pdfBuilder.buildPdf(pages.map { File(it.imagePath) }, pdfFile).getOrThrow()
+            val built = pdfBuilder.buildPdf(
+                imageFiles = pages.map { File(it.imagePath) },
+                outputFile = pdfFile,
+                qualityPreset = qualityPreset
+            ).getOrThrow()
             documentDao.updateDocumentMeta(
                 documentId = documentId,
                 pdfPath = built.absolutePath,
@@ -634,6 +651,22 @@ class DocumentRepository(
                 updatedAt = clock()
             )
             built
+        }
+    }
+
+    suspend fun exportCompressedPdf(
+        documentId: String,
+        outputFile: File,
+        qualityPreset: PdfQualityPreset
+    ): Result<File> = withContext(ioDispatcher) {
+        runCatching {
+            val pages = documentDao.getPagesByDocument(documentId)
+            require(pages.isNotEmpty()) { "Tài liệu không có trang ảnh nào" }
+            pdfBuilder.buildPdf(
+                imageFiles = pages.map { File(it.imagePath) },
+                outputFile = outputFile,
+                qualityPreset = qualityPreset
+            ).getOrThrow()
         }
     }
 
@@ -663,6 +696,21 @@ class DocumentRepository(
                 documentId = documentId,
                 docCategory = docCategory.trim(),
                 aiSummary = aiSummary.trim(),
+                updatedAt = clock()
+            )
+        }
+    }
+
+    suspend fun updateDocumentCloudSync(
+        documentId: String,
+        cloudSyncStatus: String,
+        cloudRemotePath: String
+    ): Result<Unit> = withContext(ioDispatcher) {
+        runCatching {
+            documentDao.updateDocumentCloudSync(
+                documentId = documentId,
+                cloudSyncStatus = cloudSyncStatus.trim(),
+                cloudRemotePath = cloudRemotePath.trim(),
                 updatedAt = clock()
             )
         }

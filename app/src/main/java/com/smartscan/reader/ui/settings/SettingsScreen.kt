@@ -103,6 +103,7 @@ import com.smartscan.reader.domain.ai.AiTaskType
 import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.branding.AppIconManager
 import com.smartscan.reader.domain.branding.AppIconOption
+import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.scanner.PageFilter
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -150,6 +151,15 @@ fun SettingsScreen(
     var pendingExportPassword by remember { mutableStateOf<String?>(null) }
     var showImportAiDialog by remember { mutableStateOf(false) }
     var importedJsonDraft by remember { mutableStateOf("") }
+    var cloudGuideProvider by remember { mutableStateOf<CloudProviderType?>(null) }
+
+    val pickSafDefaultFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.saveDefaultSafTree(uri)
+        }
+    }
 
     val exportAiConfigLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -1210,6 +1220,27 @@ fun SettingsScreen(
                 }
             }
 
+            // 2b. Liên kết Cloud & Nơi lưu mặc định (Lớp 1 SAF + Lớp 2 OAuth 2.0 PKCE)
+            CloudSettingsCard(
+                settings = state.settings,
+                hasBuildConfigClientId = viewModel::hasBuildConfigClientId,
+                isCheckingCloud = state.cloudBusyProvider,
+                onTogglePromptSaveAfterScan = viewModel::setPromptSaveDestinationAfterScan,
+                onSelectPdfQualityPreset = viewModel::setPdfQualityPreset,
+                onPickSafFolder = { pickSafDefaultFolderLauncher.launch(null) },
+                onClearSafFolder = viewModel::clearDefaultSafTree,
+                onSaveClientId = viewModel::saveCloudClientId,
+                onConnectOAuth = { provider, clientId ->
+                    viewModel.startCloudOAuth(context, provider, clientId)
+                },
+                onTestConnection = viewModel::testCloudConnection,
+                onDisconnect = viewModel::disconnectCloud,
+                onOpenFolderPicker = viewModel::openCloudFolderPicker,
+                onOpenGuide = { cloudGuideProvider = it },
+                onRetryQueue = viewModel::retryAllCloudUploads,
+                onClearFailedQueue = viewModel::clearFailedCloudUploads
+            )
+
             // 3. Dịch Offline Anh – Việt (ML Kit)
             SettingsCard(
                 icon = Icons.Rounded.Translate,
@@ -1694,6 +1725,28 @@ fun SettingsScreen(
         )
     }
 
+    cloudGuideProvider?.let { cloudType ->
+        CloudOAuthGuideSheet(
+            provider = cloudType,
+            onDismiss = { cloudGuideProvider = null },
+            onMessage = { viewModel.showStatusMessage(it) }
+        )
+    }
+
+    state.folderPickerProvider?.let { pickerProvider ->
+        CloudFolderPickerDialog(
+            provider = pickerProvider,
+            folders = state.folderPickerItems,
+            currentFolderId = state.settings.cloudAccountFor(pickerProvider).defaultFolderId,
+            isLoading = state.isLoadingCloudFolders,
+            errorMessage = state.cloudFoldersError,
+            onSelectFolder = { folder -> viewModel.selectCloudDefaultFolder(pickerProvider, folder) },
+            onCreateFolder = { name -> viewModel.createCloudFolderAndSelect(pickerProvider, name) },
+            onRefresh = { viewModel.refreshCloudFolders(pickerProvider) },
+            onDismiss = { viewModel.dismissCloudFolderPicker() }
+        )
+    }
+
     if (showExportAiDialog) {
         ExportAiConfigDialog(
             onExportFile = { pw ->
@@ -1812,7 +1865,7 @@ private fun StatusBanner(
 }
 
 @Composable
-private fun SettingsCard(
+internal fun SettingsCard(
     icon: ImageVector,
     title: String,
     subtitle: String,

@@ -93,4 +93,37 @@ class PdfBuilderTest {
         assertEquals("original-content", out.readText())
         assertFalse(File(out.parentFile, "${out.name}.tmp").exists())
     }
+
+    @Test
+    fun pdfQualityPresetValuesAndBackendDimensionPropagation() {
+        assertEquals(1400, PdfQualityPreset.COMPACT.maxBitmapDimension)
+        assertEquals(1800, PdfQualityPreset.STANDARD.maxBitmapDimension)
+        assertEquals(2480, PdfQualityPreset.HIGH.maxBitmapDimension)
+        assertEquals(PdfQualityPreset.STANDARD, PdfQualityPreset.fromName("UNKNOWN"))
+        assertEquals(PdfQualityPreset.COMPACT, PdfQualityPreset.fromName("COMPACT"))
+
+        val p1 = tempFolder.newFile("q1.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val capturedDimensions = mutableListOf<Int>()
+        val recordingBackend = object : PdfWriterBackend {
+            override fun writePdf(imageFiles: List<File>, outputTempFile: File, marginPt: Float): Int = 0
+            override fun writePdf(
+                imageFiles: List<File>,
+                outputTempFile: File,
+                marginPt: Float,
+                maxBitmapDimension: Int
+            ): Int {
+                capturedDimensions += maxBitmapDimension
+                outputTempFile.writeText("PDF:$maxBitmapDimension")
+                return imageFiles.size
+            }
+        }
+
+        PdfQualityPreset.entries.forEach { preset ->
+            val out = File(tempFolder.root, "out_${preset.name}.pdf")
+            val res = PdfBuilder(recordingBackend).buildPdf(listOf(p1), out, qualityPreset = preset)
+            assertTrue(res.isSuccess)
+            assertEquals("PDF:${preset.maxBitmapDimension}", out.readText())
+        }
+        assertEquals(listOf(1400, 1800, 2480), capturedDimensions)
+    }
 }

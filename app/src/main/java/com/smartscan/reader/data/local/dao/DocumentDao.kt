@@ -45,6 +45,17 @@ interface DocumentDao {
     )
 
     @Query(
+        "UPDATE documents SET cloudSyncStatus = :cloudSyncStatus, cloudRemotePath = :cloudRemotePath, " +
+            "updatedAt = :updatedAt WHERE id = :documentId"
+    )
+    suspend fun updateDocumentCloudSync(
+        documentId: String,
+        cloudSyncStatus: String,
+        cloudRemotePath: String,
+        updatedAt: Long
+    )
+
+    @Query(
         "UPDATE documents SET pdfPath = :pdfPath, coverImagePath = :coverImagePath, " +
             "pageCount = :pageCount, updatedAt = :updatedAt WHERE id = :documentId"
     )

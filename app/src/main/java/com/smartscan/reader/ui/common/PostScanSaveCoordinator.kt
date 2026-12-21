@@ -1,0 +1,250 @@
+package com.smartscan.reader.ui.common
+
+import com.smartscan.reader.data.local.OcrMode
+import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.data.local.entity.DocumentEntity
+import com.smartscan.reader.data.repository.DocumentRepository
+import com.smartscan.reader.data.repository.OcrRepository
+import com.smartscan.reader.domain.cloud.CloudFileNameHelper
+import com.smartscan.reader.domain.cloud.CloudProviderType
+import com.smartscan.reader.domain.cloud.CloudUploadManager
+import com.smartscan.reader.domain.cloud.SafStorageConnector
+import com.smartscan.reader.domain.export.SearchablePdfExporter
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+data class PreparedPdfExport(
+    val file: File,
+    val suggestedFileName: String,
+    val isTemporary: Boolean
+)
+
+data class PostScanExecutionOutcome(
+    val document: DocumentEntity,
+    val message: String,
+    val pendingSafCreate: PreparedPdfExport? = null,
+    val pendingShare: PreparedPdfExport? = null,
+    val shouldOpenViewer: Boolean = true
+)
+
+/**
+ * Điều phối chung luồng "Hoàn tất & Chọn nơi lưu" cho cả Scan, Import PDF và Share Intent:
+ * cập nhật tên/thư mục, chuẩn bị PDF theo định dạng & mức nén, rồi xuất ra SAF / Cloud / Share Sheet.
+ */
+class PostScanSaveCoordinator(
+    private val documentRepository: DocumentRepository,
+    private val ocrRepository: OcrRepository,
+    private val settingsDataStore: SettingsDataStore,
+    private val searchablePdfExporter: SearchablePdfExporter,
+    private val safStorageConnector: SafStorageConnector,
+    private val cloudUploadManager: CloudUploadManager,
+    private val exportsDir: File
+) {
+    suspend fun execute(
+        request: PostScanSaveRequest,
+        onProgress: (String) -> Unit = {}
+    ): Result<PostScanExecutionOutcome> = runCatching {
+        var doc = request.document
+        val cleanTitle = request.finalTitle.trim().ifBlank { doc.title }
+        if (cleanTitle != doc.title) {
+            documentRepository.renameDocument(doc.id, cleanTitle).getOrThrow()
+            doc = doc.copy(title = cleanTitle)
+        }
+        val cleanFolder = request.finalFolder.trim()
+        if (cleanFolder != doc.folderName) {
+            documentRepository.moveDocumentToFolder(doc.id, cleanFolder).getOrThrow()
+            doc = doc.copy(folderName = cleanFolder)
+        }
+
+        val settings = settingsDataStore.getSettings()
+        when (val dest = request.destination) {
+            PostScanDestination.AppOnly -> {
+                if (request.outputFormat == PostScanOutputFormat.SEARCHABLE_PDF) {
+                    onProgress("Đang tạo bản Searchable PDF...")
+                    val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
+                    if (prepared.isTemporary && prepared.file.exists()) {
+                        // Thay thế không làm mất file gốc — chỉ thông báo sẵn sàng.
+                        PostScanExecutionOutcome(
+                            document = doc,
+                            message = "Đã lưu \"${doc.title}\" và tạo sẵn Searchable PDF",
+                            pendingShare = null
+                        )
+                    } else {
+                        PostScanExecutionOutcome(doc, "Đã lưu \"${doc.title}\" trong thư viện")
+                    }
+                } else {
+                    PostScanExecutionOutcome(
+                        document = doc,
+                        message = "Đã lưu \"${doc.title}\" (${doc.pageCount} trang)"
+                    )
+                }
+            }
+
+            PostScanDestination.SafDefaultFolder -> {
+                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
+                onProgress("Đang lưu vào thư mục máy...")
+                val saved = safStorageConnector.saveFileToTreeUri(
+                    treeUriString = settings.safDefaultTreeUri,
+                    sourceFile = prepared.file,
+                    desiredFileName = prepared.suggestedFileName
+                ).getOrElse { err ->
+                    if (prepared.isTemporary) runCatching { prepared.file.delete() }
+                    throw err
+                }
+                if (prepared.isTemporary) runCatching { prepared.file.delete() }
+                PostScanExecutionOutcome(
+                    document = doc,
+                    message = "Đã lưu \"${saved.fileName}\" vào \"${saved.folderLabel}\""
+                )
+            }
+
+            PostScanDestination.SafCreateDocument -> {
+                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
+                PostScanExecutionOutcome(
+                    document = doc,
+                    message = "Chọn nơi lưu cho \"${prepared.suggestedFileName}\"",
+                    pendingSafCreate = prepared,
+                    shouldOpenViewer = false
+                )
+            }
+
+            is PostScanDestination.DirectCloud -> {
+                val account = settings.cloudAccountFor(dest.provider)
+                require(account.isConnected) {
+                    "Chưa liên kết ${dest.provider.displayName}. Vào Cài đặt → Liên kết Cloud."
+                }
+                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
+                val targetFolder = account.toTargetFolder()
+                val task = cloudUploadManager.enqueueUpload(
+                    documentId = doc.id,
+                    documentTitle = if (request.outputFormat == PostScanOutputFormat.SEARCHABLE_PDF) {
+                        "${doc.title}_searchable"
+                    } else {
+                        doc.title
+                    },
+                    filePath = prepared.file.absolutePath,
+                    provider = dest.provider,
+                    folder = targetFolder,
+                    deleteFileAfterUpload = prepared.isTemporary
+                )
+                PostScanExecutionOutcome(
+                    document = doc,
+                    message = "Đang tải \"${task.fileName}\" lên ${dest.provider.displayName} (${task.folderName})..."
+                )
+            }
+
+            PostScanDestination.ShareNow -> {
+                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
+                PostScanExecutionOutcome(
+                    document = doc,
+                    message = "Đang mở bảng chia sẻ...",
+                    pendingShare = prepared,
+                    shouldOpenViewer = false
+                )
+            }
+        }
+    }
+
+    suspend fun preparePdfFile(
+        doc: DocumentEntity,
+        outputFormat: PostScanOutputFormat,
+        qualityPreset: PdfQualityPreset,
+        onProgress: (String) -> Unit = {}
+    ): PreparedPdfExport = withContext(Dispatchers.IO) {
+        if (!exportsDir.exists()) exportsDir.mkdirs()
+
+        if (outputFormat == PostScanOutputFormat.SEARCHABLE_PDF) {
+            var exportPages = ocrRepository.getDocumentExportPages(doc.id)
+            if (exportPages.sumOf { it.paragraphs.size } == 0) {
+                if (ocrRepository.isDocumentOcrRunning(doc.id)) {
+                    onProgress("Đang chờ OCR nền hoàn tất...")
+                    var waitedMs = 0L
+                    while (ocrRepository.isDocumentOcrRunning(doc.id) && waitedMs < 30_000L) {
+                        kotlinx.coroutines.delay(400L)
+                        waitedMs += 400L
+                    }
+                    exportPages = ocrRepository.getDocumentExportPages(doc.id)
+                }
+                if (exportPages.sumOf { it.paragraphs.size } == 0) {
+                    onProgress("Đang chạy OCR Offline để tạo Searchable PDF...")
+                    ocrRepository.runOcrForDocument(
+                        documentId = doc.id,
+                        modeOverride = OcrMode.MLKIT_OFFLINE,
+                        skipAlreadyDone = true
+                    ).getOrThrow()
+                    exportPages = ocrRepository.getDocumentExportPages(doc.id)
+                }
+            }
+            onProgress("Đang xuất Searchable PDF (${qualityPreset.shortLabel})...")
+            val exported = searchablePdfExporter.export(
+                documentTitle = doc.title,
+                pages = exportPages,
+                outputDir = exportsDir,
+                qualityPreset = qualityPreset
+            ).getOrThrow()
+            PreparedPdfExport(
+                file = exported,
+                suggestedFileName = CloudFileNameHelper.buildSafePdfFileName(doc.title, suffix = "_searchable"),
+                isTemporary = true
+            )
+        } else {
+            val safeName = CloudFileNameHelper.buildSafePdfFileName(doc.title)
+            val pages = documentRepository.getPages(doc.id)
+            val sourcePdf = File(doc.pdfPath)
+            if (pages.isNotEmpty()) {
+                onProgress("Đang nén PDF (${qualityPreset.shortLabel})...")
+                val compressedOut = File(exportsDir, "${doc.id}_${qualityPreset.name.lowercase()}_$safeName")
+                val built = documentRepository.exportCompressedPdf(
+                    documentId = doc.id,
+                    outputFile = compressedOut,
+                    qualityPreset = qualityPreset
+                )
+                if (built.isSuccess) {
+                    return@withContext PreparedPdfExport(
+                        file = built.getOrThrow(),
+                        suggestedFileName = safeName,
+                        isTemporary = true
+                    )
+                }
+            }
+            require(sourcePdf.exists() && sourcePdf.length() > 0L) {
+                "Không tìm thấy tệp PDF gốc của tài liệu."
+            }
+            PreparedPdfExport(
+                file = sourcePdf,
+                suggestedFileName = safeName,
+                isTemporary = false
+            )
+        }
+    }
+
+    suspend fun uploadExistingOrCompressedToCloud(
+        doc: DocumentEntity,
+        provider: CloudProviderType,
+        qualityPreset: PdfQualityPreset,
+        onProgress: (String) -> Unit = {}
+    ): Result<String> = runCatching {
+        val settings = settingsDataStore.getSettings()
+        val account = settings.cloudAccountFor(provider)
+        require(account.isConnected) {
+            "Chưa liên kết ${provider.displayName}. Hãy kết nối trong Cài đặt."
+        }
+        val prepared = preparePdfFile(
+            doc = doc,
+            outputFormat = PostScanOutputFormat.ORIGINAL_PDF,
+            qualityPreset = qualityPreset,
+            onProgress = onProgress
+        )
+        val task = cloudUploadManager.enqueueUpload(
+            documentId = doc.id,
+            documentTitle = doc.title,
+            filePath = prepared.file.absolutePath,
+            provider = provider,
+            folder = account.toTargetFolder(),
+            deleteFileAfterUpload = prepared.isTemporary
+        )
+        "Đã đưa \"${task.fileName}\" vào hàng đợi tải lên ${provider.displayName} (${task.folderName})"
+    }
+}

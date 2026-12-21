@@ -3,6 +3,8 @@ package com.smartscan.reader.ui.navigation
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -27,6 +29,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -41,12 +44,17 @@ import com.smartscan.reader.AppContainer
 import com.smartscan.reader.BuildConfig
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.domain.cloud.CloudUploadEvent
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.share.IncomingSharePayload
 import com.smartscan.reader.domain.update.AppUpdateInfo
 import com.smartscan.reader.domain.update.UpdateCheckResult
 import com.smartscan.reader.domain.update.UpdateDownloadState
 import com.smartscan.reader.ui.common.BusyProgressDialog
+import com.smartscan.reader.ui.common.PostScanSaveDraft
+import com.smartscan.reader.ui.common.PostScanSaveSheet
+import com.smartscan.reader.ui.common.PreparedPdfExport
+import com.smartscan.reader.ui.common.ShareHelper
 import com.smartscan.reader.ui.common.UpdateAvailableDialog
 import com.smartscan.reader.ui.library.LibraryScreen
 import com.smartscan.reader.ui.library.LibraryViewModel
@@ -76,8 +84,11 @@ private val topLevelDestinations = listOf(
 fun AppNavGraph(
     container: AppContainer,
     incomingShareIntent: Intent? = null,
-    onConsumeIncomingShareIntent: () -> Unit = {}
+    onConsumeIncomingShareIntent: () -> Unit = {},
+    oauthRedirectUri: String? = null,
+    onConsumeOAuthRedirectUri: () -> Unit = {}
 ) {
+    val context = LocalContext.current
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
@@ -96,6 +107,84 @@ fun AppNavGraph(
     var autoDownloadJob by remember { mutableStateOf<Job?>(null) }
     var sharePayload by remember { mutableStateOf<IncomingSharePayload?>(null) }
     var shareBusyMessage by remember { mutableStateOf<String?>(null) }
+    var sharePostScanDraft by remember { mutableStateOf<PostScanSaveDraft?>(null) }
+    var pendingShareSafCreate by remember { mutableStateOf<Pair<PreparedPdfExport, String>?>(null) }
+
+    val allFolders = remember(allDocuments) {
+        allDocuments.map { it.folderName }.filter { it.isNotBlank() }.distinct().sorted()
+    }
+
+    val shareSafCreateLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        val pending = pendingShareSafCreate
+        pendingShareSafCreate = null
+        if (uri != null && pending != null) {
+            scope.launch {
+                shareBusyMessage = "Đang lưu PDF ra thư mục đã chọn..."
+                val res = container.safStorageConnector.writeFileToDocumentUri(uri, pending.first.file)
+                if (pending.first.isTemporary) runCatching { pending.first.file.delete() }
+                shareBusyMessage = null
+                res.onSuccess {
+                    globalSnackbarHostState.showSnackbar("Đã lưu \"${pending.first.suggestedFileName}\"")
+                }.onFailure { err ->
+                    globalSnackbarHostState.showSnackbar(err.message ?: "Không thể ghi tệp PDF.")
+                }
+                navController.navigate(Routes.documentDetail(pending.second))
+            }
+        } else if (pending != null) {
+            if (pending.first.isTemporary) runCatching { pending.first.file.delete() }
+            navController.navigate(Routes.documentDetail(pending.second))
+        }
+    }
+
+    val shareSafTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                container.safStorageConnector.takePersistableTreePermission(uri)
+                    .onSuccess { label ->
+                        container.settingsDataStore.setSafDefaultFolder(uri.toString(), label)
+                        globalSnackbarHostState.showSnackbar("Đã đặt thư mục lưu mặc định: \"$label\"")
+                    }
+                    .onFailure { err ->
+                        globalSnackbarHostState.showSnackbar(err.message ?: "Không thể lưu quyền thư mục.")
+                    }
+            }
+        }
+    }
+
+    // Xử lý callback OAuth 2.0 PKCE (Google Drive / OneDrive / Dropbox)
+    LaunchedEffect(oauthRedirectUri) {
+        val rawUri = oauthRedirectUri ?: return@LaunchedEffect
+        onConsumeOAuthRedirectUri()
+        shareBusyMessage = "Đang hoàn tất liên kết tài khoản Cloud..."
+        val res = container.cloudConnectorRegistry.handleOAuthRedirect(rawUri)
+        shareBusyMessage = null
+        res.onSuccess { acc ->
+            globalSnackbarHostState.showSnackbar(
+                "Đã liên kết ${acc.provider.displayName} (${acc.accountLabel.ifBlank { acc.provider.shortLabel }})"
+            )
+        }.onFailure { err ->
+            globalSnackbarHostState.showSnackbar(err.message ?: "Liên kết Cloud thất bại.")
+        }
+    }
+
+    // Lắng nghe thông báo hoàn tất/lỗi từ hàng đợi tải lên Cloud nền
+    LaunchedEffect(Unit) {
+        container.cloudUploadManager.events.collect { event ->
+            val msg = when (event) {
+                is CloudUploadEvent.Succeeded ->
+                    "Đã tải lên ${event.provider.displayName}: ${event.remotePath}"
+                is CloudUploadEvent.Failed ->
+                    "Lỗi tải lên ${event.provider.displayName}: ${event.message}"
+                is CloudUploadEvent.QueuedOffline ->
+                    "Mất mạng — đã lưu hàng đợi chờ tải lên ${event.provider.displayName}"
+            }
+            globalSnackbarHostState.showSnackbar(msg)
+        }
+    }
 
     // Dọn dẹp thư mục chia sẻ tạm quá 24 giờ
     LaunchedEffect(Unit) {
@@ -195,7 +284,10 @@ fun AppNavGraph(
                             sampleDocumentGenerator = container.sampleDocumentGenerator,
                             smartTitleGenerator = container.smartTitleGenerator,
                             aiDocumentNamingService = container.aiDocumentNamingService,
-                            ocrRepository = container.ocrRepository
+                            ocrRepository = container.ocrRepository,
+                            safStorageConnector = container.safStorageConnector,
+                            cloudUploadManager = container.cloudUploadManager,
+                            postScanSaveCoordinator = container.postScanSaveCoordinator
                         )
                     )
                     LibraryScreen(
@@ -239,6 +331,9 @@ fun AppNavGraph(
                             backupRestoreManager = container.backupRestoreManager,
                             updateChecker = container.appUpdateChecker,
                             updateDownloader = container.appUpdateDownloader,
+                            safStorageConnector = container.safStorageConnector,
+                            cloudConnectorRegistry = container.cloudConnectorRegistry,
+                            cloudUploadManager = container.cloudUploadManager,
                             exportsDir = container.exportsCacheDir,
                             sampleDocumentGenerator = container.sampleDocumentGenerator
                         )
@@ -277,7 +372,10 @@ fun AppNavGraph(
                             settingsDataStore = container.settingsDataStore,
                             exportsDir = container.exportsCacheDir,
                             searchablePdfExporter = container.searchablePdfExporter,
-                            bilingualPdfExporter = container.bilingualPdfExporter
+                            bilingualPdfExporter = container.bilingualPdfExporter,
+                            safStorageConnector = container.safStorageConnector,
+                            cloudUploadManager = container.cloudUploadManager,
+                            postScanSaveCoordinator = container.postScanSaveCoordinator
                         )
                     )
                     DocumentDetailScreen(
@@ -339,6 +437,7 @@ fun AppNavGraph(
                             pageStreamProviders = payload.items.map { item -> { item.file.inputStream() } },
                             initialFilter = filter,
                             autoDeskew = autoEnhance,
+                            qualityPreset = appSettings.pdfQualityPreset,
                             onProgress = { cur, tot ->
                                 shareBusyMessage = "Đang xử lý ảnh $cur/$tot..."
                             }
@@ -350,8 +449,15 @@ fun AppNavGraph(
                             if (appSettings.autoOcrAfterImport) {
                                 container.ocrRepository.enqueueBackgroundOcr(doc.id, OcrMode.MLKIT_OFFLINE)
                             }
-                            globalSnackbarHostState.showSnackbar("Đã lưu \"${doc.title}\" (${doc.pageCount} trang)")
-                            navController.navigate(Routes.documentDetail(doc.id))
+                            if (appSettings.promptSaveDestinationAfterScan) {
+                                sharePostScanDraft = PostScanSaveDraft(
+                                    document = doc,
+                                    initialQualityPreset = appSettings.pdfQualityPreset
+                                )
+                            } else {
+                                globalSnackbarHostState.showSnackbar("Đã lưu \"${doc.title}\" (${doc.pageCount} trang)")
+                                navController.navigate(Routes.documentDetail(doc.id))
+                            }
                         }.onFailure { err ->
                             globalSnackbarHostState.showSnackbar(err.message ?: "Không thể lưu ảnh chia sẻ.")
                         }
@@ -419,8 +525,15 @@ fun AppNavGraph(
                             if (appSettings.autoOcrAfterImport) {
                                 container.ocrRepository.enqueueBackgroundOcr(doc.id, OcrMode.MLKIT_OFFLINE)
                             }
-                            globalSnackbarHostState.showSnackbar("Đã nhập \"${doc.title}\" (${doc.pageCount} trang)")
-                            navController.navigate(Routes.documentDetail(doc.id))
+                            if (appSettings.promptSaveDestinationAfterScan) {
+                                sharePostScanDraft = PostScanSaveDraft(
+                                    document = doc,
+                                    initialQualityPreset = appSettings.pdfQualityPreset
+                                )
+                            } else {
+                                globalSnackbarHostState.showSnackbar("Đã nhập \"${doc.title}\" (${doc.pageCount} trang)")
+                                navController.navigate(Routes.documentDetail(doc.id))
+                            }
                         }.onFailure { err ->
                             container.documentRepository.documentDirectory(docId).deleteRecursively()
                             globalSnackbarHostState.showSnackbar(err.message ?: "Không thể nhập file PDF chia sẻ.")
@@ -435,6 +548,57 @@ fun AppNavGraph(
                     is IncomingSharePayload.Error -> Unit
                 }
                 sharePayload = null
+            }
+        )
+    }
+
+    sharePostScanDraft?.let { draft ->
+        PostScanSaveSheet(
+            draft = draft,
+            existingFolders = allFolders,
+            safDefaultFolderLabel = appSettings.safDefaultFolderLabel,
+            hasSafDefaultFolder = appSettings.safDefaultTreeUri.isNotBlank(),
+            cloudAccounts = appSettings.cloudAccounts,
+            onConfirm = { req ->
+                sharePostScanDraft = null
+                scope.launch {
+                    shareBusyMessage = "Đang hoàn tất lưu tài liệu..."
+                    val out = container.postScanSaveCoordinator.execute(req) { p ->
+                        shareBusyMessage = p
+                    }
+                    shareBusyMessage = null
+                    out.onSuccess { outcome ->
+                        globalSnackbarHostState.showSnackbar(outcome.message)
+                        when {
+                            outcome.pendingSafCreate != null -> {
+                                pendingShareSafCreate = outcome.pendingSafCreate to outcome.document.id
+                                shareSafCreateLauncher.launch(outcome.pendingSafCreate.suggestedFileName)
+                            }
+                            outcome.pendingShare != null -> {
+                                ShareHelper.sharePdf(
+                                    context,
+                                    outcome.pendingShare.file.absolutePath,
+                                    outcome.document.title
+                                ).onFailure { err ->
+                                    globalSnackbarHostState.showSnackbar(err.message ?: "Không thể chia sẻ PDF.")
+                                }
+                                navController.navigate(Routes.documentDetail(outcome.document.id))
+                            }
+                            outcome.shouldOpenViewer -> {
+                                navController.navigate(Routes.documentDetail(outcome.document.id))
+                            }
+                        }
+                    }.onFailure { err ->
+                        globalSnackbarHostState.showSnackbar(err.message ?: "Không thể hoàn tất lưu tài liệu.")
+                        navController.navigate(Routes.documentDetail(req.document.id))
+                    }
+                }
+            },
+            onPickSafFolderFirst = { shareSafTreeLauncher.launch(null) },
+            onDismissOpenViewer = {
+                val id = draft.document.id
+                sharePostScanDraft = null
+                navController.navigate(Routes.documentDetail(id))
             }
         )
     }

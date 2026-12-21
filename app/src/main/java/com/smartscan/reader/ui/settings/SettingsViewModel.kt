@@ -1,5 +1,7 @@
 package com.smartscan.reader.ui.settings
 
+import android.content.Context
+import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -23,8 +25,16 @@ import com.smartscan.reader.domain.ai.AiTaskRouting
 import com.smartscan.reader.domain.ai.ImportInspection
 import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.branding.AppIconOption
+import com.smartscan.reader.domain.cloud.CloudAccountConfig
+import com.smartscan.reader.domain.cloud.CloudConnectorRegistry
+import com.smartscan.reader.domain.cloud.CloudFolder
+import com.smartscan.reader.domain.cloud.CloudProviderType
+import com.smartscan.reader.domain.cloud.CloudUploadManager
+import com.smartscan.reader.domain.cloud.OAuthPkceHelper
+import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.translate.OfflineModelState
 import com.smartscan.reader.domain.translate.OfflineTranslator
 import com.smartscan.reader.domain.tts.AiVoiceTtsManager
@@ -94,6 +104,11 @@ data class SettingsUiState(
     val updateStatus: UpdateStatusMessage = UpdateStatusMessage.Idle,
     val availableUpdate: AppUpdateInfo? = null,
     val updateDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
+    val cloudBusyProvider: CloudProviderType? = null,
+    val folderPickerProvider: CloudProviderType? = null,
+    val folderPickerItems: List<CloudFolder> = emptyList(),
+    val isLoadingCloudFolders: Boolean = false,
+    val cloudFoldersError: String? = null,
     val statusMessage: String? = null
 )
 
@@ -109,6 +124,9 @@ class SettingsViewModel(
     private val backupRestoreManager: BackupRestoreManager? = null,
     private val updateChecker: AppUpdateChecker? = null,
     private val updateDownloader: AppUpdateDownloader? = null,
+    private val safStorageConnector: SafStorageConnector? = null,
+    private val cloudConnectorRegistry: CloudConnectorRegistry? = null,
+    private val cloudUploadManager: CloudUploadManager? = null,
     private val exportsDir: File? = null,
     private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator()
 ) : ViewModel() {
@@ -850,6 +868,216 @@ class SettingsViewModel(
         }
     }
 
+    // region Cloud & SAF Storage
+    fun hasBuildConfigClientId(provider: CloudProviderType): Boolean {
+        return cloudConnectorRegistry?.hasBuildConfigClientId(provider) == true
+    }
+
+    fun setPromptSaveDestinationAfterScan(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setPromptSaveDestinationAfterScan(enabled)
+        }
+    }
+
+    fun setPdfQualityPreset(preset: PdfQualityPreset) {
+        viewModelScope.launch {
+            settingsDataStore.setPdfQualityPreset(preset)
+        }
+    }
+
+    fun saveDefaultSafTree(treeUri: Uri) {
+        val connector = safStorageConnector ?: return
+        viewModelScope.launch {
+            connector.takePersistableTreePermission(treeUri)
+                .onSuccess { label ->
+                    settingsDataStore.setSafDefaultFolder(treeUri.toString(), label)
+                    _uiState.update { it.copy(statusMessage = "Đã đặt thư mục lưu mặc định: \"$label\"") }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(statusMessage = err.message ?: "Không thể lưu quyền thư mục SAF.")
+                    }
+                }
+        }
+    }
+
+    fun clearDefaultSafTree() {
+        viewModelScope.launch {
+            val current = _uiState.value.settings.safDefaultTreeUri
+            safStorageConnector?.releasePersistableTreePermission(current)
+            settingsDataStore.setSafDefaultFolder("", "")
+            _uiState.update { it.copy(statusMessage = "Đã xóa thư mục lưu mặc định trên máy") }
+        }
+    }
+
+    fun saveCloudClientId(provider: CloudProviderType, clientId: String) {
+        viewModelScope.launch {
+            val current = _uiState.value.settings.cloudAccountFor(provider)
+            settingsDataStore.upsertCloudAccount(current.copy(clientId = clientId.trim()))
+            _uiState.update { it.copy(statusMessage = "Đã lưu Client ID cho ${provider.displayName}") }
+        }
+    }
+
+    fun startCloudOAuth(context: Context, provider: CloudProviderType, byokClientId: String) {
+        val registry = cloudConnectorRegistry ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(cloudBusyProvider = provider) }
+            registry.beginOAuth(
+                provider = provider,
+                byokClientIdOverride = byokClientId.takeIf { it.isNotBlank() }
+            ).onSuccess { pkce ->
+                _uiState.update { it.copy(cloudBusyProvider = null) }
+                OAuthPkceHelper.openAuthorizationInBrowser(context, pkce.authorizationUrl)
+                    .onFailure { err ->
+                        _uiState.update {
+                            it.copy(statusMessage = "Không mở được trình duyệt đăng nhập: ${err.message ?: "Lỗi"}")
+                        }
+                    }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        cloudBusyProvider = null,
+                        statusMessage = err.message ?: "Không thể khởi tạo OAuth ${provider.displayName}."
+                    )
+                }
+            }
+        }
+    }
+
+    fun testCloudConnection(provider: CloudProviderType) {
+        val registry = cloudConnectorRegistry ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(cloudBusyProvider = provider) }
+            val result = registry.testConnection(provider)
+            _uiState.update {
+                it.copy(
+                    cloudBusyProvider = null,
+                    statusMessage = result.getOrElse { err ->
+                        err.message ?: "Kiểm tra kết nối ${provider.displayName} thất bại."
+                    }
+                )
+            }
+        }
+    }
+
+    fun disconnectCloud(provider: CloudProviderType) {
+        val registry = cloudConnectorRegistry ?: return
+        viewModelScope.launch {
+            registry.disconnect(provider)
+            _uiState.update { it.copy(statusMessage = "Đã ngắt kết nối ${provider.displayName}") }
+        }
+    }
+
+    fun openCloudFolderPicker(provider: CloudProviderType) {
+        _uiState.update {
+            it.copy(
+                folderPickerProvider = provider,
+                folderPickerItems = emptyList(),
+                isLoadingCloudFolders = true,
+                cloudFoldersError = null
+            )
+        }
+        refreshCloudFolders(provider)
+    }
+
+    fun refreshCloudFolders(provider: CloudProviderType) {
+        val registry = cloudConnectorRegistry ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingCloudFolders = true, cloudFoldersError = null) }
+            registry.listFolders(provider)
+                .onSuccess { list ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingCloudFolders = false,
+                            folderPickerItems = list,
+                            cloudFoldersError = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingCloudFolders = false,
+                            cloudFoldersError = err.message ?: "Không tải được danh sách thư mục."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun selectCloudDefaultFolder(provider: CloudProviderType, folder: CloudFolder) {
+        viewModelScope.launch {
+            val current = _uiState.value.settings.cloudAccountFor(provider)
+            settingsDataStore.upsertCloudAccount(
+                current.copy(
+                    defaultFolderId = folder.id,
+                    defaultFolderName = folder.name,
+                    lastError = ""
+                )
+            )
+            _uiState.update {
+                it.copy(
+                    folderPickerProvider = null,
+                    statusMessage = "Đã đặt thư mục đích ${provider.shortLabel}: \"${folder.name}\""
+                )
+            }
+        }
+    }
+
+    fun createCloudFolderAndSelect(provider: CloudProviderType, folderName: String) {
+        val registry = cloudConnectorRegistry ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingCloudFolders = true, cloudFoldersError = null) }
+            registry.createOrEnsureFolder(provider, folderName)
+                .onSuccess { folder ->
+                    val current = _uiState.value.settings.cloudAccountFor(provider)
+                    settingsDataStore.upsertCloudAccount(
+                        current.copy(
+                            defaultFolderId = folder.id,
+                            defaultFolderName = folder.name,
+                            lastError = ""
+                        )
+                    )
+                    _uiState.update {
+                        it.copy(
+                            isLoadingCloudFolders = false,
+                            folderPickerProvider = null,
+                            statusMessage = "Đã tạo & chọn thư mục \"${folder.name}\" trên ${provider.shortLabel}"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingCloudFolders = false,
+                            cloudFoldersError = err.message ?: "Không tạo được thư mục."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun dismissCloudFolderPicker() {
+        _uiState.update { it.copy(folderPickerProvider = null, cloudFoldersError = null) }
+    }
+
+    fun retryAllCloudUploads() {
+        val manager = cloudUploadManager ?: return
+        viewModelScope.launch {
+            manager.retryAllPendingAndFailed()
+            _uiState.update { it.copy(statusMessage = "Đang thử tải lại hàng đợi Cloud...") }
+        }
+    }
+
+    fun clearFailedCloudUploads() {
+        val manager = cloudUploadManager ?: return
+        viewModelScope.launch {
+            manager.clearFailedTasks()
+            _uiState.update { it.copy(statusMessage = "Đã xóa các mục tải lỗi khỏi hàng đợi") }
+        }
+    }
+    // endregion
+
     fun setVoiceProviderMode(mode: VoiceProviderMode) {
         viewModelScope.launch {
             settingsDataStore.setVoiceProviderMode(mode)
@@ -979,6 +1207,9 @@ class SettingsViewModel(
             backupRestoreManager: BackupRestoreManager? = null,
             updateChecker: AppUpdateChecker? = null,
             updateDownloader: AppUpdateDownloader? = null,
+            safStorageConnector: SafStorageConnector? = null,
+            cloudConnectorRegistry: CloudConnectorRegistry? = null,
+            cloudUploadManager: CloudUploadManager? = null,
             exportsDir: File,
             sampleDocumentGenerator: SampleDocumentGenerator
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
@@ -996,6 +1227,9 @@ class SettingsViewModel(
                     backupRestoreManager = backupRestoreManager,
                     updateChecker = updateChecker,
                     updateDownloader = updateDownloader,
+                    safStorageConnector = safStorageConnector,
+                    cloudConnectorRegistry = cloudConnectorRegistry,
+                    cloudUploadManager = cloudUploadManager,
                     exportsDir = exportsDir,
                     sampleDocumentGenerator = sampleDocumentGenerator
                 ) as T

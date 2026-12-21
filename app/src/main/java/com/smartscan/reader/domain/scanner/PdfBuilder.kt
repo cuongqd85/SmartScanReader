@@ -7,6 +7,41 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.min
 
+/**
+ * Mức chất lượng & nén dung lượng khi dựng file PDF từ ảnh trang.
+ */
+enum class PdfQualityPreset(
+    val maxBitmapDimension: Int,
+    val displayName: String,
+    val shortLabel: String,
+    val description: String
+) {
+    COMPACT(
+        maxBitmapDimension = 1400,
+        displayName = "Nhẹ (Cloud/Zalo)",
+        shortLabel = "Nhẹ",
+        description = "Tối đa 1400 px — dung lượng gọn nhẹ, tối ưu tải lên Cloud và gửi Zalo."
+    ),
+    STANDARD(
+        maxBitmapDimension = 1800,
+        displayName = "Cân bằng",
+        shortLabel = "Cân bằng",
+        description = "Tối đa 1800 px — cân bằng giữa độ rõ chữ và dung lượng tệp."
+    ),
+    HIGH(
+        maxBitmapDimension = 2480,
+        displayName = "Sắc nét in ấn",
+        shortLabel = "Sắc nét",
+        description = "Tối đa 2480 px — chất lượng cao nhất cho in ấn và lưu trữ lâu dài."
+    );
+
+    companion object {
+        fun fromName(name: String?): PdfQualityPreset {
+            return entries.firstOrNull { it.name == name } ?: STANDARD
+        }
+    }
+}
+
 data class PdfPagePlacement(
     val pageWidth: Int,
     val pageHeight: Int,
@@ -62,23 +97,38 @@ interface PdfWriterBackend {
         outputTempFile: File,
         marginPt: Float
     ): Int
+
+    fun writePdf(
+        imageFiles: List<File>,
+        outputTempFile: File,
+        marginPt: Float,
+        maxBitmapDimension: Int
+    ): Int = writePdf(imageFiles, outputTempFile, marginPt)
 }
 
 class AndroidPdfWriterBackend(
-    private val maxBitmapDimension: Int = 2480
+    private val defaultMaxBitmapDimension: Int = PdfQualityPreset.HIGH.maxBitmapDimension
 ) : PdfWriterBackend {
     override fun writePdf(
         imageFiles: List<File>,
         outputTempFile: File,
         marginPt: Float
+    ): Int = writePdf(imageFiles, outputTempFile, marginPt, defaultMaxBitmapDimension)
+
+    override fun writePdf(
+        imageFiles: List<File>,
+        outputTempFile: File,
+        marginPt: Float,
+        maxBitmapDimension: Int
     ): Int {
+        val safeMaxDim = maxBitmapDimension.coerceIn(600, 4096)
         val pdfDocument = PdfDocument()
         var writtenPages = 0
         try {
             imageFiles.forEachIndexed { index, imageFile ->
                 val bitmap = ImageFilterProcessor.decodeSampledBitmap(
                     file = imageFile,
-                    maxDimension = maxBitmapDimension
+                    maxDimension = safeMaxDim
                 )
                 try {
                     val placement = PdfLayoutCalculator.calculatePlacement(
@@ -130,7 +180,8 @@ class PdfBuilder(
     fun buildPdf(
         imageFiles: List<File>,
         outputFile: File,
-        marginPt: Float = 0f
+        marginPt: Float = 0f,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.HIGH
     ): Result<File> = runCatching {
         require(imageFiles.isNotEmpty()) { "Cần ít nhất 1 trang ảnh để tạo file PDF" }
         imageFiles.forEach { file ->
@@ -142,7 +193,12 @@ class PdfBuilder(
         outputFile.parentFile?.mkdirs()
         val tempFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
         try {
-            val pages = backend.writePdf(imageFiles, tempFile, marginPt)
+            val pages = backend.writePdf(
+                imageFiles = imageFiles,
+                outputTempFile = tempFile,
+                marginPt = marginPt,
+                maxBitmapDimension = qualityPreset.maxBitmapDimension
+            )
             check(pages == imageFiles.size) {
                 "Số trang PDF tạo ra ($pages) không khớp danh sách ảnh (${imageFiles.size})"
             }

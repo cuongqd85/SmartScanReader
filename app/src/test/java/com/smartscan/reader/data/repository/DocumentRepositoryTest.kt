@@ -84,6 +84,25 @@ class DocumentRepositoryTest {
             }
         }
 
+        override suspend fun updateDocumentCloudSync(
+            documentId: String,
+            cloudSyncStatus: String,
+            cloudRemotePath: String,
+            updatedAt: Long
+        ) {
+            documentsFlow.value = documentsFlow.value.map {
+                if (it.id == documentId) {
+                    it.copy(
+                        cloudSyncStatus = cloudSyncStatus,
+                        cloudRemotePath = cloudRemotePath,
+                        updatedAt = updatedAt
+                    )
+                } else {
+                    it
+                }
+            }
+        }
+
         override suspend fun updateDocumentMeta(
             documentId: String,
             pdfPath: String,

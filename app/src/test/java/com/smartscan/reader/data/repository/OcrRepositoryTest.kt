@@ -59,6 +59,12 @@ class OcrRepositoryTest {
             aiSummary: String,
             updatedAt: Long
         ) {}
+        override suspend fun updateDocumentCloudSync(
+            documentId: String,
+            cloudSyncStatus: String,
+            cloudRemotePath: String,
+            updatedAt: Long
+        ) {}
         override suspend fun updateDocumentMeta(
             documentId: String,
             pdfPath: String,

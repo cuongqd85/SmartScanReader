@@ -11,6 +11,10 @@ import com.smartscan.reader.data.repository.VocabRepository
 import com.smartscan.reader.domain.ai.AiDocumentNamingService
 import com.smartscan.reader.domain.ai.AiServiceGateway
 import com.smartscan.reader.domain.backup.BackupRestoreManager
+import com.smartscan.reader.domain.cloud.AndroidNetworkChecker
+import com.smartscan.reader.domain.cloud.CloudConnectorRegistry
+import com.smartscan.reader.domain.cloud.CloudUploadManager
+import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.export.BilingualPdfExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.ocr.AiVisionOcrEngine
@@ -195,6 +199,52 @@ class AppContainer(application: Application) {
             documentExists = { docId -> database.documentDao().getDocumentById(docId) != null }
         )
     }
+
+    val safStorageConnector: SafStorageConnector by lazy {
+        SafStorageConnector(context = application)
+    }
+
+    val cloudConnectorRegistry: CloudConnectorRegistry by lazy {
+        CloudConnectorRegistry(
+            settingsDataStore = settingsDataStore,
+            secretCipher = settingsDataStore.secretCipher
+        )
+    }
+
+    val androidNetworkChecker: AndroidNetworkChecker by lazy {
+        AndroidNetworkChecker(context = application)
+    }
+
+    val cloudUploadManager: CloudUploadManager by lazy {
+        CloudUploadManager(
+            settingsDataStore = settingsDataStore,
+            uploader = { provider, pdfFile, remoteFileName, targetFolder ->
+                cloudConnectorRegistry.uploadPdfWithAutoRefresh(
+                    provider = provider,
+                    pdfFile = pdfFile,
+                    remoteFileName = remoteFileName,
+                    targetFolder = targetFolder
+                )
+            },
+            statusUpdater = { docId, syncStatus, remotePath ->
+                documentRepository.updateDocumentCloudSync(docId, syncStatus, remotePath)
+            },
+            networkChecker = androidNetworkChecker,
+            scope = applicationScope
+        )
+    }
+
+    val postScanSaveCoordinator: com.smartscan.reader.ui.common.PostScanSaveCoordinator by lazy {
+        com.smartscan.reader.ui.common.PostScanSaveCoordinator(
+            documentRepository = documentRepository,
+            ocrRepository = ocrRepository,
+            settingsDataStore = settingsDataStore,
+            searchablePdfExporter = searchablePdfExporter,
+            safStorageConnector = safStorageConnector,
+            cloudUploadManager = cloudUploadManager,
+            exportsDir = exportsCacheDir
+        )
+    }
 }
 
 class SmartScanApp : Application() {
@@ -207,6 +257,15 @@ class SmartScanApp : Application() {
         // Tự động mã hóa gemini_api_key plaintext cũ bằng Android Keystore ngay khi khởi chạy.
         container.applicationScope.launch {
             runCatching { container.settingsDataStore.migratePlaintextSecretsIfNeeded() }
+            runCatching {
+                container.cloudUploadManager.loadInitialQueue()
+                container.cloudUploadManager.processQueue()
+            }
+        }
+        container.androidNetworkChecker.registerOnAvailableCallback {
+            container.applicationScope.launch {
+                runCatching { container.cloudUploadManager.onNetworkAvailable() }
+            }
         }
     }
 

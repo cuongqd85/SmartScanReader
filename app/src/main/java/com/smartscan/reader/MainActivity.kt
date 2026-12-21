@@ -12,6 +12,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartscan.reader.data.local.AppSettings
+import com.smartscan.reader.domain.cloud.OAuthPkceHelper
 import com.smartscan.reader.domain.share.IncomingShareValidator
 import com.smartscan.reader.ui.navigation.AppNavGraph
 import com.smartscan.reader.ui.theme.SmartScanReaderTheme
@@ -20,7 +21,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
     private val pendingShareIntent = MutableStateFlow<Intent?>(null)
+    private val pendingOAuthRedirectUri = MutableStateFlow<String?>(null)
     private var lastHandledShareFingerprint: String? = null
+    private var lastHandledOAuthUri: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,6 +36,7 @@ class MainActivity : ComponentActivity() {
             val settings by appContainer.settingsDataStore.settingsFlow
                 .collectAsStateWithLifecycle(initialValue = AppSettings())
             val incomingIntent by pendingShareIntent.collectAsStateWithLifecycle()
+            val oauthRedirectUri by pendingOAuthRedirectUri.collectAsStateWithLifecycle()
             val darkTheme = resolveDarkTheme(
                 themeMode = settings.themeMode,
                 systemInDarkTheme = isSystemInDarkTheme()
@@ -56,7 +60,9 @@ class MainActivity : ComponentActivity() {
                 AppNavGraph(
                     container = appContainer,
                     incomingShareIntent = incomingIntent,
-                    onConsumeIncomingShareIntent = { pendingShareIntent.value = null }
+                    onConsumeIncomingShareIntent = { pendingShareIntent.value = null },
+                    oauthRedirectUri = oauthRedirectUri,
+                    onConsumeOAuthRedirectUri = { pendingOAuthRedirectUri.value = null }
                 )
             }
         }
@@ -70,6 +76,14 @@ class MainActivity : ComponentActivity() {
 
     private fun captureIncomingIntent(candidate: Intent?) {
         val safeIntent = candidate ?: return
+        val dataStr = safeIntent.dataString
+        if (safeIntent.action == Intent.ACTION_VIEW && OAuthPkceHelper.isOAuthRedirectUri(dataStr)) {
+            if (!dataStr.isNullOrBlank() && dataStr != lastHandledOAuthUri) {
+                lastHandledOAuthUri = dataStr
+                pendingOAuthRedirectUri.value = dataStr
+            }
+            return
+        }
         if (!IncomingShareValidator.isShareAction(safeIntent.action)) return
 
         val clipItems = mutableListOf<String>()
