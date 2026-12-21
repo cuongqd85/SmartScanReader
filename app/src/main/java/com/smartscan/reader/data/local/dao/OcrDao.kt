@@ -19,6 +19,19 @@ data class ParagraphSearchRow(
     val translatedText: String?
 )
 
+data class DocumentOcrTextRow(
+    val documentId: String,
+    val pageIndex: Int,
+    val orderIndex: Int,
+    val text: String
+)
+
+data class DocumentPageStatsRow(
+    val documentId: String,
+    val donePageCount: Int,
+    val textImportPageCount: Int
+)
+
 @Dao
 interface OcrDao {
 
@@ -82,6 +95,25 @@ interface OcrDao {
 
     @Query("UPDATE pages SET ocrStatus = :status, ocrSource = :source WHERE id = :pageId")
     suspend fun updatePageOcrStatus(pageId: String, status: String, source: String)
+
+    @Query(
+        "SELECT pg.documentId AS documentId, pg.pageIndex AS pageIndex, " +
+            "p.orderIndex AS orderIndex, p.text AS text " +
+            "FROM paragraphs p " +
+            "INNER JOIN pages pg ON p.pageId = pg.id " +
+            "WHERE pg.pageIndex <= 1 " +
+            "ORDER BY pg.documentId ASC, pg.pageIndex ASC, p.orderIndex ASC"
+    )
+    fun observeDocumentLeadParagraphs(): Flow<List<DocumentOcrTextRow>>
+
+    @Query(
+        "SELECT pg.documentId AS documentId, " +
+            "SUM(CASE WHEN pg.ocrStatus = 'DONE' THEN 1 ELSE 0 END) AS donePageCount, " +
+            "SUM(CASE WHEN pg.ocrSource = 'TEXT_IMPORT' THEN 1 ELSE 0 END) AS textImportPageCount " +
+            "FROM pages pg " +
+            "GROUP BY pg.documentId"
+    )
+    fun observeDocumentPageStats(): Flow<List<DocumentPageStatsRow>>
 
     @Query(
         "SELECT p.id AS paragraphId, " +

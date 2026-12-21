@@ -27,6 +27,7 @@ import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.share.IncomingShareHandler
+import com.smartscan.reader.domain.study.EnglishTextLessonImporter
 import com.smartscan.reader.domain.translate.HybridTranslationService
 import com.smartscan.reader.domain.translate.OfflineTranslator
 import com.smartscan.reader.domain.translate.OfflineTranslatorFactory
@@ -158,6 +159,15 @@ class AppContainer(application: Application) {
     val bilingualPdfExporter: BilingualPdfExporter by lazy { BilingualPdfExporter() }
 
     val sampleDocumentGenerator: SampleDocumentGenerator by lazy { SampleDocumentGenerator() }
+
+    val englishTextLessonImporter: EnglishTextLessonImporter by lazy {
+        EnglishTextLessonImporter(
+            documentDao = database.documentDao(),
+            ocrDao = database.ocrDao(),
+            documentsRootDir = documentsRootDir,
+            pdfBuilder = pdfBuilder
+        )
+    }
 
     val documentRepository: DocumentRepository by lazy {
         DocumentRepository(

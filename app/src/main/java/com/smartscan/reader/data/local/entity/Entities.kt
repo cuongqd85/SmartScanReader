@@ -21,9 +21,11 @@ object OcrSource {
     const val NONE = "NONE"
     const val MLKIT = "MLKIT"
     const val GEMINI = "GEMINI"
+    const val TEXT_IMPORT = "TEXT_IMPORT"
 
     fun displayLabel(source: String): String {
         return when {
+            source == TEXT_IMPORT -> "Văn bản gốc"
             source == GEMINI -> "Gemini AI Pro"
             source == MLKIT -> "ML Kit Offline"
             source.startsWith("AI_") -> {

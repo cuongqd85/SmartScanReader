@@ -6,7 +6,27 @@
 
 ---
 
-## Tính năng chính (`v1.7.0`)
+## Tính năng chính (`v2.0.0`)
+
+### 0. Kiến trúc Modular Siêu Nhẹ & Chế độ Scan-first + Add-on (`v1.8.0`–`v1.9.0`)
+- **2 biến thể (Product Flavors) trên cùng `applicationId` (`com.smartscan.reader`):**
+  - **`Standard` (Siêu nhẹ — `arm64-v8a` 3.56 MB / `universal` 3.58 MB):** Dùng Google Play Services Unbundled ML Kit OCR (`play-services-mlkit-text-recognition:19.0.1`), nén DEFLATE `.so`, tài nguyên WebP, lọc `vi`/`en`, dịch qua AI Online (nhẹ hơn **88.8%** so với `v1.7.0`).
+  - **`Full Offline` (`arm64-v8a` 10.12 MB / `armeabi-v7a` 9.37 MB / `universal` 29.54 MB):** Đầy đủ mọi tính năng bản `Standard` kèm thêm **Google ML Kit Translate Offline Anh – Việt**.
+- **Chế độ "Scan là chính — Học Tiếng Anh là Add-on" (`v1.9.0`):**
+  - Lần đầu cài mới hiện hộp thoại **`OnboardingModeDialog`** chọn nhanh: **Chỉ dùng Scan & Quản lý hồ sơ** (giao diện tối giản 2 tab `Thư viện | Cài đặt`) hoặc **Scan + Tiện ích Học Tiếng Anh** (3 tab `Thư viện | Học TA | Cài đặt`).
+  - Người dùng nâng cấp từ `v1.0`–`v1.8` (đã có tài liệu/từ vựng) được tự động giữ nguyên chế độ đầy đủ.
+  - Bật/tắt công tắc **Học Tiếng Anh** bất cứ lúc nào trong **Cài đặt → Tiện ích mở rộng (Add-ons)** (0 MB cài thêm).
+
+### 0b. Trung tâm Học Tiếng Anh `StudyHub` (`v2.0.0`)
+- **3 phân mục gọn gàng trên tab `Học TA`:**
+  - **`Bài học`:** Tự lọc tài liệu trong thư mục `"Tiếng Anh"` / `"English"` hoặc tài liệu được `DocumentLanguageDetector` nhận diện là `EN`; kèm chip số trang & trạng thái (`Văn bản gốc`, `Đã OCR`, `Chưa OCR`).
+  - **`Từ vựng`:** Tìm kiếm, nghe phát âm TTS, thêm từ thủ công, xuất CSV/Anki **và nhập danh sách từ vựng `.csv` / `.tsv`** (hỗ trợ UTF-8 BOM, chuỗi có dấu phẩy trong `"..."`, tự nhận diện header `word,meaning,ipa,context` / SmartScan header / 2 cột Anki-Quizlet, tự bỏ qua từ trùng không phân biệt hoa thường).
+  - **`Flashcard`:** Thẻ lật 3D và ôn tập ngắt quãng.
+- **Nút `+ Thêm bài học` (`AddEnglishLessonSheet`) với 4 nguồn nhập:**
+  1. **Tải file PDF / Ảnh bài đọc** (lưu thẳng vào thư mục `"Tiếng Anh"`).
+  2. **Quét trang sách tiếng Anh** (mở ML Kit Document Scanner → lưu thẳng vào `"Tiếng Anh"`).
+  3. **Tải file văn bản (`.txt` / `.md`)** — `EnglishTextLessonImporter` tự chia trang (~1.800–2.200 ký tự/trang), vẽ trang đọc sắc nét (`Canvas` + `StaticLayout`), ghép `document.pdf`, lưu `ParagraphEntity` kèm `bbox` + `SentenceEntity` vào Room (`OcrSource.TEXT_IMPORT`) và **mở thẳng màn hình Reader học ngay không cần OCR**.
+  4. **Dán đoạn văn tiếng Anh** (`PasteEnglishTextDialog`) — tạo bài học tức thì và mở thẳng Reader, dùng được ngay Overlay & Read-Along.
 
 ### 1. Scan tài liệu, Làm nét thông minh & Quản lý trang nâng cao (`v0.1.0`–`v1.4.0`, `v1.6.0`–`v1.7.0`)
 - **ML Kit Document Scanner API:** Tự bắt 4 góc, căn chỉnh phối cảnh, khử bóng đổ và lóa sáng.
@@ -81,27 +101,33 @@
 ## Yêu cầu môi trường build
 
 - JDK 17+ (`Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), Gradle 9.1.0, AGP 9.0.1, Kotlin 2.3.20, `compileSdk = 36`, `minSdk = 26`.
-- **Lưu ý Room `exportSchema = true`:** Chạy tuần tự Debug rồi Release (không chạy `kspDebugKotlin` và `kspReleaseKotlin` song song):
+- **Lưu ý Room `exportSchema = true`:** Chạy tuần tự Debug/Test rồi từng flavor Release (không chạy nhiều KSP task song song):
   ```powershell
   $env:JAVA_HOME = if (Test-Path "C:\Program Files\Android\Android Studio\jbr") {
       "C:\Program Files\Android\Android Studio\jbr"
   } else {
       "$env:LOCALAPPDATA\Android\jdk-17"
   }
-  .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest
-  .\gradlew.bat :app:assembleRelease
+  .\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest
+  .\gradlew.bat :app:testFullDebugUnitTest
+  .\gradlew.bat :app:lintStandardDebug
+  .\gradlew.bat :app:assembleStandardRelease
+  .\gradlew.bat :app:assembleFullRelease
   ```
 - *Bảo mật:* Không bao giờ commit `local.properties`, keystore (`.jks`), API key hoặc OAuth token lên Git.
 
 ## Cài đặt & Cập nhật
 
-- Tải APK từ mục [**Releases**](https://github.com/cuongqd85/SmartScanReader/releases) (`app-arm64-v8a-release.apk` cho máy 64-bit hoặc `app-universal-release.apk`).
-- Từ `v1.1.0+`, mở **Cài đặt → Cập nhật ứng dụng → Kiểm tra cập nhật** để tải và cài đè giữ nguyên toàn bộ tài liệu & từ vựng.
+- Tải APK từ mục [**Releases**](https://github.com/cuongqd85/SmartScanReader/releases):
+  - **`app-standard-arm64-v8a-release.apk`** (**~3.6 MB**) — khuyên dùng cho đa số máy Android 64-bit (dịch qua AI Online).
+  - **`app-full-arm64-v8a-release.apk`** (**~10.1 MB**) — bản đầy đủ kèm **Dịch Offline Anh – Việt (ML Kit)**.
+  - Cả 2 bản dùng chung `applicationId` và cùng chữ ký keystore nên có thể cài đè qua lại giữ nguyên toàn bộ tài liệu & từ vựng.
+- Từ `v1.1.0+`, mở **Cài đặt → Cập nhật ứng dụng → Kiểm tra cập nhật** để tải đúng bản `standard`/`full` + ABI và cài đè giữ nguyên dữ liệu.
 
 ## Lộ trình & Báo cáo kiểm thử
 
-- Kế hoạch tổng thể 12 đợt (`v0.1.0` → `v1.7.0`): [PROJECT_PLAN.md](PROJECT_PLAN.md) & [docs/PHASE_PROMPTS.md](docs/PHASE_PROMPTS.md).
-- Báo cáo kiểm thử mới nhất: [docs/TEST_REPORT_v1.7.0.md](docs/TEST_REPORT_v1.7.0.md) (trước đó: [docs/TEST_REPORT_v1.3.0.md](docs/TEST_REPORT_v1.3.0.md), [docs/TEST_REPORT_v1.0.0.md](docs/TEST_REPORT_v1.0.0.md)).
+- Kế hoạch tổng thể 15 đợt (`v0.1.0` → `v2.0.0`): [PROJECT_PLAN.md](PROJECT_PLAN.md) & [docs/PHASE_PROMPTS.md](docs/PHASE_PROMPTS.md).
+- Báo cáo kiểm thử mới nhất: [docs/TEST_REPORT_v2.0.0.md](docs/TEST_REPORT_v2.0.0.md) (trước đó: [docs/TEST_REPORT_v1.7.0.md](docs/TEST_REPORT_v1.7.0.md), [docs/TEST_REPORT_v1.3.0.md](docs/TEST_REPORT_v1.3.0.md), [docs/TEST_REPORT_v1.0.0.md](docs/TEST_REPORT_v1.0.0.md)).
 
 ---
 

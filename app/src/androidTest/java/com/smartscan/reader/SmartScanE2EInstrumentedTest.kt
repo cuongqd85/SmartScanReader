@@ -21,6 +21,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsOff
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -60,6 +62,9 @@ import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
+import com.smartscan.reader.domain.study.EnglishLessonFilter
+import com.smartscan.reader.domain.study.EnglishTextLessonImporter
+import com.smartscan.reader.domain.study.VocabCsvImporter
 import com.smartscan.reader.domain.tts.EnglishTtsManager
 import com.smartscan.reader.domain.update.AppUpdateChecker
 import com.smartscan.reader.domain.update.AppVersionComparator
@@ -623,14 +628,167 @@ class SmartScanE2EInstrumentedTest {
         }
     }
 
+    @Test
+    fun v180ToV200_textLessonImporter_csvImporter_and_englishLessonFilter() = runBlocking {
+        val tempRoot = newTempDir("e2e_v200")
+        val db = inMemoryDb()
+        try {
+            val importer = EnglishTextLessonImporter(
+                documentDao = db.documentDao(),
+                ocrDao = db.ocrDao(),
+                documentsRootDir = File(tempRoot, "documents")
+            )
+            val longArticle = buildString {
+                appendLine("# The Science of Deep Focus")
+                appendLine()
+                val p1 = "Dr. Sarah Jenkins at the U.S. Cognitive Lab notes that uninterrupted reading for 25 minutes strengthens memory retention dramatically. In contrast, frequent notifications cut deep comprehension nearly in half."
+                val p2 = "Mr. Daniel Cole recommends building simple reading rituals: keep a paper notebook nearby, review unfamiliar expressions after each session, and revisit your saved flashcards at 1.5 day intervals."
+                repeat(16) { idx ->
+                    appendLine(if (idx % 2 == 0) "$p1 Section ${idx + 1}." else "$p2 Tip ${idx + 1}.")
+                    appendLine()
+                }
+            }
+
+            val doc = importer.importFromStream(
+                inputStream = ByteArrayInputStream("\uFEFF$longArticle".toByteArray(StandardCharsets.UTF_8)),
+                sourceFileName = "deep_focus_lesson.md"
+            ).getOrThrow()
+
+            assertEquals("deep focus lesson", doc.title)
+            assertEquals(EnglishTextLessonImporter.DEFAULT_ENGLISH_FOLDER, doc.folderName)
+            assertTrue("Long lesson should split into >= 2 pages, got ${doc.pageCount}", doc.pageCount >= 2)
+            assertEquals(doc.pageCount, countPdfPages(File(doc.pdfPath)))
+            assertTrue(File(doc.coverImagePath).exists())
+            assertEquals("page_001.jpg", File(doc.coverImagePath).name)
+
+            val pages = db.documentDao().getPagesByDocument(doc.id)
+            assertEquals(doc.pageCount, pages.size)
+            pages.forEach { page ->
+                assertEquals(OcrStatus.DONE, page.ocrStatus)
+                assertEquals(OcrSource.TEXT_IMPORT, page.ocrSource)
+                val paras = db.ocrDao().getParagraphsForPage(page.id)
+                assertTrue("Page ${page.pageIndex} should have paragraphs immediately without OCR", paras.isNotEmpty())
+                assertTrue(
+                    "Rendered text lesson should have valid bboxes for Overlay/Read-Along",
+                    OverlayCoordinateCalculator.hasAnyValidBbox(paras)
+                )
+            }
+
+            val firstPageSentences = db.ocrDao().getSentencesForPage(pages.first().id)
+            assertTrue(firstPageSentences.any { it.text.contains("Dr. Sarah Jenkins") })
+
+            val filtered = EnglishLessonFilter.filterEnglishLessons(
+                documents = listOf(doc),
+                leadTextByDocumentId = emptyMap()
+            )
+            assertEquals(listOf(doc.id), filtered.map { it.id })
+
+            // Vocab CSV / TSV Import E2E
+            val vocabRepo = VocabRepository(vocabDao = db.vocabDao())
+            vocabRepo.saveWord("Resilient", "kiên cường").getOrThrow()
+
+            val csvContent = "\uFEFFword,meaning,ipa,context\r\n" +
+                "\"resilient\",\"bền bỉ\",\"/rɪˈzɪl.jənt/\",\"Duplicate word\"\r\n" +
+                "\"ubiquitous\",\"có mặt khắp nơi\",\"/juːˈbɪk.wɪ.təs/\",\"Smartphones, sadly, are ubiquitous.\"\r\n" +
+                "\"eloquent\",\"hùng hồn\",\"/ˈel.ə.kwənt/\",\"An eloquent speech.\"\r\n" +
+                "\"empty_meaning\",\"\",\"\",\"\"\r\n"
+            val parsed = VocabCsvImporter.parseStream(
+                ByteArrayInputStream(csvContent.toByteArray(StandardCharsets.UTF_8)),
+                fileName = "study_deck.csv"
+            ).getOrThrow()
+            val importResult = vocabRepo.importVocabItems(parsed.items, parsed.invalidRowCount)
+            assertEquals(2, importResult.importedCount)
+            assertEquals(1, importResult.skippedDuplicateCount)
+            assertEquals(1, importResult.invalidRowCount)
+            assertEquals(3, vocabRepo.count())
+            assertEquals("kiên cường", db.vocabDao().findByWordIgnoreCase("resilient")?.meaning)
+        } finally {
+            db.close()
+            tempRoot.deleteRecursively()
+        }
+    }
+
     @OptIn(ExperimentalTestApi::class)
     @Test
     fun uiFlow_v130_ocr_sepia_readAlong_fullTextSearch_reorder_vocab_settings() {
-        // Đảm bảo màn hình chính hiển thị đúng
-        composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 15_000)
-        composeRule.onNodeWithText("Thư viện").assertIsDisplayed()
+        // v1.9.0: Nếu cài mới hoàn toàn, xác minh OnboardingModeDialog -> chọn chế độ Scan tối giản (2 tab)
+        // sau đó vào Cài đặt bật Add-on Học Tiếng Anh -> 3 tab (Thư viện | Học TA | Cài đặt)
+        composeRule.waitUntil(timeoutMillis = 15_000) {
+            composeRule.onAllNodesWithText("Chào mừng đến với SmartScan").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithText("SmartScan Reader").fetchSemanticsNodes().isNotEmpty()
+        }
+        if (composeRule.onAllNodesWithText("Chào mừng đến với SmartScan").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithText("Chỉ dùng Scan & Quản lý hồ sơ").assertIsDisplayed().performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
+            composeRule.onNodeWithText("Thư viện").assertIsDisplayed()
+            composeRule.onNodeWithText("Cài đặt").assertIsDisplayed()
+            assertTrue(
+                "Học TA tab should be hidden in Scan-only mode",
+                composeRule.onAllNodesWithText("Học TA").fetchSemanticsNodes().isEmpty()
+            )
+            composeRule.onNodeWithText("Cài đặt").performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("Tiện ích mở rộng (Add-ons)"), timeoutMillis = 10_000)
+            composeRule.onNodeWithContentDescription("Tiện ích Học Tiếng Anh")
+                .performScrollTo()
+                .assertIsOff()
+                .performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("Học TA"), timeoutMillis = 10_000)
+            composeRule.onNodeWithContentDescription("Tiện ích Học Tiếng Anh").assertIsOn()
+            composeRule.onNodeWithText("Thư viện").performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
+        } else {
+            // Đảm bảo màn hình chính hiển thị đúng khi đã hoàn tất onboarding trước đó
+            composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 15_000)
+            composeRule.onNodeWithText("Thư viện").assertIsDisplayed()
+            composeRule.onNodeWithText("Cài đặt").assertIsDisplayed()
+            if (composeRule.onAllNodesWithText("Học TA").fetchSemanticsNodes().isEmpty()) {
+                composeRule.onNodeWithText("Cài đặt").performClick()
+                composeRule.waitUntilAtLeastOneExists(hasText("Tiện ích mở rộng (Add-ons)"), timeoutMillis = 10_000)
+                composeRule.onNodeWithContentDescription("Tiện ích Học Tiếng Anh").performScrollTo().performClick()
+                composeRule.waitUntilAtLeastOneExists(hasText("Học TA"), timeoutMillis = 10_000)
+                composeRule.onNodeWithText("Thư viện").performClick()
+                composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
+            }
+        }
+        composeRule.onNodeWithText("Học TA").assertIsDisplayed()
+
+        // v2.0.0: Kiểm thử Trung tâm Học Tiếng Anh -> Dán đoạn văn tạo bài học tức thì mở thẳng Reader
+        composeRule.onNodeWithText("Học TA").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Học Tiếng Anh"), timeoutMillis = 10_000)
+        composeRule.onNodeWithText("Bài học").assertIsDisplayed()
         composeRule.onNodeWithText("Từ vựng").assertIsDisplayed()
-        composeRule.onNodeWithText("Cài đặt").assertIsDisplayed()
+        composeRule.onNodeWithText("Flashcard").assertIsDisplayed()
+        composeRule.waitUntilAtLeastOneExists(hasText("Thêm bài học đầu tiên"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Thêm bài học", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithText("Thêm bài học đầu tiên").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Dán đoạn văn tiếng Anh"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Dán đoạn văn tiếng Anh").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Tiêu đề bài học (tùy chọn)"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Tiêu đề bài học (tùy chọn)").performTextInput("E2E Pasted Lesson")
+        composeRule.onNodeWithText("Nội dung tiếng Anh *").performTextInput(
+            "Consistent reading strengthens vocabulary every day. Dr. Sarah Jenkins recommends 20 minutes of focused practice."
+        )
+        composeRule.onNodeWithText("Tạo bài học").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Copy trang"), timeoutMillis = 20_000)
+        composeRule.waitUntilAtLeastOneExists(hasText("Văn bản gốc", substring = true), timeoutMillis = 10_000)
+
+        // Xác minh Overlay & Read-Along hoạt động trực tiếp trên bài học văn bản không cần OCR
+        composeRule.onNodeWithText("Ảnh/PDF").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Overlay"), timeoutMillis = 10_000)
+        composeRule.onNodeWithText("Overlay").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Đang tương tác"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Nghe trực tiếp").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Chế độ Nghe trực tiếp (Read-Along)"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Đang tương tác").performClick()
+        composeRule.onNodeWithContentDescription("Quay lại").performClick()
+
+        composeRule.waitUntilAtLeastOneExists(hasText("E2E Pasted Lesson"), timeoutMillis = 10_000)
+        composeRule.onNodeWithText("Từ vựng").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Nhập CSV / TSV"), timeoutMillis = 5_000)
+        composeRule.onNodeWithContentDescription("Nhập CSV/TSV").assertIsDisplayed()
+
+        composeRule.onNodeWithText("Thư viện").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
 
         // Đợi danh sách/empty state tải xong trước khi thao tác
         composeRule.waitUntil(timeoutMillis = 15_000) {
@@ -731,14 +889,21 @@ class SmartScanE2EInstrumentedTest {
         composeRule.onNodeWithContentDescription("Thoát chọn nhiều").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 5_000)
 
-        composeRule.onNodeWithText("Từ vựng").performClick()
-        composeRule.waitUntilAtLeastOneExists(hasText("Sổ tay từ vựng"), timeoutMillis = 10_000)
-        composeRule.onNodeWithText("Ôn Flashcard").assertIsDisplayed()
+        composeRule.onNodeWithText("Học TA").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Học Tiếng Anh"), timeoutMillis = 10_000)
+        composeRule.onNodeWithText("Bài học").assertIsDisplayed()
+        composeRule.onNodeWithText("Từ vựng").assertIsDisplayed()
+        composeRule.onNodeWithText("Flashcard").assertIsDisplayed()
 
         composeRule.onNodeWithText("Cài đặt").performClick()
-        composeRule.waitUntilAtLeastOneExists(hasText("Giao diện ứng dụng"), timeoutMillis = 10_000)
-        composeRule.onNodeWithText("Giấy vàng Sepia").assertIsDisplayed()
-        composeRule.onNodeWithText("Dịch Offline Anh – Việt (ML Kit)").performScrollTo().assertIsDisplayed()
+        composeRule.waitUntilAtLeastOneExists(hasText("Tiện ích mở rộng (Add-ons)"), timeoutMillis = 10_000)
+        if (BuildConfig.HAS_OFFLINE_TRANSLATE) {
+            composeRule.onNodeWithText("Dịch Offline Anh – Việt (ML Kit)").performScrollTo().assertIsDisplayed()
+        } else {
+            composeRule.onNodeWithText("Bản Siêu nhẹ (dịch qua AI Online)").performScrollTo().assertIsDisplayed()
+        }
+        composeRule.onNodeWithText("Giao diện ứng dụng").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Giấy vàng Sepia").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Sao lưu & Khôi phục").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Định dạng: Schema v2 • Nguyen Hoang Cuong").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Cập nhật ứng dụng").performScrollTo().assertIsDisplayed()

@@ -1,6 +1,8 @@
 package com.smartscan.reader.data.repository
 
 import com.smartscan.reader.data.local.AppSettings
+import com.smartscan.reader.data.local.dao.DocumentOcrTextRow
+import com.smartscan.reader.data.local.dao.DocumentPageStatsRow
 import com.smartscan.reader.data.local.dao.OcrDao
 import com.smartscan.reader.data.local.dao.ParagraphSearchRow
 import com.smartscan.reader.data.local.dao.TranslationDao
@@ -76,6 +78,9 @@ class TranslationRepositoryTest {
         }
 
         override suspend fun updatePageOcrStatus(pageId: String, status: String, source: String) = Unit
+
+        override fun observeDocumentLeadParagraphs(): Flow<List<DocumentOcrTextRow>> = flowOf(emptyList())
+        override fun observeDocumentPageStats(): Flow<List<DocumentPageStatsRow>> = flowOf(emptyList())
 
         override suspend fun searchParagraphs(
             escapedQuery: String,

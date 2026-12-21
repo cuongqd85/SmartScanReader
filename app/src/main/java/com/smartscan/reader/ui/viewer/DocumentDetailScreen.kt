@@ -150,6 +150,7 @@ fun DocumentDetailScreen(
     scannerHelper: DocumentScannerHelper,
     autoTitledOnOpen: Boolean = false,
     initialPageIndex: Int = 0,
+    openReaderOnOpen: Boolean = false,
     onBack: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -157,7 +158,9 @@ fun DocumentDetailScreen(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var viewerMode by remember { mutableStateOf(ViewerMode.PDF) }
+    var viewerMode by rememberSaveable(openReaderOnOpen) {
+        mutableStateOf(if (openReaderOnOpen) ViewerMode.READER else ViewerMode.PDF)
+    }
     var menuExpanded by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
     var showReorderSheet by remember { mutableStateOf(false) }

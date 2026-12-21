@@ -2,6 +2,7 @@ package com.smartscan.reader.data.repository
 
 import com.smartscan.reader.data.local.dao.VocabDao
 import com.smartscan.reader.data.local.entity.VocabEntity
+import com.smartscan.reader.domain.study.VocabImportItem
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
@@ -112,5 +113,36 @@ class VocabRepositoryTest {
         val reset = repo.recordReview(saved.id, remembered = false).getOrThrow()
         assertEquals(0, reset.reviewCount)
         assertTrue(reset.nextReviewAt > now && reset.nextReviewAt < now + dayMs)
+    }
+
+    @Test
+    fun importVocabItems_skipsDuplicatesAndBlankRows() = runTest {
+        val dao = FakeVocabDao()
+        var seq = 0
+        val repo = VocabRepository(
+            vocabDao = dao,
+            idGenerator = { "imp_${++seq}" },
+            clock = { 50_000L }
+        )
+
+        repo.saveWord("Resilient", "kiên cường").getOrThrow()
+
+        val result = repo.importVocabItems(
+            items = listOf(
+                VocabImportItem(word = "resilient", meaning = "bền bỉ"), // trùng DB (ignoreCase)
+                VocabImportItem(word = "eloquent", meaning = "hùng hồn", ipa = "/ˈel.ə.kwənt/"),
+                VocabImportItem(word = "Eloquent", meaning = "khéo nói"), // trùng trong chính batch
+                VocabImportItem(word = "   ", meaning = "trống từ"),
+                VocabImportItem(word = "insight", meaning = "sự thấu hiểu")
+            ),
+            initialInvalidRowCount = 1
+        )
+
+        assertEquals(2, result.importedCount)
+        assertEquals(2, result.skippedDuplicateCount)
+        assertEquals(2, result.invalidRowCount)
+        assertEquals(3, repo.count())
+        // Không ghi đè nghĩa cũ của từ đã tồn tại
+        assertEquals("kiên cường", dao.findByWordIgnoreCase("resilient")?.meaning)
     }
 }

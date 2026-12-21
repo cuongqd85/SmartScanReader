@@ -3,6 +3,8 @@ package com.smartscan.reader.data.repository
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.dao.DocumentDao
+import com.smartscan.reader.data.local.dao.DocumentOcrTextRow
+import com.smartscan.reader.data.local.dao.DocumentPageStatsRow
 import com.smartscan.reader.data.local.dao.OcrDao
 import com.smartscan.reader.data.local.dao.ParagraphSearchRow
 import com.smartscan.reader.data.local.entity.DocumentEntity
@@ -201,6 +203,32 @@ class OcrRepositoryTest {
         override suspend fun updatePageOcrStatus(pageId: String, status: String, source: String) {
             documentDao.setPageOcrState(pageId, status, source)
         }
+
+        override fun observeDocumentLeadParagraphs(): Flow<List<DocumentOcrTextRow>> =
+            paragraphs.map { list ->
+                val allPages = documentDao.pages.value.associateBy { it.id }
+                list.mapNotNull { p ->
+                    val page = allPages[p.pageId] ?: return@mapNotNull null
+                    if (page.pageIndex > 1) return@mapNotNull null
+                    DocumentOcrTextRow(
+                        documentId = page.documentId,
+                        pageIndex = page.pageIndex,
+                        orderIndex = p.orderIndex,
+                        text = p.text
+                    )
+                }
+            }
+
+        override fun observeDocumentPageStats(): Flow<List<DocumentPageStatsRow>> =
+            documentDao.pages.map { pageList ->
+                pageList.groupBy { it.documentId }.map { (docId, docsPages) ->
+                    DocumentPageStatsRow(
+                        documentId = docId,
+                        donePageCount = docsPages.count { it.ocrStatus == OcrStatus.DONE },
+                        textImportPageCount = docsPages.count { it.ocrSource == OcrSource.TEXT_IMPORT }
+                    )
+                }
+            }
 
         override suspend fun searchParagraphs(
             escapedQuery: String,

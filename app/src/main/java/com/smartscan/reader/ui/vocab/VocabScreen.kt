@@ -1,5 +1,14 @@
 package com.smartscan.reader.ui.vocab
 
+import android.app.Activity
+import android.content.ContentResolver
+import android.content.Context
+import android.content.ContextWrapper
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
@@ -25,6 +34,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Style
@@ -34,6 +44,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
@@ -60,6 +71,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,23 +81,119 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartscan.reader.data.local.entity.VocabEntity
+import com.smartscan.reader.domain.scanner.DocumentScannerHelper
+import com.smartscan.reader.ui.common.BusyProgressDialog
 import com.smartscan.reader.ui.common.ConfirmDeleteDialog
 import com.smartscan.reader.ui.common.ShareHelper
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VocabScreen(
-    viewModel: VocabViewModel
+    viewModel: VocabViewModel,
+    scannerHelper: DocumentScannerHelper? = null,
+    onOpenDocument: (documentId: String, openReader: Boolean) -> Unit = { _, _ -> }
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showAddDialog by remember { mutableStateOf(false) }
+    var showAddLessonSheet by remember { mutableStateOf(false) }
+    var showPasteLessonDialog by remember { mutableStateOf(false) }
     var vocabToDelete by remember { mutableStateOf<VocabEntity?>(null) }
+
+    val importCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val fileName = resolveDisplayName(context.contentResolver, uri)
+            viewModel.importVocabFromStream(
+                streamProvider = { context.contentResolver.openInputStream(uri) },
+                fileName = fileName
+            )
+        }
+    }
+
+    val importLessonPdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importEnglishPdf(uri)
+        }
+    }
+
+    val importLessonImagesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importEnglishImages(context.contentResolver, uris)
+        }
+    }
+
+    val importLessonTextLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val fileName = resolveDisplayName(context.contentResolver, uri)
+            val mimeType = context.contentResolver.getType(uri)
+            viewModel.importEnglishTextFromStream(
+                streamProvider = { context.contentResolver.openInputStream(uri) },
+                fileName = fileName,
+                mimeType = mimeType
+            )
+        }
+    }
+
+    val scanLessonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && scannerHelper != null) {
+            val scanData = scannerHelper.parseScanResult(result.data)
+            if (scanData != null) {
+                viewModel.saveEnglishScanResult(context.contentResolver, scanData)
+            } else {
+                viewModel.notifyMessage("Không nhận được ảnh nào từ máy quét")
+            }
+        }
+    }
+
+    val startScanLesson: () -> Unit = {
+        val helper = scannerHelper
+        val activity = context.findActivity()
+        if (helper == null || activity == null) {
+            viewModel.notifyMessage("Không thể khởi chạy máy quét ở trạng thái hiện tại")
+        } else {
+            scope.launch {
+                helper.getStartScanIntentSender(activity)
+                    .onSuccess { sender ->
+                        scanLessonLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                    }
+                    .onFailure { err ->
+                        viewModel.notifyMessage(
+                            "Không mở được ML Kit Scanner: ${err.message ?: "Kiểm tra Google Play Services"}"
+                        )
+                    }
+            }
+        }
+    }
+
+    val launchCsvImport: () -> Unit = {
+        importCsvLauncher.launch(
+            arrayOf(
+                "text/csv",
+                "text/tab-separated-values",
+                "text/comma-separated-values",
+                "text/plain",
+                "*/*"
+            )
+        )
+    }
 
     DisposableEffect(Unit) {
         onDispose { viewModel.stopTts() }
@@ -101,6 +209,9 @@ fun VocabScreen(
                             snackbarHostState.showSnackbar(err.message ?: "Không thể chia sẻ file CSV.")
                         }
                 }
+                is VocabEvent.OpenDocument -> {
+                    onOpenDocument(event.documentId, event.openReader)
+                }
             }
         }
     }
@@ -111,10 +222,10 @@ fun VocabScreen(
             LargeTopAppBar(
                 title = {
                     Column {
-                        Text("Sổ tay từ vựng")
-                        if (state.allItems.isNotEmpty()) {
+                        Text("Học Tiếng Anh")
+                        if (state.lessons.isNotEmpty() || state.allItems.isNotEmpty()) {
                             Text(
-                                text = "${state.allItems.size} từ • ${state.dueCount} từ cần ôn",
+                                text = "${state.lessons.size} bài học • ${state.allItems.size} từ • ${state.dueCount} cần ôn",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -122,14 +233,24 @@ fun VocabScreen(
                     }
                 },
                 actions = {
-                    IconButton(
-                        onClick = { viewModel.exportCsv() },
-                        enabled = state.allItems.isNotEmpty()
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FileDownload,
-                            contentDescription = "Xuất CSV / Anki"
-                        )
+                    if (state.activeTab == StudyTab.VOCAB) {
+                        IconButton(onClick = launchCsvImport) {
+                            Icon(
+                                imageVector = Icons.Rounded.FileUpload,
+                                contentDescription = "Nhập CSV/TSV"
+                            )
+                        }
+                    }
+                    if (state.activeTab != StudyTab.LESSONS) {
+                        IconButton(
+                            onClick = { viewModel.exportCsv() },
+                            enabled = state.allItems.isNotEmpty()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FileDownload,
+                                contentDescription = "Xuất CSV / Anki"
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -138,10 +259,20 @@ fun VocabScreen(
             )
         },
         floatingActionButton = {
-            if (state.activeTab == VocabTab.LIST) {
-                FloatingActionButton(onClick = { showAddDialog = true }) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Thêm từ vựng")
+            when (state.activeTab) {
+                StudyTab.LESSONS -> {
+                    ExtendedFloatingActionButton(
+                        onClick = { showAddLessonSheet = true },
+                        icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                        text = { Text("Thêm bài học") }
+                    )
                 }
+                StudyTab.VOCAB -> {
+                    FloatingActionButton(onClick = { showAddDialog = true }) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Thêm từ vựng")
+                    }
+                }
+                StudyTab.FLASHCARD -> Unit
             }
         }
     ) { innerPadding ->
@@ -155,21 +286,24 @@ fun VocabScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
-                VocabTab.entries.forEachIndexed { index, tab ->
+                StudyTab.entries.forEachIndexed { index, tab ->
                     SegmentedButton(
                         selected = state.activeTab == tab,
                         onClick = { viewModel.selectTab(tab) },
                         shape = SegmentedButtonDefaults.itemShape(
                             index = index,
-                            count = VocabTab.entries.size
+                            count = StudyTab.entries.size
                         )
                     ) {
+                        val label = if (tab == StudyTab.FLASHCARD && state.dueCount > 0) {
+                            "${tab.label} (${state.dueCount})"
+                        } else {
+                            tab.label
+                        }
                         Text(
-                            text = if (tab == VocabTab.FLASHCARD && state.dueCount > 0) {
-                                "${tab.label} (${state.dueCount})"
-                            } else {
-                                tab.label
-                            }
+                            text = label,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -179,32 +313,76 @@ fun VocabScreen(
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
-            } else if (state.allItems.isEmpty()) {
-                EmptyVocabState(onAddClick = { showAddDialog = true })
             } else {
                 when (state.activeTab) {
-                    VocabTab.LIST -> {
-                        VocabListTab(
-                            items = state.filteredItems,
-                            searchQuery = state.searchQuery,
-                            onSearchChange = viewModel::setSearchQuery,
-                            onSpeak = viewModel::speak,
-                            onDeleteRequest = { vocabToDelete = it }
+                    StudyTab.LESSONS -> {
+                        EnglishLessonsTab(
+                            lessons = state.lessons,
+                            statsByDocumentId = state.lessonStatsByDocId,
+                            onOpenLesson = onOpenDocument,
+                            onAddLessonClick = { showAddLessonSheet = true }
                         )
                     }
 
-                    VocabTab.FLASHCARD -> {
-                        FlashcardReviewTab(
-                            state = state,
-                            onSelectFilter = viewModel::setFlashcardFilter,
-                            onSpeak = viewModel::speak,
-                            onAnswer = viewModel::answerFlashcard,
-                            onRestart = viewModel::resetReviewSession
-                        )
+                    StudyTab.VOCAB -> {
+                        if (state.allItems.isEmpty()) {
+                            EmptyVocabState(
+                                onAddClick = { showAddDialog = true },
+                                onImportCsvClick = launchCsvImport
+                            )
+                        } else {
+                            VocabListTab(
+                                items = state.filteredItems,
+                                searchQuery = state.searchQuery,
+                                onSearchChange = viewModel::setSearchQuery,
+                                onSpeak = viewModel::speak,
+                                onDeleteRequest = { vocabToDelete = it }
+                            )
+                        }
+                    }
+
+                    StudyTab.FLASHCARD -> {
+                        if (state.allItems.isEmpty()) {
+                            EmptyVocabState(
+                                onAddClick = { showAddDialog = true },
+                                onImportCsvClick = launchCsvImport
+                            )
+                        } else {
+                            FlashcardReviewTab(
+                                state = state,
+                                onSelectFilter = viewModel::setFlashcardFilter,
+                                onSpeak = viewModel::speak,
+                                onAnswer = viewModel::answerFlashcard,
+                                onRestart = viewModel::resetReviewSession
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showAddLessonSheet) {
+        AddEnglishLessonSheet(
+            onPickPdf = { importLessonPdfLauncher.launch(arrayOf("application/pdf")) },
+            onPickImages = { importLessonImagesLauncher.launch(arrayOf("image/*")) },
+            onScanBookPages = startScanLesson,
+            onPickTextFile = {
+                importLessonTextLauncher.launch(arrayOf("text/plain", "text/markdown", "*/*"))
+            },
+            onPasteText = { showPasteLessonDialog = true },
+            onDismiss = { showAddLessonSheet = false }
+        )
+    }
+
+    if (showPasteLessonDialog) {
+        PasteEnglishTextDialog(
+            onConfirm = { title, content ->
+                showPasteLessonDialog = false
+                viewModel.importEnglishPastedText(title, content)
+            },
+            onDismiss = { showPasteLessonDialog = false }
+        )
     }
 
     if (showAddDialog) {
@@ -228,10 +406,40 @@ fun VocabScreen(
             onDismiss = { vocabToDelete = null }
         )
     }
+
+    state.busyMessage?.let { msg ->
+        BusyProgressDialog(message = msg)
+    }
+}
+
+private fun resolveDisplayName(resolver: ContentResolver, uri: Uri): String? {
+    return try {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) cursor.getString(idx) else null
+            } else {
+                null
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? {
+    return when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
+    }
 }
 
 @Composable
-private fun EmptyVocabState(onAddClick: () -> Unit) {
+private fun EmptyVocabState(
+    onAddClick: () -> Unit,
+    onImportCsvClick: () -> Unit
+) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -263,16 +471,26 @@ private fun EmptyVocabState(onAddClick: () -> Unit) {
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Khi đọc tài liệu trong Reader, hãy chạm vào một câu và chọn từ để lưu kèm ngữ cảnh — hoặc thêm từ mới ngay tại đây.",
+                    text = "Khi đọc tài liệu trong Reader, hãy chạm vào một câu và chọn từ để lưu kèm ngữ cảnh — hoặc thêm từ mới / nhập file CSV/TSV ngay tại đây.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(18.dp))
-                Button(onClick = onAddClick) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Thêm từ đầu tiên")
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Button(onClick = onAddClick) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Thêm từ đầu tiên")
+                    }
+                    OutlinedButton(onClick = onImportCsvClick) {
+                        Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Nhập CSV / TSV")
+                    }
                 }
             }
         }
@@ -597,7 +815,6 @@ private fun FlashcardReviewTab(
                     contentAlignment = Alignment.Center
                 ) {
                     if (!showBack) {
-                        // Mặt trước: Từ + Câu ví dụ
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
@@ -646,7 +863,6 @@ private fun FlashcardReviewTab(
                             )
                         }
                     } else {
-                        // Mặt sau: Nghĩa + IPA + Câu ví dụ
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center

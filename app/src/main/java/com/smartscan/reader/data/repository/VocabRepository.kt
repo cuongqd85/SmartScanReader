@@ -2,10 +2,18 @@ package com.smartscan.reader.data.repository
 
 import com.smartscan.reader.data.local.dao.VocabDao
 import com.smartscan.reader.data.local.entity.VocabEntity
+import com.smartscan.reader.domain.study.VocabImportItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.UUID
+
+data class VocabImportResult(
+    val importedCount: Int,
+    val skippedDuplicateCount: Int,
+    val invalidRowCount: Int
+)
 
 class VocabRepository(
     private val vocabDao: VocabDao,
@@ -91,6 +99,53 @@ class VocabRepository(
 
     suspend fun deleteWord(id: String) = withContext(Dispatchers.IO) {
         vocabDao.deleteById(id)
+    }
+
+    suspend fun importVocabItems(
+        items: List<VocabImportItem>,
+        initialInvalidRowCount: Int = 0
+    ): VocabImportResult = withContext(Dispatchers.IO) {
+        val existingWordsLower = vocabDao.getAll()
+            .map { it.word.trim().lowercase(Locale.ROOT) }
+            .toMutableSet()
+        var imported = 0
+        var skippedDuplicates = 0
+        var invalidRows = initialInvalidRowCount.coerceAtLeast(0)
+        val now = clock()
+
+        for (item in items) {
+            val cleanWord = item.word.trim()
+            val cleanMeaning = item.meaning.trim()
+            if (cleanWord.isEmpty() || cleanMeaning.isEmpty()) {
+                invalidRows++
+                continue
+            }
+            val key = cleanWord.lowercase(Locale.ROOT)
+            if (key in existingWordsLower) {
+                skippedDuplicates++
+                continue
+            }
+            val entity = VocabEntity(
+                id = idGenerator(),
+                word = cleanWord,
+                meaning = cleanMeaning,
+                ipa = item.ipa.trim(),
+                contextSentence = item.contextSentence.trim(),
+                documentId = null,
+                createdAt = now + imported, // giữ thứ tự ổn định
+                reviewCount = 0,
+                nextReviewAt = now
+            )
+            vocabDao.upsert(entity)
+            existingWordsLower.add(key)
+            imported++
+        }
+
+        VocabImportResult(
+            importedCount = imported,
+            skippedDuplicateCount = skippedDuplicates,
+            invalidRowCount = invalidRows
+        )
     }
 
     suspend fun count(): Int = withContext(Dispatchers.IO) {

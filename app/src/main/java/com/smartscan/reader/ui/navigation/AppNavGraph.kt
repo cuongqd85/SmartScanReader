@@ -365,12 +365,28 @@ fun AppNavGraph(
                     val vm: VocabViewModel = viewModel(
                         factory = VocabViewModel.factory(
                             vocabRepository = container.vocabRepository,
+                            documentRepository = container.documentRepository,
+                            ocrDao = container.database.ocrDao(),
+                            ocrRepository = container.ocrRepository,
+                            pdfImportHelper = container.pdfImportHelper,
+                            englishTextLessonImporter = container.englishTextLessonImporter,
                             ttsManager = container.ttsManager,
                             settingsDataStore = container.settingsDataStore,
                             exportsDir = container.exportsCacheDir
                         )
                     )
-                    VocabScreen(viewModel = vm)
+                    VocabScreen(
+                        viewModel = vm,
+                        scannerHelper = container.documentScannerHelper,
+                        onOpenDocument = { docId, openReader ->
+                            navController.navigate(
+                                Routes.documentDetail(
+                                    documentId = docId,
+                                    openReader = openReader
+                                )
+                            )
+                        }
+                    )
                 }
 
                 composable(Routes.SETTINGS) {
@@ -408,6 +424,10 @@ fun AppNavGraph(
                         navArgument(Routes.ARG_INITIAL_PAGE) {
                             type = NavType.IntType
                             defaultValue = 0
+                        },
+                        navArgument(Routes.ARG_OPEN_READER) {
+                            type = NavType.BoolType
+                            defaultValue = false
                         }
                     )
                 ) { entry ->
@@ -416,6 +436,7 @@ fun AppNavGraph(
                     val autoTitled = entry.arguments?.getBoolean(Routes.ARG_AUTO_TITLED) ?: false
                     val initialPageIndex = (entry.arguments?.getInt(Routes.ARG_INITIAL_PAGE) ?: 0)
                         .coerceAtLeast(0)
+                    val openReader = entry.arguments?.getBoolean(Routes.ARG_OPEN_READER) ?: false
                     val vm: DocumentDetailViewModel = viewModel(
                         factory = DocumentDetailViewModel.factory(
                             documentId = documentId,
@@ -440,6 +461,7 @@ fun AppNavGraph(
                         scannerHelper = container.documentScannerHelper,
                         autoTitledOnOpen = autoTitled,
                         initialPageIndex = initialPageIndex,
+                        openReaderOnOpen = openReader,
                         onBack = { navController.popBackStack() }
                     )
                 }
