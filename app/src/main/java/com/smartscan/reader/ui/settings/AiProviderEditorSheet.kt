@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -76,6 +77,7 @@ fun AiProviderEditorSheet(
     onLoadModels: (AiProviderConfig, String) -> Unit,
     onTestConnection: (AiProviderConfig, String) -> Unit,
     onOpenKeyGuide: (AiProviderType) -> Unit,
+    onProviderTypeChanged: () -> Unit = {},
     onSave: (AiProviderConfig, String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -137,6 +139,7 @@ fun AiProviderEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
@@ -176,11 +179,14 @@ fun AiProviderEditorSheet(
                         FilterChip(
                             selected = type == candidateType,
                             onClick = {
-                                type = candidateType
-                                displayName = candidateType.displayName
-                                baseUrl = candidateType.defaultBaseUrl
-                                modelId = candidateType.suggestedDefaultModel
-                                audioModelId = candidateType.suggestedAudioModel
+                                if (candidateType != type) {
+                                    type = candidateType
+                                    displayName = candidateType.displayName
+                                    baseUrl = candidateType.defaultBaseUrl
+                                    modelId = candidateType.suggestedDefaultModel
+                                    audioModelId = candidateType.suggestedAudioModel
+                                    onProviderTypeChanged()
+                                }
                             },
                             label = {
                                 Text(
@@ -431,6 +437,14 @@ fun AiProviderEditorSheet(
                 )
             }
 
+            val missingRequiredKey = type.requiresApiKey && apiKey.isBlank()
+            if (missingRequiredKey) {
+                Text(
+                    text = "Vui lòng nhập API Key bắt buộc cho ${type.displayName} trước khi lưu.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             Spacer(modifier = Modifier.height(6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -446,6 +460,7 @@ fun AiProviderEditorSheet(
                     onClick = {
                         onSave(buildCandidateConfig(), apiKey.trim())
                     },
+                    enabled = !missingRequiredKey,
                     modifier = Modifier.weight(1f)
                 ) {
                     Text("Lưu Provider")

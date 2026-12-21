@@ -131,12 +131,17 @@ import java.io.File
 fun LibraryScreen(
     viewModel: LibraryViewModel,
     scannerHelper: DocumentScannerHelper,
+    onSelectionModeChanged: (Boolean) -> Unit = {},
     onOpenDocument: (documentId: String, autoTitled: Boolean, initialPageIndex: Int) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.isSelectionMode) {
+        onSelectionModeChanged(state.isSelectionMode)
+    }
 
     var renameTarget by remember { mutableStateOf<DocumentEntity?>(null) }
     var folderTarget by remember { mutableStateOf<DocumentEntity?>(null) }
@@ -1236,6 +1241,8 @@ private fun SearchResultsList(
             items(contentHits, key = { "hit_${it.paragraphId}_${it.matchedTranslation}" }) { hit ->
                 ContentSearchHitCard(
                     hit = hit,
+                    isSelectionMode = isSelectionMode,
+                    isSelected = hit.documentId in selectedIds,
                     onClick = { onOpenDocument(hit.documentId, hit.pageIndex) }
                 )
             }
@@ -1246,6 +1253,8 @@ private fun SearchResultsList(
 @Composable
 private fun ContentSearchHitCard(
     hit: ContentSearchHit,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onClick: () -> Unit
 ) {
     val highlightBg = MaterialTheme.colorScheme.primaryContainer
@@ -1271,8 +1280,13 @@ private fun ContentSearchHitCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
+        border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLowest
+            }
         ),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
@@ -1294,6 +1308,14 @@ private fun ContentSearchHitCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                if (isSelectionMode) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "Đã chọn" else "Chưa chọn",
+                        tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 6.dp).size(18.dp)
+                    )
+                }
                 Spacer(modifier = Modifier.width(8.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),

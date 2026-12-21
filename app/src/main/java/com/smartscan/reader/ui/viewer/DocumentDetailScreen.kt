@@ -80,7 +80,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -117,6 +116,7 @@ import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.ParagraphEntity
+import kotlin.math.abs
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.ImageQualityResult
@@ -168,19 +168,17 @@ fun DocumentDetailScreen(
     var showFolderDialog by remember { mutableStateOf(false) }
     var showDeleteDocDialog by remember { mutableStateOf(false) }
     var pageToDelete by remember { mutableStateOf<PageEntity?>(null) }
-    var pagePendingReplace by remember { mutableStateOf<PageEntity?>(null) }
     var showQualityWarningSheet by remember { mutableStateOf(false) }
-    var dismissedQualityWarning by remember { mutableStateOf(false) }
+    var dismissedQualityWarning by rememberSaveable { mutableStateOf(false) }
     var holdingCompareOriginal by remember { mutableStateOf(false) }
     var summaryExpanded by remember { mutableStateOf(false) }
-    var autoTitleNoticeShown by remember { mutableStateOf(false) }
-    var pendingSafCreate by remember { mutableStateOf<PreparedPdfExport?>(null) }
+    var autoTitleNoticeShown by rememberSaveable { mutableStateOf(false) }
 
     val safCreateLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
     ) { uri ->
-        val pending = pendingSafCreate
-        pendingSafCreate = null
+        val pending = viewModel.pendingSafCreate
+        viewModel.pendingSafCreate = null
         if (uri != null && pending != null) {
             viewModel.writePreparedPdfToSafUri(uri, pending)
         } else if (pending != null && pending.isTemporary) {
@@ -203,12 +201,6 @@ fun DocumentDetailScreen(
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            viewModel.stopTts()
-        }
-    }
-
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
             when (event) {
@@ -223,11 +215,13 @@ fun DocumentDetailScreen(
                         subject = event.subject,
                         chooserTitle = event.chooserTitle
                     ).onFailure { err ->
-                        snackbarHostState.showSnackbar(err.message ?: "Không thể chia sẻ file.")
+                        scope.launch {
+                            snackbarHostState.showSnackbar(err.message ?: "Không thể chia sẻ file.")
+                        }
                     }
                 }
                 is DocumentDetailEvent.LaunchSafCreateDocument -> {
-                    pendingSafCreate = event.prepared
+                    viewModel.pendingSafCreate = event.prepared
                     safCreateLauncher.launch(event.prepared.suggestedFileName)
                 }
                 DocumentDetailEvent.DocumentDeleted -> onBack()
@@ -266,8 +260,8 @@ fun DocumentDetailScreen(
     val replacePageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        val target = pagePendingReplace
-        pagePendingReplace = null
+        val target = viewModel.pagePendingReplace
+        viewModel.pagePendingReplace = null
         if (result.resultCode == Activity.RESULT_OK && target != null) {
             val scanData = scannerHelper.parseScanResult(result.data)
             if (scanData != null) {
@@ -281,14 +275,14 @@ fun DocumentDetailScreen(
     val startRetakePage: (PageEntity) -> Unit = { targetPage ->
         val activity = context.findActivity()
         if (activity != null) {
-            pagePendingReplace = targetPage
+            viewModel.pagePendingReplace = targetPage
             scope.launch {
                 scannerHelper.getStartSinglePageScanIntentSender(activity)
                     .onSuccess { sender ->
                         replacePageLauncher.launch(IntentSenderRequest.Builder(sender).build())
                     }
                     .onFailure { err ->
-                        pagePendingReplace = null
+                        viewModel.pagePendingReplace = null
                         viewModel.notifyMessage(
                             "Không mở được máy quét chụp lại: ${err.message ?: "Kiểm tra Google Play Services"}"
                         )
@@ -319,7 +313,7 @@ fun DocumentDetailScreen(
         mutableIntStateOf(initialPageIndex.coerceAtLeast(0))
     }
     var pendingPagerSync by remember { mutableStateOf(false) }
-    var didApplyInitialPage by remember(initialPageIndex) { mutableStateOf(false) }
+    var didApplyInitialPage by rememberSaveable(initialPageIndex) { mutableStateOf(false) }
 
     val safeCurrentIndex = if (pages.isNotEmpty()) {
         activePageIndex.coerceIn(0, pages.lastIndex)
@@ -654,6 +648,7 @@ fun DocumentDetailScreen(
                             readerTheme = state.settings.readerTheme,
                             defaultOcrMode = state.settings.defaultOcrMode,
                             hasGeminiApiKey = state.settings.hasAnyVisionAiProvider,
+                            hasTextAiProvider = state.settings.hasAnyTextAiProvider,
                             isOcrBusy = state.ocrProgress != null || state.busyMessage != null,
                             englishStudyAddonEnabled = state.settings.englishStudyAddonEnabled,
                             ttsState = state.ttsState,
@@ -832,9 +827,12 @@ fun DocumentDetailScreen(
                                             .pointerInput(page.id) {
                                                 detectTapGestures(
                                                     onPress = {
-                                                        holdingCompareOriginal = true
-                                                        tryAwaitRelease()
-                                                        holdingCompareOriginal = false
+                                                        try {
+                                                            holdingCompareOriginal = true
+                                                            tryAwaitRelease()
+                                                        } finally {
+                                                            holdingCompareOriginal = false
+                                                        }
                                                     }
                                                 )
                                             }
@@ -982,6 +980,7 @@ fun DocumentDetailScreen(
                                 }
                                 ZoomablePageImage(
                                     imagePath = displayImagePath,
+                                    rotationDegrees = page.rotationDegrees,
                                     contentDescription = "Trang ${pageIndex + 1}",
                                     isCurrentPage = pageIndex == pagerState.currentPage,
                                     knownImageWidth = page.imageWidth,
@@ -1104,9 +1103,13 @@ fun DocumentDetailScreen(
                                                 activePageIndex = index
                                             }
                                     ) {
+                                        val thumbFile = File(page.imagePath)
+                                        val thumbCacheKey = "${page.id}_r${page.rotationDegrees}_${thumbFile.lastModified()}"
                                         AsyncImage(
                                             model = ImageRequest.Builder(context)
-                                                .data(File(page.imagePath))
+                                                .data(thumbFile)
+                                                .memoryCacheKey(thumbCacheKey)
+                                                .diskCacheKey(thumbCacheKey)
                                                 .size(120, 160)
                                                 .build(),
                                             contentDescription = "Thu nhỏ trang ${index + 1}",
@@ -1500,6 +1503,7 @@ fun DocumentDetailScreen(
 @Composable
 private fun ZoomablePageImage(
     imagePath: String,
+    rotationDegrees: Int = 0,
     contentDescription: String,
     isCurrentPage: Boolean,
     knownImageWidth: Int,
@@ -1591,15 +1595,22 @@ private fun ZoomablePageImage(
                 )
             }
             .pointerInput(Unit) {
+                val touchSlop = viewConfiguration.touchSlop
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
+                    var totalDrag = 0f
+                    var isGestureTransforming = false
                     do {
                         val event = awaitPointerEvent()
                         val pointerCount = event.changes.size
                         val zoomChange = event.calculateZoom()
                         val panChange = event.calculatePan()
+                        totalDrag += panChange.getDistance()
 
-                        if (pointerCount >= 2 || scale > 1.01f) {
+                        if (pointerCount >= 2 || (scale > 1.01f && (totalDrag > touchSlop || abs(zoomChange - 1f) > 0.01f))) {
+                            isGestureTransforming = true
+                        }
+                        if (isGestureTransforming && (pointerCount >= 2 || scale > 1.01f)) {
                             val newScale = (scale * zoomChange).coerceIn(1f, 4f)
                             val (clampedX, clampedY) = OverlayCoordinateCalculator.clampOffset(
                                 offsetX = offset.x + panChange.x,
@@ -1610,9 +1621,8 @@ private fun ZoomablePageImage(
                             )
                             scale = newScale
                             offset = Offset(clampedX, clampedY)
-                            if (pointerCount >= 2 || newScale > 1.01f) {
-                                event.changes.forEach { change -> change.consume() }
-                            }
+                            // Chỉ consume khi thực sự pinch 2 ngón hoặc kéo vượt touchSlop để tap/double-tap vẫn đi tới detectTapGestures.
+                            event.changes.forEach { change -> change.consume() }
                         }
                     } while (event.changes.any { it.pressed })
                 }
@@ -1630,9 +1640,13 @@ private fun ZoomablePageImage(
                     translationY = offset.y
                 )
         ) {
+            val imageFile = remember(imagePath) { File(imagePath) }
+            val imageCacheKey = "${imagePath}_r${rotationDegrees}_${imageFile.lastModified()}"
             AsyncImage(
                 model = ImageRequest.Builder(context)
-                    .data(File(imagePath))
+                    .data(imageFile)
+                    .memoryCacheKey(imageCacheKey)
+                    .diskCacheKey(imageCacheKey)
                     .crossfade(true)
                     .build(),
                 contentDescription = contentDescription,

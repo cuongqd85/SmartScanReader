@@ -65,8 +65,8 @@ class OpenAiCompatibleAdapter(
                 )
             }
             val url = "${provider.effectiveBaseUrl}/models"
-            val request = buildRequest(provider, url).get().build()
             runCatching {
+                val request = buildRequest(provider, url).get().build()
                 httpClient.newCall(request).execute().use { response ->
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
@@ -251,9 +251,9 @@ class OpenAiCompatibleAdapter(
             responseFormat = "wav"
         )
         val reqBody = json.encodeToString(payload).toRequestBody(JSON_MEDIA_TYPE)
-        val request = buildRequest(provider, url).post(reqBody).build()
 
         runCatching {
+            val request = buildRequest(provider, url).post(reqBody).build()
             httpClient.newCall(request).execute().use { response ->
                 val rawBytes = response.body?.bytes() ?: ByteArray(0)
                 if (!response.isSuccessful) {
@@ -350,9 +350,9 @@ class OpenAiCompatibleAdapter(
             })
         }
         val requestBody = bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE)
-        val request = buildRequest(provider, url).post(requestBody).build()
 
         return runCatching {
+            val request = buildRequest(provider, url).post(requestBody).build()
             httpClient.newCall(request).execute().use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
@@ -382,8 +382,19 @@ class OpenAiCompatibleAdapter(
     }
 
     private fun buildRequest(provider: ResolvedAiProvider, url: String): Request.Builder {
-        val builder = Request.Builder().url(url)
+        val cleanUrl = url.trim()
+        require(cleanUrl.startsWith("http://", ignoreCase = true) || cleanUrl.startsWith("https://", ignoreCase = true)) {
+            "Base URL của ${provider.config.displayName} không hợp lệ (phải bắt đầu bằng http:// hoặc https://)."
+        }
+        val builder = try {
+            Request.Builder().url(cleanUrl)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("Base URL của ${provider.config.displayName} không hợp lệ: $cleanUrl", e)
+        }
         if (provider.apiKey.isNotBlank()) {
+            require(provider.apiKey.none { it == '\n' || it == '\r' || it < ' ' || it.code > 0x7E }) {
+                "API Key của ${provider.config.displayName} chứa ký tự không hợp lệ cho HTTP header."
+            }
             builder.header("Authorization", "Bearer ${provider.apiKey}")
         }
         if (provider.config.type == AiProviderType.OPENROUTER) {
@@ -396,7 +407,14 @@ class OpenAiCompatibleAdapter(
         }
         provider.config.customHeaders.forEach { (k, v) ->
             val key = k.trim()
-            if (key.isNotEmpty()) builder.header(key, v.trim())
+            val value = v.trim()
+            if (key.isNotEmpty()) {
+                try {
+                    builder.header(key, value)
+                } catch (e: IllegalArgumentException) {
+                    throw IllegalArgumentException("Custom header \"$key\" không hợp lệ.", e)
+                }
+            }
         }
         return builder
     }

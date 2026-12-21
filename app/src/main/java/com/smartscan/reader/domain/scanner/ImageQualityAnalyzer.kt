@@ -70,14 +70,15 @@ data class ImageQualityResult(
 
         fun fromPersisted(score: Int, rawIssues: String): ImageQualityResult? {
             if (score < 0) return null
+            val clampedScore = score.coerceIn(0, 100)
             val parsedIssues = ImageQualityIssue.parseSerialized(rawIssues)
             val level = when {
-                score >= 65 && ImageQualityIssue.BLURRY !in parsedIssues -> ImageQualityLevel.SHARP
-                score >= 42 -> ImageQualityLevel.BORDERLINE
-                else -> ImageQualityLevel.BLURRY
+                ImageQualityIssue.BLURRY in parsedIssues || clampedScore < 42 -> ImageQualityLevel.BLURRY
+                clampedScore < 65 || parsedIssues.isNotEmpty() -> ImageQualityLevel.BORDERLINE
+                else -> ImageQualityLevel.SHARP
             }
             return ImageQualityResult(
-                score = score.coerceIn(0, 100),
+                score = clampedScore,
                 level = level,
                 issues = parsedIssues,
                 laplacianVariance = 0.0,

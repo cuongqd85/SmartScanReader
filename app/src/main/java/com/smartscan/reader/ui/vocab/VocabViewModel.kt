@@ -2,6 +2,7 @@ package com.smartscan.reader.ui.vocab
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -24,15 +25,17 @@ import com.smartscan.reader.domain.study.TextLessonPlanner
 import com.smartscan.reader.domain.study.VocabCsvImporter
 import com.smartscan.reader.domain.tts.EnglishTtsManager
 import com.smartscan.reader.ui.common.FormatUtils
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -92,17 +95,8 @@ class VocabViewModel(
     private val sessionClockAnchor = MutableStateFlow(System.currentTimeMillis())
     private val busyMessage = MutableStateFlow<String?>(null)
 
-    private val _events = MutableSharedFlow<VocabEvent>()
-    val events: SharedFlow<VocabEvent> = _events.asSharedFlow()
-
-    init {
-        viewModelScope.launch {
-            settingsDataStore.settingsFlow.collect { settings ->
-                ttsManager.setSpeechRate(settings.ttsSpeed)
-                ttsManager.setAccent(settings.ttsAccent)
-            }
-        }
-    }
+    private val _events = Channel<VocabEvent>(Channel.BUFFERED)
+    val events: Flow<VocabEvent> = _events.receiveAsFlow()
 
     private val lessonsFlow = combine(
         documentRepository?.observeAllDocuments() ?: flowOf(emptyList()),
@@ -113,7 +107,7 @@ class VocabViewModel(
         val filtered = EnglishLessonFilter.filterEnglishLessons(docs, leadTextMap)
         val statsMap = statsRows.associateBy { it.documentId }
         filtered to statsMap
-    }
+    }.flowOn(Dispatchers.Default)
 
     private val tabAndFilterFlow = combine(
         searchQuery,
@@ -204,10 +198,21 @@ class VocabViewModel(
                 contextSentence = contextSentence
             ).onSuccess { saved ->
                 sessionClockAnchor.value = System.currentTimeMillis()
-                _events.emit(VocabEvent.ShowMessage("Đã thêm từ \"${saved.word}\""))
+                _events.send(VocabEvent.ShowMessage("Đã thêm từ \"${saved.word}\""))
             }.onFailure { err ->
-                _events.emit(VocabEvent.ShowMessage(err.message ?: "Không thể lưu từ vựng."))
+                _events.send(VocabEvent.ShowMessage(err.message ?: "Không thể lưu từ vựng."))
             }
+        }
+    }
+
+    fun importVocabFromUri(contentResolver: ContentResolver, uri: Uri) {
+        if (busyMessage.value != null) return
+        viewModelScope.launch {
+            val fileName = withContext(Dispatchers.IO) { resolveUriDisplayName(contentResolver, uri) }
+            importVocabFromStream(
+                streamProvider = { contentResolver.openInputStream(uri) },
+                fileName = fileName
+            )
         }
     }
 
@@ -219,17 +224,23 @@ class VocabViewModel(
         viewModelScope.launch {
             busyMessage.value = "Đang nhập danh sách từ vựng..."
             val outcome = withContext(Dispatchers.IO) {
-                runCatching {
+                try {
                     val stream = streamProvider()
                         ?: error("Không thể mở file từ vựng đã chọn.")
                     val parsed = stream.use { VocabCsvImporter.parseStream(it, fileName = fileName).getOrThrow() }
                     if (parsed.items.isEmpty() && parsed.invalidRowCount == 0) {
                         error("File không có dữ liệu từ vựng.")
                     }
-                    vocabRepository.importVocabItems(
-                        items = parsed.items,
-                        initialInvalidRowCount = parsed.invalidRowCount
+                    Result.success(
+                        vocabRepository.importVocabItems(
+                            items = parsed.items,
+                            initialInvalidRowCount = parsed.invalidRowCount
+                        )
                     )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Result.failure(err)
                 }
             }
             busyMessage.value = null
@@ -242,10 +253,24 @@ class VocabViewModel(
                 if (res.invalidRowCount > 0) {
                     parts.add("${res.invalidRowCount} dòng không hợp lệ")
                 }
-                _events.emit(VocabEvent.ShowMessage(parts.joinToString(", ")))
+                _events.send(VocabEvent.ShowMessage(parts.joinToString(", ")))
             }.onFailure { err ->
-                _events.emit(VocabEvent.ShowMessage(err.message ?: "Không thể nhập file CSV/TSV."))
+                _events.send(VocabEvent.ShowMessage(err.message ?: "Không thể nhập file CSV/TSV."))
             }
+        }
+    }
+
+    fun importEnglishTextFromUri(contentResolver: ContentResolver, uri: Uri) {
+        if (busyMessage.value != null) return
+        viewModelScope.launch {
+            val (fileName, mimeType) = withContext(Dispatchers.IO) {
+                resolveUriDisplayName(contentResolver, uri) to runCatching { contentResolver.getType(uri) }.getOrNull()
+            }
+            importEnglishTextFromStream(
+                streamProvider = { contentResolver.openInputStream(uri) },
+                fileName = fileName,
+                mimeType = mimeType
+            )
         }
     }
 
@@ -269,27 +294,33 @@ class VocabViewModel(
 
         viewModelScope.launch {
             busyMessage.value = "Đang tạo bài học từ văn bản..."
-            val result = runCatching {
-                val stream = streamProvider() ?: error("Không thể mở file văn bản đã chọn.")
-                importer.importFromStream(
-                    inputStream = stream,
-                    sourceFileName = fileName?.takeIf { hasSupportedExt },
-                    folderName = TextLessonPlanner.DEFAULT_ENGLISH_FOLDER,
-                    onProgress = { cur, tot ->
-                        busyMessage.value = "Đang dựng trang bài học $cur/$tot..."
-                    }
-                ).getOrThrow()
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val stream = streamProvider() ?: error("Không thể mở file văn bản đã chọn.")
+                    importer.importFromStream(
+                        inputStream = stream,
+                        sourceFileName = fileName?.takeIf { hasSupportedExt },
+                        folderName = TextLessonPlanner.DEFAULT_ENGLISH_FOLDER,
+                        onProgress = { cur, tot ->
+                            busyMessage.value = "Đang dựng trang bài học $cur/$tot..."
+                        }
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Result.failure(err)
+                }
             }
             busyMessage.value = null
             result.onSuccess { doc ->
-                _events.emit(
+                _events.send(
                     VocabEvent.ShowMessage(
                         "Đã tạo bài học \"${doc.title}\" (${doc.pageCount} trang) — sẵn sàng học ngay!"
                     )
                 )
-                _events.emit(VocabEvent.OpenDocument(doc.id, openReader = true))
+                _events.send(VocabEvent.OpenDocument(doc.id, openReader = true))
             }.onFailure { err ->
-                _events.emit(VocabEvent.ShowMessage(err.message ?: "Không thể nhập file văn bản."))
+                _events.send(VocabEvent.ShowMessage(err.message ?: "Không thể nhập file văn bản."))
             }
         }
     }
@@ -312,14 +343,14 @@ class VocabViewModel(
             )
             busyMessage.value = null
             result.onSuccess { doc ->
-                _events.emit(
+                _events.send(
                     VocabEvent.ShowMessage(
                         "Đã tạo bài học \"${doc.title}\" (${doc.pageCount} trang) — mở Reader học ngay!"
                     )
                 )
-                _events.emit(VocabEvent.OpenDocument(doc.id, openReader = true))
+                _events.send(VocabEvent.OpenDocument(doc.id, openReader = true))
             }.onFailure { err ->
-                _events.emit(VocabEvent.ShowMessage(err.message ?: "Không thể tạo bài học từ văn bản."))
+                _events.send(VocabEvent.ShowMessage(err.message ?: "Không thể tạo bài học từ văn bản."))
             }
         }
     }
@@ -335,7 +366,7 @@ class VocabViewModel(
         viewModelScope.launch {
             busyMessage.value = "Đang nhập PDF bài học..."
             val docId = docRepo.newDocumentId()
-            val result = runCatching {
+            val result = try {
                 val imported = helper.importPdf(
                     sourceUri = uri,
                     documentId = docId,
@@ -347,7 +378,12 @@ class VocabViewModel(
                 docRepo.saveImportedPdf(
                     imported = imported,
                     folderName = TextLessonPlanner.DEFAULT_ENGLISH_FOLDER
-                ).getOrThrow()
+                )
+            } catch (ce: CancellationException) {
+                withContext(Dispatchers.IO) { docRepo.documentDirectory(docId).deleteRecursively() }
+                throw ce
+            } catch (err: Throwable) {
+                Result.failure(err)
             }
             busyMessage.value = null
             result.onSuccess { doc ->
@@ -358,15 +394,15 @@ class VocabViewModel(
                     false
                 }
                 val suffix = if (startedOcr) " • Đang OCR nền..." else ""
-                _events.emit(
+                _events.send(
                     VocabEvent.ShowMessage(
                         "Đã thêm bài học \"${doc.title}\" (${doc.pageCount} trang)$suffix"
                     )
                 )
-                _events.emit(VocabEvent.OpenDocument(doc.id, openReader = false))
+                _events.send(VocabEvent.OpenDocument(doc.id, openReader = false))
             }.onFailure { err ->
-                docRepo.documentDirectory(docId).deleteRecursively()
-                _events.emit(VocabEvent.ShowMessage(err.message ?: "Không thể nhập file PDF."))
+                withContext(Dispatchers.IO) { docRepo.documentDirectory(docId).deleteRecursively() }
+                _events.send(VocabEvent.ShowMessage(err.message ?: "Không thể nhập file PDF."))
             }
         }
     }
@@ -400,14 +436,14 @@ class VocabViewModel(
                     false
                 }
                 val suffix = if (startedOcr) " • Đang OCR nền..." else ""
-                _events.emit(
+                _events.send(
                     VocabEvent.ShowMessage(
                         "Đã thêm bài học \"${doc.title}\" (${doc.pageCount} trang)$suffix"
                     )
                 )
-                _events.emit(VocabEvent.OpenDocument(doc.id, openReader = false))
+                _events.send(VocabEvent.OpenDocument(doc.id, openReader = false))
             }.onFailure { err ->
-                _events.emit(VocabEvent.ShowMessage(err.message ?: "Không thể nhập ảnh bài học."))
+                _events.send(VocabEvent.ShowMessage(err.message ?: "Không thể nhập ảnh bài học."))
             }
         }
     }
@@ -442,14 +478,14 @@ class VocabViewModel(
                     false
                 }
                 val suffix = if (startedOcr) " • Đang OCR nền..." else ""
-                _events.emit(
+                _events.send(
                     VocabEvent.ShowMessage(
                         "Đã lưu bài học \"${doc.title}\" (${doc.pageCount} trang)$suffix"
                     )
                 )
-                _events.emit(VocabEvent.OpenDocument(doc.id, openReader = false))
+                _events.send(VocabEvent.OpenDocument(doc.id, openReader = false))
             }.onFailure { err ->
-                _events.emit(VocabEvent.ShowMessage(err.message ?: "Không thể lưu trang sách vừa quét."))
+                _events.send(VocabEvent.ShowMessage(err.message ?: "Không thể lưu trang sách vừa quét."))
             }
         }
     }
@@ -457,7 +493,7 @@ class VocabViewModel(
     fun deleteWord(item: VocabEntity) {
         viewModelScope.launch {
             vocabRepository.deleteWord(item.id)
-            _events.emit(VocabEvent.ShowMessage("Đã xóa \"${item.word}\""))
+            _events.send(VocabEvent.ShowMessage("Đã xóa \"${item.word}\""))
         }
     }
 
@@ -481,21 +517,37 @@ class VocabViewModel(
     fun exportCsv() {
         viewModelScope.launch {
             val items = vocabRepository.getAll()
-            VocabCsvExporter.exportToFile(
-                items = items,
-                outputDir = exportsDir,
-                fileName = "smartscan_vocab_anki.csv"
-            ).onSuccess { file ->
-                _events.emit(VocabEvent.ShareCsvFile(file.absolutePath))
+            val result = withContext(Dispatchers.IO) {
+                VocabCsvExporter.exportToFile(
+                    items = items,
+                    outputDir = exportsDir,
+                    fileName = "smartscan_vocab_anki.csv"
+                )
+            }
+            result.onSuccess { file ->
+                _events.send(VocabEvent.ShareCsvFile(file.absolutePath))
             }.onFailure { err ->
-                _events.emit(VocabEvent.ShowMessage(err.message ?: "Không thể xuất file CSV."))
+                _events.send(VocabEvent.ShowMessage(err.message ?: "Không thể xuất file CSV."))
             }
         }
     }
 
     fun notifyMessage(message: String) {
-        viewModelScope.launch {
-            _events.emit(VocabEvent.ShowMessage(message))
+        _events.trySend(VocabEvent.ShowMessage(message))
+    }
+
+    private fun resolveUriDisplayName(resolver: ContentResolver, uri: Uri): String? {
+        return try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 

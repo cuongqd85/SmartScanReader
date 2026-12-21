@@ -156,4 +156,29 @@ class ImageQualityAnalyzerTest {
         )
         assertTrue(restored.summaryVi().contains("Ảnh mờ"))
     }
+
+    @Test
+    fun fromPersistedMatchesAnalyzePixelsLevelThresholds() {
+        val blurryHighScore = ImageQualityResult.fromPersisted(75, "BLURRY")!!
+        assertEquals(ImageQualityLevel.BLURRY, blurryHighScore.level)
+
+        val lowResHighScore = ImageQualityResult.fromPersisted(75, "LOW_RESOLUTION")!!
+        assertEquals(ImageQualityLevel.BORDERLINE, lowResHighScore.level)
+
+        val darkHighScore = ImageQualityResult.fromPersisted(80, "TOO_DARK")!!
+        assertEquals(ImageQualityLevel.BORDERLINE, darkHighScore.level)
+
+        val scoreBelow42NoIssues = ImageQualityResult.fromPersisted(41, "")!!
+        assertEquals(ImageQualityLevel.BLURRY, scoreBelow42NoIssues.level)
+
+        val scoreBorderlineNoIssues = ImageQualityResult.fromPersisted(64, "")!!
+        assertEquals(ImageQualityLevel.BORDERLINE, scoreBorderlineNoIssues.level)
+
+        val scoreSharpNoIssues = ImageQualityResult.fromPersisted(65, "")!!
+        assertEquals(ImageQualityLevel.SHARP, scoreSharpNoIssues.level)
+
+        val clamped = ImageQualityResult.fromPersisted(150, "")!!
+        assertEquals(100, clamped.score)
+        assertEquals(ImageQualityLevel.SHARP, clamped.level)
+    }
 }

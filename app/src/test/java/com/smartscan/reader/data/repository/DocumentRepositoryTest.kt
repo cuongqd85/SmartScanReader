@@ -308,7 +308,7 @@ class DocumentRepositoryTest {
         val pdfBuilds = intArrayOf(0)
         val repo = createRepo(dao = dao, pdfBuildCount = pdfBuilds)
 
-        val progress = mutableListOf<Pair<Int, Int>>()
+        val progress = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
         val result = repo.saveScannedDocument(
             title = "  Hợp đồng thuê nhà  ",
             pageStreamProviders = listOf(
@@ -326,7 +326,7 @@ class DocumentRepositoryTest {
         assertEquals("Công việc", doc.folderName)
         assertEquals(SourceType.SCAN, doc.sourceType)
         assertEquals(2, doc.pageCount)
-        assertEquals(listOf(1 to 2, 2 to 2), progress)
+        assertEquals(listOf(1 to 2, 2 to 2), progress.toList().sortedBy { it.first })
         assertEquals("scanner-pdf", File(doc.pdfPath).readText())
         assertEquals(0, pdfBuilds[0])
         assertTrue(File(doc.coverImagePath).exists())

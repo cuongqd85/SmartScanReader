@@ -1,6 +1,8 @@
 package com.smartscan.reader.data.local
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import com.smartscan.reader.domain.ai.AiProviderConfig
+import com.smartscan.reader.domain.ai.AiProviderType
 import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.backup.SettingsBackup
 import com.smartscan.reader.domain.onboarding.OnboardingDecision
@@ -151,5 +153,53 @@ class OnboardingAndSettingsTest {
             restoreSecrets = false
         )
         assertTrue(settingsStore.getSettings().englishStudyAddonEnabled)
+    }
+
+    @Test
+    fun setAiProvidersClearsStaleGeminiKeyWhenDisabledOrRemoved() = runTest {
+        val dataStoreFile = tempFolder.newFile("test_stale_gemini.preferences_pb")
+        val testScope = TestScope(UnconfinedTestDispatcher(testScheduler))
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = testScope.backgroundScope,
+            produceFile = { dataStoreFile }
+        )
+        val cipher = SoftwareAesSecretCipher()
+        val settingsStore = SettingsDataStore(dataStore = dataStore, secretCipher = cipher)
+
+        val geminiEnabled = AiProviderConfig(
+            id = "gem-1",
+            type = AiProviderType.GEMINI,
+            displayName = "Gemini",
+            baseUrl = AiProviderType.GEMINI.defaultBaseUrl,
+            encryptedApiKey = cipher.encrypt("AIza-ACTIVE-KEY"),
+            selectedModel = "gemini-2.5-flash",
+            enabled = true
+        )
+        settingsStore.setAiProviders(listOf(geminiEnabled))
+        var current = settingsStore.getSettings()
+        assertEquals("AIza-ACTIVE-KEY", current.geminiApiKey)
+        assertTrue(current.hasGeminiApiKey)
+        assertTrue(current.hasAnyTextAiProvider)
+        assertTrue(current.hasAnyVisionAiProvider)
+
+        // Disable Gemini -> legacy KEY_GEMINI_API_KEY must be wiped immediately
+        settingsStore.setAiProviders(listOf(geminiEnabled.copy(enabled = false)))
+        current = settingsStore.getSettings()
+        assertEquals("", current.geminiApiKey)
+        assertFalse(current.hasGeminiApiKey)
+        assertFalse(current.hasAnyTextAiProvider)
+        assertFalse(current.hasAnyVisionAiProvider)
+
+        // Legacy fallback ONLY applies when aiProviders is empty
+        val legacyOnly = AppSettings(geminiApiKey = "AIza-LEGACY", aiProviders = emptyList())
+        assertTrue(legacyOnly.hasGeminiApiKey)
+        assertTrue(legacyOnly.hasAnyTextAiProvider)
+
+        val nonEmptyDisabledWithStaleLegacy = AppSettings(
+            geminiApiKey = "AIza-STALE",
+            aiProviders = listOf(geminiEnabled.copy(enabled = false))
+        )
+        assertFalse(nonEmptyDisabledWithStaleLegacy.hasGeminiApiKey)
+        assertFalse(nonEmptyDisabledWithStaleLegacy.hasAnyTextAiProvider)
     }
 }

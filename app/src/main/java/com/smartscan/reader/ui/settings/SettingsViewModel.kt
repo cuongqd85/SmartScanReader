@@ -47,6 +47,7 @@ import com.smartscan.reader.domain.update.AppUpdateDownloader
 import com.smartscan.reader.domain.update.AppUpdateInfo
 import com.smartscan.reader.domain.update.UpdateCheckResult
 import com.smartscan.reader.domain.update.UpdateDownloadState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -134,7 +135,15 @@ class SettingsViewModel(
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
+    private data class PendingAiExport(
+        val jsonText: String,
+        val encrypted: Boolean,
+        val requireEncryption: Boolean
+    )
+
     private var downloadJob: Job? = null
+    private var pendingAiExport: PendingAiExport? = null
+    private var isPreparingAiExport: Boolean = false
 
     init {
         viewModelScope.launch {
@@ -667,6 +676,12 @@ class SettingsViewModel(
         return settingsDataStore.decryptApiKey(encryptedValue)
     }
 
+    suspend fun decryptProviderKeyAsync(encryptedValue: String): String {
+        return withContext(Dispatchers.Default) {
+            settingsDataStore.decryptApiKey(encryptedValue)
+        }
+    }
+
     fun resetProviderEditorState() {
         _uiState.update {
             it.copy(
@@ -806,31 +821,120 @@ class SettingsViewModel(
         }
     }
 
-    fun buildExportedAiConfigJson(password: String?): Result<String> = runCatching {
-        val s = _uiState.value.settings
-        AiConfigPortability.exportToJson(
-            providers = s.effectiveProviderConfigs(),
-            routing = s.aiTaskRouting,
-            decryptKey = { encrypted -> settingsDataStore.decryptApiKey(encrypted) },
-            password = password
-        )
+    suspend fun buildExportedAiConfigJsonAsync(password: String?): Result<String> {
+        val snapshot = _uiState.value.settings
+        val requireEncryption = !password.isNullOrEmpty()
+        return withContext(Dispatchers.Default) {
+            try {
+                val jsonText = AiConfigPortability.exportToJson(
+                    providers = snapshot.effectiveProviderConfigs(),
+                    routing = snapshot.aiTaskRouting,
+                    decryptKey = { encrypted -> settingsDataStore.decryptApiKey(encrypted) },
+                    password = password
+                )
+                if (requireEncryption && AiConfigPortability.inspectImportJson(jsonText).getOrNull()?.isEncrypted != true) {
+                    Result.failure(IllegalStateException("Không thể xác minh trạng thái mã hóa gói JSON. Đã hủy xuất để bảo vệ API Key."))
+                } else {
+                    Result.success(jsonText)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                Result.failure(err)
+            }
+        }
     }
 
-    fun exportAiConfigToStream(
-        outputStreamProvider: () -> OutputStream?,
-        password: String?
+    fun prepareAiConfigExportForSaf(
+        password: String?,
+        onReady: (suggestedFileName: String) -> Unit
     ) {
+        if (isPreparingAiExport) return
+        isPreparingAiExport = true
+        val requireEncryption = !password.isNullOrEmpty()
+        viewModelScope.launch {
+            try {
+                val result = buildExportedAiConfigJsonAsync(password)
+                result.onSuccess { jsonText ->
+                    val isEncryptedEnvelope = AiConfigPortability.inspectImportJson(jsonText).getOrNull()?.isEncrypted == true
+                    if (requireEncryption && !isEncryptedEnvelope) {
+                        pendingAiExport = null
+                        _uiState.update {
+                            it.copy(
+                                portabilityMessage = "Không thể xác minh mã hóa AES-256-GCM. Đã hủy lưu tệp để tránh lộ API Key.",
+                                portabilityIsError = true,
+                                statusMessage = "Đã hủy xuất cấu hình vì lỗi mã hóa."
+                            )
+                        }
+                        return@onSuccess
+                    }
+                    pendingAiExport = PendingAiExport(
+                        jsonText = jsonText,
+                        encrypted = isEncryptedEnvelope,
+                        requireEncryption = requireEncryption
+                    )
+                    onReady(AiConfigPortability.buildExportFileName())
+                }.onFailure { err ->
+                    pendingAiExport = null
+                    _uiState.update {
+                        it.copy(
+                            portabilityMessage = err.message ?: "Không thể chuẩn bị tệp xuất cấu hình AI.",
+                            portabilityIsError = true,
+                            statusMessage = err.message ?: "Không thể xuất cấu hình AI."
+                        )
+                    }
+                }
+            } finally {
+                isPreparingAiExport = false
+            }
+        }
+    }
+
+    fun clearPendingAiConfigExport() {
+        pendingAiExport = null
+    }
+
+    fun writePendingAiConfigExportToStream(outputStreamProvider: () -> OutputStream?) {
+        val pending = pendingAiExport
+        pendingAiExport = null
+        if (pending == null) {
+            val msg = "Phiên xuất cấu hình AI đã hết hạn hoặc bị mất. Vui lòng thực hiện xuất lại (không ghi dữ liệu không mã hóa)."
+            _uiState.update {
+                it.copy(
+                    portabilityMessage = msg,
+                    portabilityIsError = true,
+                    statusMessage = msg
+                )
+            }
+            return
+        }
+        if (pending.requireEncryption &&
+            (!pending.encrypted || AiConfigPortability.inspectImportJson(pending.jsonText).getOrNull()?.isEncrypted != true)
+        ) {
+            val msg = "Kiểm tra bảo mật thất bại: dữ liệu không ở dạng mã hóa AES-256-GCM. Đã hủy ghi tệp."
+            _uiState.update {
+                it.copy(
+                    portabilityMessage = msg,
+                    portabilityIsError = true,
+                    statusMessage = msg
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val jsonText = buildExportedAiConfigJson(password).getOrThrow()
+                try {
                     val stream = outputStreamProvider()
                         ?: error("Không thể mở tệp đích để lưu cấu hình AI.")
                     stream.use { out ->
-                        out.write(jsonText.toByteArray(Charsets.UTF_8))
+                        out.write(pending.jsonText.toByteArray(Charsets.UTF_8))
                         out.flush()
                     }
-                    !password.isNullOrEmpty()
+                    Result.success(pending.encrypted)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Exception) {
+                    Result.failure(err)
                 }
             }
             result.onSuccess { encrypted ->
@@ -858,13 +962,31 @@ class SettingsViewModel(
         return AiConfigPortability.inspectImportJson(rawJson)
     }
 
-    fun importAiConfigJson(
+    suspend fun importAiConfigJson(
         rawJson: String,
         password: String?,
         replaceExisting: Boolean
     ): Result<String> {
-        val parsedResult = AiConfigPortability.importFromJson(rawJson, password)
-        val bundle = parsedResult.getOrElse { err ->
+        val current = _uiState.value.settings
+        val mergeResult = withContext(Dispatchers.Default) {
+            try {
+                val bundle = AiConfigPortability.importFromJson(rawJson, password).getOrThrow()
+                val merge = AiConfigPortability.mergeProviders(
+                    existing = current.effectiveProviderConfigs(),
+                    existingRouting = current.aiTaskRouting,
+                    importedBundle = bundle,
+                    encryptKey = { plain -> settingsDataStore.encryptApiKey(plain) },
+                    decryptKey = { enc -> settingsDataStore.decryptApiKey(enc) },
+                    replaceExisting = replaceExisting
+                )
+                Result.success(merge)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                Result.failure(err)
+            }
+        }
+        val merge = mergeResult.getOrElse { err ->
             _uiState.update {
                 it.copy(
                     portabilityMessage = err.message ?: "Không thể nhập cấu hình AI.",
@@ -873,35 +995,36 @@ class SettingsViewModel(
             }
             return Result.failure(err)
         }
-        val current = _uiState.value.settings
-        val merge = AiConfigPortability.mergeProviders(
-            existing = current.effectiveProviderConfigs(),
-            existingRouting = current.aiTaskRouting,
-            importedBundle = bundle,
-            encryptKey = { plain -> settingsDataStore.encryptApiKey(plain) },
-            decryptKey = { enc -> settingsDataStore.decryptApiKey(enc) },
-            replaceExisting = replaceExisting
-        )
-        viewModelScope.launch {
+        return try {
             settingsDataStore.setAiProviders(merge.mergedProviders)
             settingsDataStore.setAiTaskRouting(merge.resolvedRouting)
-        }
-        val summary = buildString {
-            append(if (replaceExisting) "Đã thay thế bằng " else "Đã nhập/gộp thêm ")
-            append("${merge.addedCount} AI Provider")
-            if (merge.skippedDuplicateCount > 0) {
-                append(" (bỏ qua ${merge.skippedDuplicateCount} trùng)")
+            val summary = buildString {
+                append(if (replaceExisting) "Đã thay thế bằng " else "Đã nhập/gộp thêm ")
+                append("${merge.addedCount} AI Provider")
+                if (merge.skippedDuplicateCount > 0) {
+                    append(" (bỏ qua ${merge.skippedDuplicateCount} trùng)")
+                }
+                append(".")
             }
-            append(".")
+            _uiState.update {
+                it.copy(
+                    portabilityMessage = summary,
+                    portabilityIsError = false,
+                    statusMessage = summary
+                )
+            }
+            Result.success(summary)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            _uiState.update {
+                it.copy(
+                    portabilityMessage = err.message ?: "Không thể lưu cấu hình AI đã nhập.",
+                    portabilityIsError = true
+                )
+            }
+            Result.failure(err)
         }
-        _uiState.update {
-            it.copy(
-                portabilityMessage = summary,
-                portabilityIsError = false,
-                statusMessage = summary
-            )
-        }
-        return Result.success(summary)
     }
     // endregion
 

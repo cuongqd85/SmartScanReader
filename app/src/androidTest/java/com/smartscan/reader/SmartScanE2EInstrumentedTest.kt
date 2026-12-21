@@ -21,11 +21,14 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.doubleClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.smartscan.reader.data.local.AppDatabase
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
@@ -71,6 +74,7 @@ import com.smartscan.reader.domain.update.AppVersionComparator
 import com.smartscan.reader.domain.update.UpdateCheckResult
 import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
 import com.smartscan.reader.domain.viewer.ZoomTransform
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -912,5 +916,188 @@ class SmartScanE2EInstrumentedTest {
             .onFirst()
             .performScrollTo()
             .assertIsDisplayed()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun incomingShare_sendImage_sendPdf_viewPdf_textShare_and_oauthCallback_doNotHang(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = context.applicationContext as SmartScanApp
+        val tempDir = newTempDir("e2e_share_v210")
+        val docIdsBefore = app.container.documentRepository.observeAllDocuments().first().map { it.id }.toSet()
+
+        try {
+            val sampleBundle = SampleDocumentGenerator().generateSampleEnglishDocument()
+            val sampleImage = File(tempDir, "shared_page.jpg").apply {
+                writeBytes(sampleBundle.pages.first().jpegBytes)
+            }
+            val sampleDocRepo = DocumentRepository(
+                documentDao = inMemoryDb().documentDao(),
+                documentsRootDir = File(tempDir, "pdf_gen")
+            )
+            val savedPdfDoc = sampleDocRepo.saveScannedDocument(
+                title = "SharedE2EPdf",
+                pageStreamProviders = listOf { ByteArrayInputStream(sampleBundle.pages.first().jpegBytes) },
+                initialFilter = PageFilter.ORIGINAL
+            ).getOrThrow()
+            val samplePdf = File(tempDir, "shared_contract.bin").apply {
+                writeBytes(File(savedPdfDoc.pdfPath).readBytes())
+            }
+
+            // Đảm bảo Activity sẵn sàng (đóng onboarding nếu có).
+            composeRule.waitUntil(timeoutMillis = 15_000) {
+                composeRule.onAllNodesWithText("Chào mừng đến với SmartScan").fetchSemanticsNodes().isNotEmpty() ||
+                    composeRule.onAllNodesWithText("SmartScan Reader").fetchSemanticsNodes().isNotEmpty()
+            }
+            if (composeRule.onAllNodesWithText("Chào mừng đến với SmartScan").fetchSemanticsNodes().isNotEmpty()) {
+                composeRule.onNodeWithText("Chỉ dùng Scan & Quản lý hồ sơ").performClick()
+                composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
+            }
+
+            fun dispatchNewIntent(intent: Intent) {
+                instrumentation.runOnMainSync {
+                    instrumentation.callActivityOnNewIntent(composeRule.activity, intent)
+                }
+            }
+
+            // 1. ACTION_SEND ảnh -> mở IncomingShareSheet, không treo BusyProgressDialog
+            val sendImageIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/jpeg"
+                putExtra(Intent.EXTRA_STREAM, Uri.fromFile(sampleImage))
+            }
+            dispatchNewIntent(sendImageIntent)
+            composeRule.waitUntilAtLeastOneExists(hasText("Nhận 1 ảnh chia sẻ"), timeoutMillis = 15_000)
+            composeRule.waitUntilDoesNotExist(hasText("Đang nhận tệp chia sẻ..."), timeoutMillis = 5_000)
+            composeRule.onNodeWithText("Hủy").performClick()
+            composeRule.waitUntilDoesNotExist(hasText("Nhận 1 ảnh chia sẻ"), timeoutMillis = 5_000)
+
+            // 2. Re-share cùng 1 URI ảnh trong cùng phiên singleTop -> không bị fingerprint chặn!
+            dispatchNewIntent(sendImageIntent)
+            composeRule.waitUntilAtLeastOneExists(hasText("Nhận 1 ảnh chia sẻ"), timeoutMillis = 15_000)
+            composeRule.onNodeWithText("Hủy").performClick()
+            composeRule.waitUntilDoesNotExist(hasText("Nhận 1 ảnh chia sẻ"), timeoutMillis = 5_000)
+
+            // 3. ACTION_SEND PDF với MIME generic application/octet-stream (sniff %PDF-) -> nhập thành công
+            val sendPdfOctetIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/octet-stream"
+                putExtra(Intent.EXTRA_STREAM, Uri.fromFile(samplePdf))
+            }
+            dispatchNewIntent(sendPdfOctetIntent)
+            composeRule.waitUntilAtLeastOneExists(hasText("Nhận file PDF chia sẻ"), timeoutMillis = 15_000)
+            composeRule.waitUntilDoesNotExist(hasText("Đang nhận tệp chia sẻ..."), timeoutMillis = 5_000)
+            composeRule.onNodeWithText("Nhập PDF").performClick()
+            composeRule.waitUntil(timeoutMillis = 35_000) {
+                composeRule.onAllNodesWithText("Lưu & Mở xem").fetchSemanticsNodes().isNotEmpty() ||
+                    composeRule.onAllNodesWithText("Ảnh/PDF").fetchSemanticsNodes().isNotEmpty()
+            }
+            if (composeRule.onAllNodesWithText("Lưu & Mở xem").fetchSemanticsNodes().isNotEmpty()) {
+                composeRule.onNodeWithText("Lưu & Mở xem").performScrollTo().performClick()
+            }
+            composeRule.waitUntilDoesNotExist(hasText("Hoàn tất & Chọn nơi lưu"), timeoutMillis = 15_000)
+            composeRule.waitUntilAtLeastOneExists(hasText("Ảnh/PDF"), timeoutMillis = 20_000)
+            composeRule.waitUntilDoesNotExist(hasText("Đang nhập file PDF chia sẻ..."), timeoutMillis = 10_000)
+            composeRule.onNodeWithContentDescription("Quay lại").performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
+
+            // 4. ACTION_VIEW PDF -> mở IncomingShareSheet sạch rồi hủy
+            val viewPdfIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.fromFile(samplePdf), "application/pdf")
+            }
+            dispatchNewIntent(viewPdfIntent)
+            composeRule.waitUntilAtLeastOneExists(hasText("Nhận file PDF chia sẻ"), timeoutMillis = 15_000)
+            composeRule.onNodeWithText("Hủy").performClick()
+            composeRule.waitUntilDoesNotExist(hasText("Nhận file PDF chia sẻ"), timeoutMillis = 5_000)
+
+            // 5. ACTION_SEND text/plain -> gợi ý tạo bài học StudyHub
+            val sendTextIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "Shared English Note")
+                putExtra(Intent.EXTRA_TEXT, "Reading every day builds strong English vocabulary.")
+            }
+            dispatchNewIntent(sendTextIntent)
+            composeRule.waitUntilAtLeastOneExists(hasText("Nhận văn bản chia sẻ"), timeoutMillis = 15_000)
+            composeRule.onNodeWithText("Hủy").performClick()
+            composeRule.waitUntilDoesNotExist(hasText("Nhận văn bản chia sẻ"), timeoutMillis = 5_000)
+
+            // 6. OAuth 2.0 redirect callback -> không treo hộp thoại loading
+            val oauthIntent = Intent(Intent.ACTION_VIEW).apply {
+                data = Uri.parse("com.smartscan.reader:/oauth2redirect/gdrive?error=access_denied&error_description=cancelled")
+            }
+            dispatchNewIntent(oauthIntent)
+            composeRule.waitUntilDoesNotExist(
+                hasText("Đang hoàn tất liên kết tài khoản Cloud..."),
+                timeoutMillis = 15_000
+            )
+            composeRule.onNodeWithText("SmartScan Reader").assertIsDisplayed()
+        } finally {
+            val currentDocIds = runCatching {
+                app.container.documentRepository.observeAllDocuments().first().map { it.id }
+            }.getOrDefault(emptyList())
+            (currentDocIds.toSet() - docIdsBefore).forEach { docId ->
+                runCatching { app.container.documentRepository.deleteDocument(docId) }
+            }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun documentDetail_recreate_preservesCurrentPage_and_zoomTapWorks(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val app = context.applicationContext as SmartScanApp
+        val sampleBundle = SampleDocumentGenerator().generateSampleEnglishDocument()
+        val createdDoc = app.container.documentRepository.saveScannedDocument(
+            title = "E2E_Recreate_${UUID.randomUUID().toString().take(6)}",
+            pageStreamProviders = sampleBundle.pages.map { page -> { ByteArrayInputStream(page.jpegBytes) } },
+            folderName = "",
+            initialFilter = PageFilter.ORIGINAL
+        ).getOrThrow()
+
+        try {
+            composeRule.waitUntil(timeoutMillis = 15_000) {
+                composeRule.onAllNodesWithText("Chào mừng đến với SmartScan").fetchSemanticsNodes().isNotEmpty() ||
+                    composeRule.onAllNodesWithText("SmartScan Reader").fetchSemanticsNodes().isNotEmpty()
+            }
+            if (composeRule.onAllNodesWithText("Chào mừng đến với SmartScan").fetchSemanticsNodes().isNotEmpty()) {
+                composeRule.onNodeWithText("Chỉ dùng Scan & Quản lý hồ sơ").performClick()
+                composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
+            }
+
+            composeRule.waitUntilAtLeastOneExists(hasText(createdDoc.title), timeoutMillis = 15_000)
+            composeRule.onNodeWithText(createdDoc.title).performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("Trang 1 / 2"), timeoutMillis = 15_000)
+
+            // Chạy OCR trước để có dữ liệu bbox cho Overlay
+            composeRule.onNodeWithText("Reader").performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("OCR toàn bộ (2 trang)"), timeoutMillis = 10_000)
+            composeRule.onNodeWithText("OCR toàn bộ (2 trang)").performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("ML Kit Offline", substring = true), timeoutMillis = 40_000)
+            composeRule.waitUntilDoesNotExist(hasText("Đang nhận dạng chữ", substring = true), timeoutMillis = 45_000)
+            composeRule.onNodeWithText("Ảnh/PDF").performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("Trang 1 / 2"), timeoutMillis = 10_000)
+
+            // Chuyển sang trang 2 qua thumbnail "Thu nhỏ trang 2"
+            composeRule.onNodeWithContentDescription("Thu nhỏ trang 2").performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("Trang 2 / 2"), timeoutMillis = 10_000)
+
+            // Double-tap phóng to rồi double-tap thu nhỏ không crash & Overlay vẫn tương tác được
+            composeRule.onNodeWithContentDescription("Trang 2", useUnmergedTree = true).performTouchInput {
+                doubleClick()
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithContentDescription("Trang 2", useUnmergedTree = true).performTouchInput {
+                doubleClick()
+            }
+            composeRule.onNodeWithText("Overlay").performClick()
+            composeRule.waitUntilAtLeastOneExists(hasText("Đang tương tác"), timeoutMillis = 5_000)
+            composeRule.onNodeWithText("Đang tương tác").performClick()
+
+            // Recreate Activity -> vẫn phải giữ nguyên Trang 2 / 2!
+            composeRule.activityRule.scenario.recreate()
+            composeRule.waitUntilAtLeastOneExists(hasText("Trang 2 / 2"), timeoutMillis = 15_000)
+        } finally {
+            runCatching { app.container.documentRepository.deleteDocument(createdDoc.id) }
+        }
     }
 }

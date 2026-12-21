@@ -4,10 +4,19 @@
         <!-- Loại trừ DataStore chứa API Key và secret khỏi sao lưu đám mây Android 12+ -->
         <exclude domain="file" path="datastore/" />
         <exclude domain="file" path="datastore/smartscan_settings.preferences_pb" />
+        <!-- Loại trừ file tài liệu lớn & Room DB vì app có hệ thống Backup .zip riêng -->
+        <exclude domain="file" path="documents/" />
+        <exclude domain="database" path="smartscan_reader.db" />
+        <exclude domain="database" path="smartscan_reader.db-wal" />
+        <exclude domain="database" path="smartscan_reader.db-shm" />
     </cloud-backup>
     <device-transfer>
         <!-- Loại trừ secret ràng buộc Android Keystore khi chuyển sang thiết bị mới -->
         <exclude domain="file" path="datastore/" />
         <exclude domain="file" path="datastore/smartscan_settings.preferences_pb" />
+        <exclude domain="file" path="documents/" />
+        <exclude domain="database" path="smartscan_reader.db" />
+        <exclude domain="database" path="smartscan_reader.db-wal" />
+        <exclude domain="database" path="smartscan_reader.db-shm" />
     </device-transfer>
 </data-extraction-rules>

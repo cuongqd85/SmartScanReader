@@ -9,6 +9,7 @@ import android.graphics.pdf.PdfDocument
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.PdfLayoutCalculator
 import java.io.File
 import java.io.FileOutputStream
@@ -387,6 +388,7 @@ class AndroidBilingualPdfBackend : BilingualPdfBackend {
             FileOutputStream(outputTempFile).use { out ->
                 pdfDocument.writeTo(out)
                 out.flush()
+                runCatching { out.fd.sync() }
             }
             return pageLayouts.size
         } finally {
@@ -441,7 +443,7 @@ class BilingualPdfExporter(
             extension = ExportFormat.BILINGUAL_PDF.extension
         )
         val outputFile = File(outputDir, fileName)
-        val tempFile = File(outputDir, "$fileName.tmp")
+        val tempFile = File.createTempFile("$fileName.", ".tmp", outputDir)
 
         try {
             val writtenPages = backend.writeBilingualPdf(documentTitle, subtitle, pages, tempFile)
@@ -449,16 +451,10 @@ class BilingualPdfExporter(
             check(tempFile.exists() && tempFile.length() > 0L) {
                 "Không tạo được file PDF song ngữ tạm."
             }
-            if (outputFile.exists()) {
-                outputFile.delete()
-            }
-            check(tempFile.renameTo(outputFile)) {
-                "Không thể lưu file PDF song ngữ tại ${outputFile.absolutePath}"
-            }
+            ImageFilterProcessor.replaceFileAtomically(tempFile, outputFile)
             outputFile
-        } catch (e: Throwable) {
-            tempFile.delete()
-            throw e
+        } finally {
+            if (tempFile.exists()) tempFile.delete()
         }
     }
 }

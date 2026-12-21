@@ -11,6 +11,7 @@ import com.smartscan.reader.domain.cloud.CloudUploadManager
 import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -45,7 +46,18 @@ class PostScanSaveCoordinator(
     suspend fun execute(
         request: PostScanSaveRequest,
         onProgress: (String) -> Unit = {}
-    ): Result<PostScanExecutionOutcome> = runCatching {
+    ): Result<PostScanExecutionOutcome> = try {
+        Result.success(executeInternal(request, onProgress))
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (err: Throwable) {
+        Result.failure(err)
+    }
+
+    private suspend fun executeInternal(
+        request: PostScanSaveRequest,
+        onProgress: (String) -> Unit
+    ): PostScanExecutionOutcome {
         var doc = request.document
         val cleanTitle = request.finalTitle.trim().ifBlank { doc.title }
         if (cleanTitle != doc.title) {
@@ -59,7 +71,7 @@ class PostScanSaveCoordinator(
         }
 
         val settings = settingsDataStore.getSettings()
-        when (val dest = request.destination) {
+        return when (val dest = request.destination) {
             PostScanDestination.AppOnly -> {
                 if (request.outputFormat == PostScanOutputFormat.SEARCHABLE_PDF) {
                     onProgress("Đang tạo bản Searchable PDF...")
@@ -225,7 +237,7 @@ class PostScanSaveCoordinator(
         provider: CloudProviderType,
         qualityPreset: PdfQualityPreset,
         onProgress: (String) -> Unit = {}
-    ): Result<String> = runCatching {
+    ): Result<String> = try {
         val settings = settingsDataStore.getSettings()
         val account = settings.cloudAccountFor(provider)
         require(account.isConnected) {
@@ -245,6 +257,10 @@ class PostScanSaveCoordinator(
             folder = account.toTargetFolder(),
             deleteFileAfterUpload = prepared.isTemporary
         )
-        "Đã đưa \"${task.fileName}\" vào hàng đợi tải lên ${provider.displayName} (${task.folderName})"
+        Result.success("Đã đưa \"${task.fileName}\" vào hàng đợi tải lên ${provider.displayName} (${task.folderName})")
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (err: Throwable) {
+        Result.failure(err)
     }
 }

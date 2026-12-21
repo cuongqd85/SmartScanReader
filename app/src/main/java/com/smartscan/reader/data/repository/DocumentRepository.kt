@@ -98,18 +98,29 @@ class DocumentRepository(
                     items = staged,
                     maxConcurrency = ImageFilterProcessor.MAX_PARALLEL_PAGES
                 ) { _, (index, pageId, originalFile) ->
-                    if (autoDeskew) {
-                        imageProcessor.autoDeskewIfNeeded(originalFile)
-                    }
                     // Phân tích trên ảnh gốc để cảnh báo chính xác ảnh mờ quang học / thiếu sáng / nhỏ.
                     val quality = qualityAnalyzer.analyzeFile(originalFile)
 
                     val displayFile = File(pagesDir, "${pageId}_v$now.jpg")
-                    val imageSize = if (initialFilter == PageFilter.ORIGINAL) {
-                        originalFile.copyTo(displayFile, overwrite = true)
-                        imageProcessor.readImageSize(displayFile)
+                    val deskewAngle = if (autoDeskew) {
+                        imageProcessor.autoDeskewIfNeeded(originalFile, displayFile)
                     } else {
-                        imageProcessor.renderFilteredPage(originalFile, displayFile, initialFilter)
+                        0f
+                    }
+                    val imageSize = when {
+                        deskewAngle != 0f && initialFilter == PageFilter.ORIGINAL -> {
+                            imageProcessor.readImageSize(displayFile)
+                        }
+                        deskewAngle != 0f -> {
+                            imageProcessor.renderFilteredPage(displayFile, displayFile, initialFilter)
+                        }
+                        initialFilter == PageFilter.ORIGINAL -> {
+                            originalFile.copyTo(displayFile, overwrite = true)
+                            imageProcessor.readImageSize(displayFile)
+                        }
+                        else -> {
+                            imageProcessor.renderFilteredPage(originalFile, displayFile, initialFilter)
+                        }
                     }
                     onProgress(completedCount.incrementAndGet(), total)
 
@@ -216,6 +227,7 @@ class DocumentRepository(
         pageStreamProviders: List<() -> InputStream?>,
         initialFilter: PageFilter = PageFilter.ORIGINAL,
         autoDeskew: Boolean = false,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): Result<List<PageEntity>> = withContext(ioDispatcher) {
         runCatching {
@@ -250,17 +262,28 @@ class DocumentRepository(
                     items = staged,
                     maxConcurrency = ImageFilterProcessor.MAX_PARALLEL_PAGES
                 ) { _, (idx, pageId, originalFile) ->
-                    if (autoDeskew) {
-                        imageProcessor.autoDeskewIfNeeded(originalFile)
-                    }
                     val quality = qualityAnalyzer.analyzeFile(originalFile)
 
                     val displayFile = File(pagesDir, "${pageId}_v$now.jpg")
-                    val size = if (initialFilter == PageFilter.ORIGINAL) {
-                        originalFile.copyTo(displayFile, overwrite = true)
-                        imageProcessor.readImageSize(displayFile)
+                    val deskewAngle = if (autoDeskew) {
+                        imageProcessor.autoDeskewIfNeeded(originalFile, displayFile)
                     } else {
-                        imageProcessor.renderFilteredPage(originalFile, displayFile, initialFilter)
+                        0f
+                    }
+                    val size = when {
+                        deskewAngle != 0f && initialFilter == PageFilter.ORIGINAL -> {
+                            imageProcessor.readImageSize(displayFile)
+                        }
+                        deskewAngle != 0f -> {
+                            imageProcessor.renderFilteredPage(displayFile, displayFile, initialFilter)
+                        }
+                        initialFilter == PageFilter.ORIGINAL -> {
+                            originalFile.copyTo(displayFile, overwrite = true)
+                            imageProcessor.readImageSize(displayFile)
+                        }
+                        else -> {
+                            imageProcessor.renderFilteredPage(originalFile, displayFile, initialFilter)
+                        }
                     }
                     onProgress(completedCount.incrementAndGet(), totalNew)
                     PageEntity(
@@ -280,7 +303,7 @@ class DocumentRepository(
                 newPages.addAll(processedPages)
 
                 val allPages = existingPages + newPages
-                pdfBuilder.buildPdf(allPages.map { File(it.imagePath) }, pdfFile).getOrThrow()
+                pdfBuilder.buildPdf(allPages.map { File(it.imagePath) }, pdfFile, qualityPreset = qualityPreset).getOrThrow()
                 documentDao.upsertPages(newPages)
                 documentDao.updateDocumentMeta(
                     documentId = documentId,
@@ -361,18 +384,29 @@ class DocumentRepository(
                     }
                 } ?: error("Không thể đọc ảnh trang thay thế")
 
-                if (autoDeskew) {
-                    imageProcessor.autoDeskewIfNeeded(newOriginalFile)
-                }
                 val quality = qualityAnalyzer.analyzeFile(newOriginalFile)
                 val qualityScore = quality?.score ?: ImageQualityResult.UNANALYZED_SCORE
                 val qualityIssues = quality?.serializedIssues.orEmpty()
 
-                val size = if (targetFilter == PageFilter.ORIGINAL) {
-                    newOriginalFile.copyTo(newDisplayFile, overwrite = true)
-                    imageProcessor.readImageSize(newDisplayFile)
+                val deskewAngle = if (autoDeskew) {
+                    imageProcessor.autoDeskewIfNeeded(newOriginalFile, newDisplayFile)
                 } else {
-                    imageProcessor.renderFilteredPage(newOriginalFile, newDisplayFile, targetFilter)
+                    0f
+                }
+                val size = when {
+                    deskewAngle != 0f && targetFilter == PageFilter.ORIGINAL -> {
+                        imageProcessor.readImageSize(newDisplayFile)
+                    }
+                    deskewAngle != 0f -> {
+                        imageProcessor.renderFilteredPage(newDisplayFile, newDisplayFile, targetFilter)
+                    }
+                    targetFilter == PageFilter.ORIGINAL -> {
+                        newOriginalFile.copyTo(newDisplayFile, overwrite = true)
+                        imageProcessor.readImageSize(newDisplayFile)
+                    }
+                    else -> {
+                        imageProcessor.renderFilteredPage(newOriginalFile, newDisplayFile, targetFilter)
+                    }
                 }
 
                 val updatedPage = existingPage.copy(

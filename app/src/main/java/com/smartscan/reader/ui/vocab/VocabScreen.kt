@@ -1,11 +1,8 @@
 package com.smartscan.reader.ui.vocab
 
 import android.app.Activity
-import android.content.ContentResolver
 import android.content.Context
 import android.content.ContextWrapper
-import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,7 +23,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
@@ -66,7 +65,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -112,11 +110,7 @@ fun VocabScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val fileName = resolveDisplayName(context.contentResolver, uri)
-            viewModel.importVocabFromStream(
-                streamProvider = { context.contentResolver.openInputStream(uri) },
-                fileName = fileName
-            )
+            viewModel.importVocabFromUri(context.contentResolver, uri)
         }
     }
 
@@ -140,13 +134,7 @@ fun VocabScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val fileName = resolveDisplayName(context.contentResolver, uri)
-            val mimeType = context.contentResolver.getType(uri)
-            viewModel.importEnglishTextFromStream(
-                streamProvider = { context.contentResolver.openInputStream(uri) },
-                fileName = fileName,
-                mimeType = mimeType
-            )
+            viewModel.importEnglishTextFromUri(context.contentResolver, uri)
         }
     }
 
@@ -195,18 +183,18 @@ fun VocabScreen(
         )
     }
 
-    DisposableEffect(Unit) {
-        onDispose { viewModel.stopTts() }
-    }
-
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
             when (event) {
-                is VocabEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is VocabEvent.ShowMessage -> scope.launch {
+                    snackbarHostState.showSnackbar(event.message)
+                }
                 is VocabEvent.ShareCsvFile -> {
                     ShareHelper.shareCsv(context, event.filePath, "SmartScan Reader Vocab")
                         .onFailure { err ->
-                            snackbarHostState.showSnackbar(err.message ?: "Không thể chia sẻ file CSV.")
+                            scope.launch {
+                                snackbarHostState.showSnackbar(err.message ?: "Không thể chia sẻ file CSV.")
+                            }
                         }
                 }
                 is VocabEvent.OpenDocument -> {
@@ -409,21 +397,6 @@ fun VocabScreen(
 
     state.busyMessage?.let { msg ->
         BusyProgressDialog(message = msg)
-    }
-}
-
-private fun resolveDisplayName(resolver: ContentResolver, uri: Uri): String? {
-    return try {
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) cursor.getString(idx) else null
-            } else {
-                null
-            }
-        }
-    } catch (_: Exception) {
-        null
     }
 }
 
@@ -965,7 +938,12 @@ private fun AddVocabDialog(
         onDismissRequest = onDismiss,
         title = { Text("Thêm từ vựng mới") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = word,
                     onValueChange = { word = it },

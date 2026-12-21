@@ -522,11 +522,7 @@ class GeminiClient(
                     append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
                 }
             }
-            val request = Request.Builder()
-                .url(url)
-                .header("x-goog-api-key", cleanKey)
-                .get()
-                .build()
+            val request = buildValidatedRequest(url, cleanKey).get().build()
 
             httpClient.newCall(request).execute().use { response ->
                 val responseBody = response.body?.string().orEmpty()
@@ -634,13 +630,9 @@ class GeminiClient(
         val cleanModel = SettingsDataStore.sanitizeModelName(model)
         val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent"
         val body = json.encodeToString(requestPayload).toRequestBody(JSON_MEDIA_TYPE)
-        val request = Request.Builder()
-            .url(url)
-            .header("x-goog-api-key", cleanKey)
-            .post(body)
-            .build()
 
         return runCatching {
+            val request = buildValidatedRequest(url, cleanKey).post(body).build()
             httpClient.newCall(request).execute().use { response ->
                 val responseBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
@@ -704,15 +696,10 @@ class GeminiClient(
             )
         )
         val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA_TYPE)
-        val requestBuilder = Request.Builder()
-            .url(url)
-            .post(body)
-        if (cleanKey.isNotEmpty()) {
-            requestBuilder.header("x-goog-api-key", cleanKey)
-        }
 
         runCatching {
-            httpClient.newCall(requestBuilder.build()).execute().use { response ->
+            val request = buildValidatedRequest(url, cleanKey).post(body).build()
+            httpClient.newCall(request).execute().use { response ->
                 val responseBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw GeminiRequestException(
@@ -729,6 +716,29 @@ class GeminiClient(
                 else -> err
             }
         }
+    }
+
+    private fun buildValidatedRequest(url: String, apiKey: String): Request.Builder {
+        val cleanUrl = url.trim()
+        require(cleanUrl.startsWith("http://", ignoreCase = true) || cleanUrl.startsWith("https://", ignoreCase = true)) {
+            "Base URL của Gemini không hợp lệ (phải bắt đầu bằng http:// hoặc https://)."
+        }
+        val builder = try {
+            Request.Builder().url(cleanUrl)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("Base URL của Gemini không hợp lệ: $cleanUrl", e)
+        }
+        if (apiKey.isNotBlank()) {
+            require(apiKey.none { it == '\n' || it == '\r' || it < ' ' || it.code > 0x7E }) {
+                "Gemini API Key chứa ký tự không hợp lệ cho HTTP header."
+            }
+            try {
+                builder.header("x-goog-api-key", apiKey)
+            } catch (e: IllegalArgumentException) {
+                throw IllegalArgumentException("Gemini API Key chứa ký tự không hợp lệ.", e)
+            }
+        }
+        return builder
     }
 
     private fun parseErrorDetail(responseBody: String): String? {

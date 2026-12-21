@@ -9,12 +9,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CameraAlt
@@ -65,6 +68,8 @@ fun QualityWarningSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
         ) {
@@ -140,9 +145,13 @@ fun QualityWarningSheet(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                val pageFile = File(page.imagePath)
+                                val pageKey = "${page.id}_r${page.rotationDegrees}_${pageFile.lastModified()}"
                                 AsyncImage(
                                     model = ImageRequest.Builder(context)
-                                        .data(File(page.imagePath))
+                                        .data(pageFile)
+                                        .memoryCacheKey(pageKey)
+                                        .diskCacheKey(pageKey)
                                         .size(160)
                                         .build(),
                                     contentDescription = "Trang ${page.pageIndex + 1}",

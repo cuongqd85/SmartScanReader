@@ -309,4 +309,73 @@ class AiAdaptersTest {
         assertTrue(err.isRetryableFallbackError)
         assertNull(errorAdapter.listModels(provider.copy(apiKey = "")).getOrNull())
     }
+
+    @Test
+    fun allAdaptersReturnFailureInsteadOfCrashingOnMalformedUrlOrControlCharHeaders() = runTest {
+        val openAi = OpenAiCompatibleAdapter(httpClient = mockJsonClient { 200 to "{}" })
+        val badOpenAiUrl = ResolvedAiProvider(
+            config = AiProviderConfig(
+                id = "bad-oa-1",
+                type = AiProviderType.CUSTOM_OPENAI,
+                displayName = "Bad",
+                baseUrl = "ftp://not-http.example/v1",
+                selectedModel = "gpt-4o-mini"
+            ),
+            apiKey = "sk-ok"
+        )
+        assertTrue(openAi.listModels(badOpenAiUrl).isFailure)
+        assertTrue(openAi.translateSentence(badOpenAiUrl, "Hello", "Hello").isFailure)
+
+        val badOpenAiKey = badOpenAiUrl.copy(
+            config = badOpenAiUrl.config.copy(baseUrl = "https://api.openai.com/v1"),
+            apiKey = "sk-bad\r\nInjected: yes"
+        )
+        assertTrue(openAi.listModels(badOpenAiKey).isFailure)
+
+        val badOpenAiHeader = badOpenAiUrl.copy(
+            config = badOpenAiUrl.config.copy(
+                baseUrl = "https://api.openai.com/v1",
+                customHeaders = mapOf("X-Bad\nName" to "value")
+            ),
+            apiKey = "sk-ok"
+        )
+        assertTrue(openAi.extractParagraphsFromImage(badOpenAiHeader, byteArrayOf(1)).isFailure)
+
+        val anthropic = AnthropicAdapter(httpClient = mockJsonClient { 200 to "{}" })
+        val badAnthropicUrl = ResolvedAiProvider(
+            config = AiProviderConfig(
+                id = "bad-an-1",
+                type = AiProviderType.ANTHROPIC,
+                displayName = "BadClaude",
+                baseUrl = "not a url at all",
+                selectedModel = "claude-3-5-sonnet-latest"
+            ),
+            apiKey = "sk-ant-ok"
+        )
+        assertTrue(anthropic.listModels(badAnthropicUrl).isFailure)
+        assertTrue(anthropic.translateSentence(badAnthropicUrl, "Hello", "Hello").isFailure)
+
+        val badAnthropicKey = badAnthropicUrl.copy(
+            config = badAnthropicUrl.config.copy(baseUrl = "https://api.anthropic.com"),
+            apiKey = "sk-ant\nheader"
+        )
+        assertTrue(anthropic.listModels(badAnthropicKey).isFailure)
+
+        val gemini = GeminiClient(httpClient = mockJsonClient { 200 to "{}" })
+        val badBaseGemini = GeminiClient(
+            httpClient = mockJsonClient { 200 to "{}" },
+            baseUrl = "ftp://invalid.host"
+        )
+        assertTrue(gemini.listAvailableModels("AIza\r\nbad").isFailure)
+        assertTrue(badBaseGemini.listAvailableModels("AIza-ok").isFailure)
+        assertTrue(
+            gemini.synthesizeSpeech(
+                apiKey = "AIza-ok",
+                model = "gemini-2.5-flash-preview-tts",
+                text = "Hello",
+                voiceName = "Kore",
+                customEndpoint = "not a url"
+            ).isFailure
+        )
+    }
 }

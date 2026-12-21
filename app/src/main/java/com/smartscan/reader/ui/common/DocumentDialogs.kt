@@ -167,27 +167,51 @@ fun ConfirmDeleteDialog(
 }
 
 @Composable
-fun BusyProgressDialog(message: String) {
+fun BusyProgressDialog(
+    message: String,
+    cancelLabel: String = "Hủy",
+    onCancel: (() -> Unit)? = null
+) {
     Dialog(
-        onDismissRequest = {},
-        properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)
+        onDismissRequest = { onCancel?.invoke() },
+        properties = DialogProperties(
+            dismissOnBackPress = onCancel != null,
+            dismissOnClickOutside = false
+        )
     ) {
         Surface(
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 6.dp
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
-                Spacer(modifier = Modifier.width(16.dp))
-                Text(
-                    text = message,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface
+            Column(
+                modifier = Modifier.padding(
+                    start = 24.dp,
+                    end = 24.dp,
+                    top = 20.dp,
+                    bottom = if (onCancel != null) 10.dp else 20.dp
                 )
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
+                    Spacer(modifier = Modifier.width(16.dp))
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                if (onCancel != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = onCancel) {
+                            Text(cancelLabel)
+                        }
+                    }
+                }
             }
         }
     }

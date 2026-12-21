@@ -131,25 +131,39 @@ data class AppSettings(
     val connectedCloudAccounts: List<CloudAccountConfig>
         get() = cloudAccounts.filter { it.isConnected }
     val hasGeminiApiKey: Boolean
-        get() = geminiApiKey.isNotBlank() ||
+        get() = if (aiProviders.isNotEmpty()) {
             aiProviders.any { it.enabled && it.type == AiProviderType.GEMINI && it.encryptedApiKey.isNotBlank() }
+        } else {
+            geminiApiKey.isNotBlank()
+        }
 
     val hasAnyAiProvider: Boolean
-        get() = geminiApiKey.isNotBlank() ||
+        get() = if (aiProviders.isNotEmpty()) {
             aiProviders.any { it.enabled && it.hasCredentialOrLocal }
+        } else {
+            geminiApiKey.isNotBlank()
+        }
 
     val hasAnyVisionAiProvider: Boolean
-        get() = geminiApiKey.isNotBlank() ||
+        get() = if (aiProviders.isNotEmpty()) {
             aiProviders.any { it.enabled && it.type.supportsTask(AiTaskType.VISION_OCR) && it.hasCredentialOrLocal }
+        } else {
+            geminiApiKey.isNotBlank()
+        }
 
     val hasAnyTextAiProvider: Boolean
-        get() = geminiApiKey.isNotBlank() ||
+        get() = if (aiProviders.isNotEmpty()) {
             aiProviders.any { it.enabled && it.type.supportsTask(AiTaskType.TEXT_TRANSLATE_NAME) && it.hasCredentialOrLocal }
+        } else {
+            geminiApiKey.isNotBlank()
+        }
 
     val hasAnyAudioAiProvider: Boolean
-        get() = geminiApiKey.isNotBlank() ||
-            aiVoiceEndpoint.isNotBlank() ||
+        get() = aiVoiceEndpoint.isNotBlank() || if (aiProviders.isNotEmpty()) {
             aiProviders.any { it.enabled && it.type.supportsTask(AiTaskType.AUDIO_TTS) && it.hasCredentialOrLocal }
+        } else {
+            geminiApiKey.isNotBlank()
+        }
 
     fun effectiveProviderConfigs(): List<AiProviderConfig> {
         if (aiProviders.isNotEmpty()) return aiProviders
@@ -180,7 +194,7 @@ class SettingsDataStore(
 ) {
     constructor(context: Context) : this(
         dataStore = context.applicationContext.smartScanDataStore,
-        secretCipher = AndroidKeystoreSecretCipher.createOrFallback()
+        secretCipher = AndroidKeystoreSecretCipher.create()
     )
 
     private val settingsJson = Json {
@@ -290,62 +304,66 @@ class SettingsDataStore(
      */
     suspend fun migratePlaintextSecretsIfNeeded() {
         if (legacyMigrationCompleted) return
-        dataStore.edit { prefs ->
-            val rawGeminiKey = prefs[KEY_GEMINI_API_KEY].orEmpty().trim()
-            var plainKey = ""
-            var needsGeminiRewrite = false
-            if (rawGeminiKey.isNotEmpty() && !secretCipher.isEncrypted(rawGeminiKey)) {
-                plainKey = rawGeminiKey
-                val encrypted = secretCipher.encryptIfNeeded(rawGeminiKey)
-                if (encrypted != rawGeminiKey) {
-                    prefs[KEY_GEMINI_API_KEY] = encrypted
-                    needsGeminiRewrite = true
+        val migratedOk = runCatching {
+            dataStore.edit { prefs ->
+                val rawGeminiKey = prefs[KEY_GEMINI_API_KEY].orEmpty().trim()
+                var plainKey = ""
+                var needsGeminiRewrite = false
+                if (rawGeminiKey.isNotEmpty() && !secretCipher.isEncrypted(rawGeminiKey)) {
+                    plainKey = rawGeminiKey
+                    val encrypted = secretCipher.encryptIfNeeded(rawGeminiKey)
+                    if (encrypted != rawGeminiKey) {
+                        prefs[KEY_GEMINI_API_KEY] = encrypted
+                        needsGeminiRewrite = true
+                    }
+                } else if (rawGeminiKey.isNotEmpty()) {
+                    plainKey = secretCipher.decrypt(rawGeminiKey)
                 }
-            } else if (rawGeminiKey.isNotEmpty()) {
-                plainKey = secretCipher.decrypt(rawGeminiKey)
-            }
 
-            val providersRaw = prefs[KEY_AI_PROVIDERS].orEmpty()
-            val existingProviders = if (providersRaw.isNotBlank()) {
-                runCatching {
-                    settingsJson.decodeFromString<List<AiProviderConfig>>(providersRaw)
-                }.getOrDefault(emptyList())
-            } else {
-                emptyList()
-            }
-
-            var updatedProviders = existingProviders.map { cfg ->
-                if (cfg.encryptedApiKey.isNotBlank() && !secretCipher.isEncrypted(cfg.encryptedApiKey)) {
-                    cfg.copy(encryptedApiKey = secretCipher.encryptIfNeeded(cfg.encryptedApiKey))
+                val providersRaw = prefs[KEY_AI_PROVIDERS].orEmpty()
+                val existingProviders = if (providersRaw.isNotBlank()) {
+                    runCatching {
+                        settingsJson.decodeFromString<List<AiProviderConfig>>(providersRaw)
+                    }.getOrDefault(emptyList())
                 } else {
-                    cfg
+                    emptyList()
                 }
-            }
-            var providersChanged = updatedProviders != existingProviders
 
-            if (updatedProviders.isEmpty() && plainKey.isNotBlank()) {
-                val seeded = AiProviderConfig(
-                    id = AppSettings.LEGACY_GEMINI_PROVIDER_ID,
-                    type = AiProviderType.GEMINI,
-                    displayName = AiProviderType.GEMINI.displayName,
-                    baseUrl = AiProviderType.GEMINI.defaultBaseUrl,
-                    encryptedApiKey = secretCipher.encryptIfNeeded(plainKey),
-                    selectedModel = sanitizeModelName(prefs[KEY_GEMINI_MODEL]),
-                    audioModel = sanitizeAiVoiceModel(prefs[KEY_AI_VOICE_MODEL]),
-                    enabled = true,
-                    priority = 0
-                )
-                updatedProviders = listOf(seeded)
-                providersChanged = true
-            }
+                var updatedProviders = existingProviders.map { cfg ->
+                    if (cfg.encryptedApiKey.isNotBlank() && !secretCipher.isEncrypted(cfg.encryptedApiKey)) {
+                        cfg.copy(encryptedApiKey = secretCipher.encryptIfNeeded(cfg.encryptedApiKey))
+                    } else {
+                        cfg
+                    }
+                }
+                var providersChanged = updatedProviders != existingProviders
 
-            if (providersChanged || needsGeminiRewrite) {
-                if (providersChanged) {
-                    prefs[KEY_AI_PROVIDERS] = settingsJson.encodeToString(updatedProviders)
+                if (updatedProviders.isEmpty() && plainKey.isNotBlank()) {
+                    val seeded = AiProviderConfig(
+                        id = AppSettings.LEGACY_GEMINI_PROVIDER_ID,
+                        type = AiProviderType.GEMINI,
+                        displayName = AiProviderType.GEMINI.displayName,
+                        baseUrl = AiProviderType.GEMINI.defaultBaseUrl,
+                        encryptedApiKey = secretCipher.encryptIfNeeded(plainKey),
+                        selectedModel = sanitizeModelName(prefs[KEY_GEMINI_MODEL]),
+                        audioModel = sanitizeAiVoiceModel(prefs[KEY_AI_VOICE_MODEL]),
+                        enabled = true,
+                        priority = 0
+                    )
+                    updatedProviders = listOf(seeded)
+                    providersChanged = true
+                }
+
+                if (providersChanged || needsGeminiRewrite) {
+                    if (providersChanged) {
+                        prefs[KEY_AI_PROVIDERS] = settingsJson.encodeToString(updatedProviders)
+                    }
                 }
             }
         }
-        legacyMigrationCompleted = true
+        if (migratedOk.isSuccess) {
+            legacyMigrationCompleted = true
+        }
     }
 
     suspend fun setGeminiApiKey(apiKey: String) {
@@ -406,14 +424,15 @@ class SettingsDataStore(
         }
         dataStore.edit { prefs ->
             prefs[KEY_AI_PROVIDERS] = settingsJson.encodeToString(secured)
-            // Đồng bộ ngược cho Gemini legacy (Backup .zip v1 và tương thích cũ)
-            val primaryGemini = secured.firstOrNull { it.type == AiProviderType.GEMINI && it.enabled }
-                ?: secured.firstOrNull { it.type == AiProviderType.GEMINI }
-            if (primaryGemini != null) {
-                prefs[KEY_GEMINI_API_KEY] = primaryGemini.encryptedApiKey
-                if (primaryGemini.selectedModel.isNotBlank()) {
-                    prefs[KEY_GEMINI_MODEL] = sanitizeModelName(primaryGemini.selectedModel)
+            // Chỉ đồng bộ ngược KEY_GEMINI_API_KEY từ provider Gemini đang bật; ngược lại xóa rỗng tránh stale key.
+            val enabledGemini = secured.firstOrNull { it.type == AiProviderType.GEMINI && it.enabled }
+            if (enabledGemini != null) {
+                prefs[KEY_GEMINI_API_KEY] = enabledGemini.encryptedApiKey
+                if (enabledGemini.selectedModel.isNotBlank()) {
+                    prefs[KEY_GEMINI_MODEL] = sanitizeModelName(enabledGemini.selectedModel)
                 }
+            } else {
+                prefs[KEY_GEMINI_API_KEY] = ""
             }
         }
     }

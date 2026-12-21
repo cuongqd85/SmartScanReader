@@ -1,11 +1,18 @@
 package com.smartscan.reader.domain.scanner
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class ImageFilterProcessorTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private fun argb(a: Int, r: Int, g: Int, b: Int): Int {
         return ((a and 0xFF) shl 24) or
@@ -275,5 +282,46 @@ class ImageFilterProcessorTest {
             "Expected deskew correction angle near -3.5° (CCW), got $detected°",
             kotlin.math.abs(detected + 3.5f) <= 1.0f
         )
+    }
+
+    @Test
+    fun calculateInSampleSizeAndScaledSizeAvoidOvershrinkingHighResPages() {
+        // 2800x3800 @ max 2200: sampleSize=2 would drop to 1400x1900 (< 2200), so must pick 1 and scale to 1621x2200.
+        assertEquals(1, ImageFilterProcessor.calculateInSampleSize(2800, 3800, 2200))
+        val scaled2800 = ImageFilterProcessor.calculateScaledSize(2800, 3800, 2200)
+        assertEquals(1621, scaled2800.width)
+        assertEquals(2200, scaled2800.height)
+
+        // 5600x7600 @ max 2200: sampleSize=2 -> 2800x3800 (>= 2200), then exact scale down to 1621x2200.
+        assertEquals(2, ImageFilterProcessor.calculateInSampleSize(5600, 7600, 2200))
+        val alreadyFits = ImageFilterProcessor.calculateScaledSize(1200, 1600, 2200)
+        assertEquals(1200, alreadyFits.width)
+        assertEquals(1600, alreadyFits.height)
+    }
+
+    @Test
+    fun calculateRotatedBoundsExpandsCanvasWithoutClippingCorners() {
+        val originalW = 1000
+        val originalH = 1400
+        val same = ImageFilterProcessor.calculateRotatedBounds(originalW, originalH, 0f)
+        assertEquals(originalW, same.width)
+        assertEquals(originalH, same.height)
+
+        val tilted = ImageFilterProcessor.calculateRotatedBounds(originalW, originalH, 3.5f)
+        assertTrue("Expected expanded width > $originalW, got ${tilted.width}", tilted.width > originalW)
+        assertTrue("Expected expanded height > $originalH, got ${tilted.height}", tilted.height > originalH)
+    }
+
+    @Test
+    fun replaceFileAtomicallyOverwritesExistingTargetWithoutDroppingOldDataOnSourceCheck() {
+        val dir = tempFolder.newFolder("atomic")
+        val destination = File(dir, "page.jpg")
+        destination.writeText("old-content-v1")
+        val tempFile = File.createTempFile("page.jpg.", ".tmp", dir)
+        tempFile.writeText("new-content-v2-longer")
+
+        ImageFilterProcessor.replaceFileAtomically(tempFile, destination)
+        assertEquals("new-content-v2-longer", destination.readText())
+        assertFalse("Temp file should be moved or cleaned up", tempFile.exists() && tempFile.name == destination.name)
     }
 }

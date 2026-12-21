@@ -286,11 +286,7 @@ class AiServiceGateway(
         }
 
         return ordered.mapNotNull { cfg ->
-            val plainKey = if (cfg.id == AppSettings.LEGACY_GEMINI_PROVIDER_ID && settings.geminiApiKey.isNotBlank()) {
-                settings.geminiApiKey
-            } else {
-                secretCipher.decrypt(cfg.encryptedApiKey)
-            }
+            val plainKey = secretCipher.decrypt(cfg.encryptedApiKey)
             val hasValidAuth = plainKey.isNotBlank() ||
                 (!cfg.type.requiresApiKey && cfg.effectiveBaseUrl().isNotBlank()) ||
                 (allowCustomEndpointWithoutKey && task == AiTaskType.AUDIO_TTS)

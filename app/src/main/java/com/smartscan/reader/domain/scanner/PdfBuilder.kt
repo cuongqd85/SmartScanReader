@@ -162,6 +162,7 @@ class AndroidPdfWriterBackend(
             FileOutputStream(outputTempFile).use { out ->
                 pdfDocument.writeTo(out)
                 out.flush()
+                runCatching { out.fd.sync() }
             }
         } finally {
             pdfDocument.close()
@@ -190,8 +191,8 @@ class PdfBuilder(
             }
         }
 
-        outputFile.parentFile?.mkdirs()
-        val tempFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
+        val parentDir = outputFile.parentFile?.apply { mkdirs() }
+        val tempFile = File.createTempFile("${outputFile.name}.", ".tmp", parentDir)
         try {
             val pages = backend.writePdf(
                 imageFiles = imageFiles,
@@ -205,16 +206,10 @@ class PdfBuilder(
             check(tempFile.exists() && tempFile.length() > 0L) {
                 "File PDF tạm không được tạo thành công"
             }
-            if (outputFile.exists()) {
-                outputFile.delete()
-            }
-            check(tempFile.renameTo(outputFile)) {
-                "Không thể lưu file PDF tại ${outputFile.absolutePath}"
-            }
+            ImageFilterProcessor.replaceFileAtomically(tempFile, outputFile)
             outputFile
-        } catch (e: Throwable) {
-            tempFile.delete()
-            throw e
+        } finally {
+            if (tempFile.exists()) tempFile.delete()
         }
     }
 }

@@ -77,7 +77,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,7 +101,6 @@ import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.ReaderTheme
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.ThemeMode
-import com.smartscan.reader.domain.ai.AiConfigPortability
 import com.smartscan.reader.domain.ai.AiProviderConfig
 import com.smartscan.reader.domain.ai.AiProviderType
 import com.smartscan.reader.domain.ai.AiTaskType
@@ -132,6 +133,9 @@ import com.smartscan.reader.ui.common.TtsSettingsHelper
 import com.smartscan.reader.ui.common.UpdateAvailableDialog
 import com.smartscan.reader.ui.theme.SepiaInkPrimary
 import com.smartscan.reader.ui.theme.SepiaPaperBackground
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -141,6 +145,7 @@ fun SettingsScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var aiVoiceModelDraft by remember { mutableStateOf(SettingsDataStore.DEFAULT_AI_VOICE_MODEL) }
@@ -151,7 +156,6 @@ fun SettingsScreen(
     var keyGuideProviderType by remember { mutableStateOf<AiProviderType?>(null) }
     var showAdvancedRouting by remember { mutableStateOf(false) }
     var showExportAiDialog by remember { mutableStateOf(false) }
-    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
     var showImportAiDialog by remember { mutableStateOf(false) }
     var importedJsonDraft by remember { mutableStateOf("") }
     var cloudGuideProvider by remember { mutableStateOf<CloudProviderType?>(null) }
@@ -168,30 +172,35 @@ fun SettingsScreen(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
-            viewModel.exportAiConfigToStream(
-                outputStreamProvider = { context.contentResolver.openOutputStream(uri) },
-                password = pendingExportPassword
+            viewModel.writePendingAiConfigExportToStream(
+                outputStreamProvider = { context.contentResolver.openOutputStream(uri) }
             )
+        } else {
+            viewModel.clearPendingAiConfigExport()
         }
-        pendingExportPassword = null
     }
 
     val importAiConfigLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                    .orEmpty()
-            }.onSuccess { content ->
-                if (content.isNotBlank()) {
-                    importedJsonDraft = content
-                    showImportAiDialog = true
-                } else {
-                    viewModel.showStatusMessage("File cấu hình đã chọn đang trống.")
+            scope.launch {
+                val readResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                            .orEmpty()
+                    }
                 }
-            }.onFailure { err ->
-                viewModel.showStatusMessage("Không thể đọc file cấu hình: ${err.message ?: "Lỗi"}")
+                readResult.onSuccess { content ->
+                    if (content.isNotBlank()) {
+                        importedJsonDraft = content
+                        showImportAiDialog = true
+                    } else {
+                        viewModel.showStatusMessage("File cấu hình đã chọn đang trống.")
+                    }
+                }.onFailure { err ->
+                    viewModel.showStatusMessage("Không thể đọc file cấu hình: ${err.message ?: "Lỗi"}")
+                }
             }
         }
     }
@@ -1845,29 +1854,36 @@ fun SettingsScreen(
 
     if (showAddProviderSheet) {
         val currentConfig = editingProvider
-        val initialKey = remember(currentConfig) {
-            currentConfig?.let { viewModel.decryptProviderKey(it.encryptedApiKey) }.orEmpty()
+        val initialKey by produceState<String?>(
+            initialValue = if (currentConfig == null) "" else null,
+            key1 = currentConfig?.id,
+            key2 = currentConfig?.encryptedApiKey
+        ) {
+            value = currentConfig?.let { viewModel.decryptProviderKeyAsync(it.encryptedApiKey) }.orEmpty()
         }
-        AiProviderEditorSheet(
-            initialConfig = currentConfig,
-            initialPlainApiKey = initialKey,
-            loadedModels = state.providerModels,
-            isLoadingModels = state.isLoadingProviderModels,
-            modelsError = state.providerModelsError,
-            checkStatus = state.providerCheckStatus,
-            onLoadModels = { cfg, rawKey -> viewModel.loadModelsForProvider(cfg, rawKey) },
-            onTestConnection = { cfg, rawKey -> viewModel.testProviderConnection(cfg, rawKey) },
-            onOpenKeyGuide = { guideType -> keyGuideProviderType = guideType },
-            onSave = { cfg, rawKey ->
-                viewModel.saveAiProvider(cfg, rawKey)
-                showAddProviderSheet = false
-                editingProvider = null
-            },
-            onDismiss = {
-                showAddProviderSheet = false
-                editingProvider = null
-            }
-        )
+        initialKey?.let { resolvedKey ->
+            AiProviderEditorSheet(
+                initialConfig = currentConfig,
+                initialPlainApiKey = resolvedKey,
+                loadedModels = state.providerModels,
+                isLoadingModels = state.isLoadingProviderModels,
+                modelsError = state.providerModelsError,
+                checkStatus = state.providerCheckStatus,
+                onLoadModels = { cfg, rawKey -> viewModel.loadModelsForProvider(cfg, rawKey) },
+                onTestConnection = { cfg, rawKey -> viewModel.testProviderConnection(cfg, rawKey) },
+                onOpenKeyGuide = { guideType -> keyGuideProviderType = guideType },
+                onProviderTypeChanged = { viewModel.resetProviderEditorState() },
+                onSave = { cfg, rawKey ->
+                    viewModel.saveAiProvider(cfg, rawKey)
+                    showAddProviderSheet = false
+                    editingProvider = null
+                },
+                onDismiss = {
+                    showAddProviderSheet = false
+                    editingProvider = null
+                }
+            )
+        }
     }
 
     keyGuideProviderType?.let { guideType ->
@@ -1903,23 +1919,26 @@ fun SettingsScreen(
     if (showExportAiDialog) {
         ExportAiConfigDialog(
             onExportFile = { pw ->
-                pendingExportPassword = pw
                 showExportAiDialog = false
-                exportAiConfigLauncher.launch(AiConfigPortability.buildExportFileName())
+                viewModel.prepareAiConfigExportForSaf(pw) { fileName ->
+                    exportAiConfigLauncher.launch(fileName)
+                }
             },
             onCopyJson = { pw ->
-                viewModel.buildExportedAiConfigJson(pw)
-                    .onSuccess { jsonText ->
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("SmartScan AI Config", jsonText))
-                        viewModel.showStatusMessage(
-                            if (!pw.isNullOrEmpty()) "Đã sao chép JSON mã hóa AES-256-GCM" else "Đã sao chép JSON cấu hình AI"
-                        )
-                        showExportAiDialog = false
-                    }
-                    .onFailure { err ->
-                        viewModel.showStatusMessage(err.message ?: "Không thể xuất JSON.")
-                    }
+                scope.launch {
+                    viewModel.buildExportedAiConfigJsonAsync(pw)
+                        .onSuccess { jsonText ->
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("SmartScan AI Config", jsonText))
+                            viewModel.showStatusMessage(
+                                if (!pw.isNullOrEmpty()) "Đã sao chép JSON mã hóa AES-256-GCM" else "Đã sao chép JSON cấu hình AI"
+                            )
+                            showExportAiDialog = false
+                        }
+                        .onFailure { err ->
+                            viewModel.showStatusMessage(err.message ?: "Không thể xuất JSON.")
+                        }
+                }
             },
             onDismiss = { showExportAiDialog = false }
         )

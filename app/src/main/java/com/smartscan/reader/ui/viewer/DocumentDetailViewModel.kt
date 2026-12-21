@@ -9,6 +9,7 @@ import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.ReaderTheme
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.entity.DocumentEntity
+import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.data.repository.DocumentRepository
@@ -47,20 +48,20 @@ import com.smartscan.reader.domain.tts.TtsPlaybackState
 import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -169,15 +170,15 @@ class DocumentDetailViewModel(
     private var activeExplainJob: Job? = null
     private var activeWordLookupJob: Job? = null
 
-    private val _events = MutableSharedFlow<DocumentDetailEvent>()
-    val events: SharedFlow<DocumentDetailEvent> = _events.asSharedFlow()
+    var pagePendingReplace: PageEntity? = null
+    var pendingSafCreate: PreparedPdfExport? = null
+
+    private val _events = Channel<DocumentDetailEvent>(Channel.BUFFERED)
+    val events: Flow<DocumentDetailEvent> = _events.receiveAsFlow()
 
     init {
         viewModelScope.launch {
             settingsDataStore.settingsFlow.collect { settings ->
-                ttsManager.setSpeechRate(settings.ttsSpeed)
-                ttsManager.setAccent(settings.ttsAccent)
-                ttsManager.setPreferredEngine(settings.preferredTtsEngine, forceReinit = true)
                 if (!settings.englishStudyAddonEnabled) {
                     if (overlayInteractionMode.value == OverlayInteractionMode.READ_ALONG) {
                         overlayInteractionMode.value = OverlayInteractionMode.DETAILS
@@ -205,7 +206,7 @@ class DocumentDetailViewModel(
                     readAlongState.update { it.copy(lastSentenceId = tts.activeSentenceId) }
                 }
                 tts.voiceFallbackNotice?.let { notice ->
-                    _events.emit(DocumentDetailEvent.ShowMessage(notice))
+                    _events.send(DocumentDetailEvent.ShowMessage(notice))
                     ttsManager.consumeVoiceFallbackNotice()
                 }
                 val err = tts.errorMessage ?: return@collect
@@ -215,7 +216,7 @@ class DocumentDetailViewModel(
                 ) {
                     ttsErrorDialogMessage.value = err
                 } else {
-                    _events.emit(DocumentDetailEvent.ShowMessage(err))
+                    _events.send(DocumentDetailEvent.ShowMessage(err))
                 }
                 ttsManager.consumeError()
             }
@@ -520,16 +521,14 @@ class DocumentDetailViewModel(
         val doc = uiState.value.document ?: return
 
         if (format == ExportFormat.ORIGINAL_PDF && qualityPreset == PdfQualityPreset.HIGH) {
-            viewModelScope.launch {
-                _events.emit(
-                    DocumentDetailEvent.ShareExportedFile(
-                        filePath = doc.pdfPath,
-                        mimeType = format.mimeType,
-                        subject = doc.title,
-                        chooserTitle = "Chia sẻ PDF: ${doc.title}"
-                    )
+            _events.trySend(
+                DocumentDetailEvent.ShareExportedFile(
+                    filePath = doc.pdfPath,
+                    mimeType = format.mimeType,
+                    subject = doc.title,
+                    chooserTitle = "Chia sẻ PDF: ${doc.title}"
                 )
-            }
+            )
             return
         }
 
@@ -575,7 +574,7 @@ class DocumentDetailViewModel(
             }
             busyMessage.value = null
             result.onSuccess { outFile ->
-                _events.emit(
+                _events.send(
                     DocumentDetailEvent.ShareExportedFile(
                         filePath = outFile.absolutePath,
                         mimeType = format.mimeType,
@@ -584,7 +583,7 @@ class DocumentDetailViewModel(
                     )
                 )
             }.onFailure { err ->
-                _events.emit(
+                _events.send(
                     DocumentDetailEvent.ShowMessage(
                         err.message ?: "Không thể xuất ${format.displayName}."
                     )
@@ -623,8 +622,8 @@ class DocumentDetailViewModel(
                 "Đã lưu \"${saved.fileName}\" vào \"${saved.folderLabel}\""
             }
             busyMessage.value = null
-            result.onSuccess { _events.emit(DocumentDetailEvent.ShowMessage(it)) }
-                .onFailure { _events.emit(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể lưu vào thư mục máy.")) }
+            result.onSuccess { _events.send(DocumentDetailEvent.ShowMessage(it)) }
+                .onFailure { _events.send(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể lưu vào thư mục máy.")) }
         }
     }
 
@@ -644,9 +643,10 @@ class DocumentDetailViewModel(
             }
             busyMessage.value = null
             result.onSuccess { prepared ->
-                _events.emit(DocumentDetailEvent.LaunchSafCreateDocument(prepared))
+                pendingSafCreate = prepared
+                _events.send(DocumentDetailEvent.LaunchSafCreateDocument(prepared))
             }.onFailure { err ->
-                _events.emit(DocumentDetailEvent.ShowMessage(err.message ?: "Không thể chuẩn bị PDF."))
+                _events.send(DocumentDetailEvent.ShowMessage(err.message ?: "Không thể chuẩn bị PDF."))
             }
         }
     }
@@ -659,9 +659,9 @@ class DocumentDetailViewModel(
             if (prepared.isTemporary) runCatching { prepared.file.delete() }
             busyMessage.value = null
             res.onSuccess {
-                _events.emit(DocumentDetailEvent.ShowMessage("Đã lưu \"${prepared.suggestedFileName}\" thành công"))
+                _events.send(DocumentDetailEvent.ShowMessage("Đã lưu \"${prepared.suggestedFileName}\" thành công"))
             }.onFailure { err ->
-                _events.emit(DocumentDetailEvent.ShowMessage(err.message ?: "Không thể ghi tệp PDF."))
+                _events.send(DocumentDetailEvent.ShowMessage(err.message ?: "Không thể ghi tệp PDF."))
             }
         }
     }
@@ -679,8 +679,8 @@ class DocumentDetailViewModel(
                 onProgress = { msg -> busyMessage.value = msg }
             )
             busyMessage.value = null
-            res.onSuccess { _events.emit(DocumentDetailEvent.ShowMessage(it)) }
-                .onFailure { _events.emit(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể tải lên Cloud.")) }
+            res.onSuccess { _events.send(DocumentDetailEvent.ShowMessage(it)) }
+                .onFailure { _events.send(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể tải lên Cloud.")) }
         }
     }
 
@@ -729,7 +729,7 @@ class DocumentDetailViewModel(
                     paragraphText = text,
                     forceRefresh = forceRefresh
                 ).onFailure { err ->
-                    _events.emit(
+                    _events.send(
                         DocumentDetailEvent.ShowMessage(err.message ?: "Không thể dịch khổ văn này.")
                     )
                 }
@@ -762,9 +762,9 @@ class DocumentDetailViewModel(
                         else ->
                             "Đã dịch xong ${summary.translatedCount} khổ trên trang này"
                     }
-                    _events.emit(DocumentDetailEvent.ShowMessage(message))
+                    _events.send(DocumentDetailEvent.ShowMessage(message))
                 }.onFailure { err ->
-                    _events.emit(
+                    _events.send(
                         DocumentDetailEvent.ShowMessage(err.message ?: "Không thể dịch trang này.")
                     )
                 }
@@ -984,9 +984,9 @@ class DocumentDetailViewModel(
                 contextSentence = contextSentence,
                 documentId = documentId
             ).onSuccess { saved ->
-                _events.emit(DocumentDetailEvent.ShowMessage("Đã lưu \"${saved.word}\" vào Sổ tay từ vựng"))
+                _events.send(DocumentDetailEvent.ShowMessage("Đã lưu \"${saved.word}\" vào Sổ tay từ vựng"))
             }.onFailure { err ->
-                _events.emit(DocumentDetailEvent.ShowMessage(err.message ?: "Không thể lưu từ vựng."))
+                _events.send(DocumentDetailEvent.ShowMessage(err.message ?: "Không thể lưu từ vựng."))
             }
         }
     }
@@ -1076,7 +1076,7 @@ class DocumentDetailViewModel(
                     .onSuccess { content ->
                         val pCount = content.paragraphs.size
                         val sCount = content.paragraphs.sumOf { it.sentences.size }
-                        _events.emit(
+                        _events.send(
                             DocumentDetailEvent.ShowMessage(
                                 if (pCount == 0) {
                                     "Không phát hiện chữ trên trang ${page.pageIndex + 1}"
@@ -1092,10 +1092,10 @@ class DocumentDetailViewModel(
                         } else {
                             err.message ?: "Không thể nhận dạng chữ trên trang này."
                         }
-                        _events.emit(DocumentDetailEvent.ShowMessage(msg))
+                        _events.send(DocumentDetailEvent.ShowMessage(msg))
                     }
             } catch (_: CancellationException) {
-                _events.emit(DocumentDetailEvent.ShowMessage("Đã hủy OCR"))
+                _events.trySend(DocumentDetailEvent.ShowMessage("Đã hủy OCR"))
             } finally {
                 ocrProgress.value = null
                 activeOcrJob = null
@@ -1127,17 +1127,17 @@ class DocumentDetailViewModel(
                     } else {
                         "OCR xong ${summary.processedPages} trang: ${summary.totalParagraphs} khổ, ${summary.totalSentences} câu"
                     }
-                    _events.emit(DocumentDetailEvent.ShowMessage(msg))
+                    _events.send(DocumentDetailEvent.ShowMessage(msg))
                 }.onFailure { err ->
                     val msg = if (err is OcrAlreadyRunningException) {
                         err.message ?: "Tài liệu đang được OCR."
                     } else {
                         err.message ?: "Không thể OCR tài liệu."
                     }
-                    _events.emit(DocumentDetailEvent.ShowMessage(msg))
+                    _events.send(DocumentDetailEvent.ShowMessage(msg))
                 }
             } catch (_: CancellationException) {
-                _events.emit(DocumentDetailEvent.ShowMessage("Đã hủy OCR tài liệu"))
+                _events.trySend(DocumentDetailEvent.ShowMessage("Đã hủy OCR tài liệu"))
             } finally {
                 ocrProgress.value = null
                 activeOcrJob = null
@@ -1158,14 +1158,14 @@ class DocumentDetailViewModel(
         viewModelScope.launch {
             ocrRepository.updateParagraphText(paragraphId, newText)
                 .onSuccess { updated ->
-                    _events.emit(
+                    _events.send(
                         DocumentDetailEvent.ShowMessage(
                             "Đã lưu chỉnh sửa (${updated.sentences.size} câu)"
                         )
                     )
                 }
                 .onFailure { err ->
-                    _events.emit(
+                    _events.send(
                         DocumentDetailEvent.ShowMessage(
                             err.message ?: "Không thể lưu nội dung khổ văn."
                         )
@@ -1186,14 +1186,14 @@ class DocumentDetailViewModel(
                 reanalyzeQuality = reanalyzeQuality
             ).onSuccess { updated ->
                 if (reanalyzeQuality && updated.qualityScore >= 0) {
-                    _events.emit(
+                    _events.send(
                         DocumentDetailEvent.ShowMessage(
                             "Đã làm nét trang ${updated.pageIndex + 1} (Điểm nét: ${updated.qualityScore}/100)"
                         )
                     )
                 }
             }.onFailure { err ->
-                _events.emit(
+                _events.send(
                     DocumentDetailEvent.ShowMessage("Lỗi áp dụng bộ lọc: ${err.message ?: "Không rõ"}")
                 )
             }
@@ -1236,7 +1236,7 @@ class DocumentDetailViewModel(
                 if (fullDocText.isBlank()) {
                     val msg = "Tài liệu chưa có văn bản OCR. Hãy chạy OCR trước khi tóm tắt bằng AI."
                     summaryError.value = msg
-                    _events.emit(DocumentDetailEvent.ShowMessage(msg))
+                    _events.send(DocumentDetailEvent.ShowMessage(msg))
                     return@launch
                 }
 
@@ -1252,7 +1252,7 @@ class DocumentDetailViewModel(
                         aiSummary = res.value
                     )
                     val fallbackNote = if (res.usedFallback) " (qua dự phòng)" else ""
-                    _events.emit(
+                    _events.send(
                         DocumentDetailEvent.ShowMessage(
                             "Đã tóm tắt tài liệu bằng ${res.providerName}$fallbackNote"
                         )
@@ -1260,7 +1260,7 @@ class DocumentDetailViewModel(
                 }.onFailure { err ->
                     val msg = err.message ?: "Không thể tóm tắt tài liệu bằng AI."
                     summaryError.value = msg
-                    _events.emit(DocumentDetailEvent.ShowMessage(msg))
+                    _events.send(DocumentDetailEvent.ShowMessage(msg))
                 }
             } finally {
                 isSummarizingDocument.value = false
@@ -1283,9 +1283,9 @@ class DocumentDetailViewModel(
             )
             busyMessage.value = null
             res.onSuccess { improved ->
-                _events.emit(DocumentDetailEvent.ShowMessage("Đã tự làm nét $improved/${targets.size} trang"))
+                _events.send(DocumentDetailEvent.ShowMessage("Đã tự làm nét $improved/${targets.size} trang"))
             }.onFailure { err ->
-                _events.emit(
+                _events.send(
                     DocumentDetailEvent.ShowMessage("Lỗi làm nét trang: ${err.message ?: "Không rõ"}")
                 )
             }
@@ -1323,13 +1323,13 @@ class DocumentDetailViewModel(
                 }
                 val qualityNote = if (updated.qualityScore >= 0) " • Điểm nét: ${updated.qualityScore}/100" else ""
                 val ocrNote = if (startedAutoOcr) " • Đang OCR nền..." else ""
-                _events.emit(
+                _events.send(
                     DocumentDetailEvent.ShowMessage(
                         "Đã thay thế trang ${updated.pageIndex + 1}$qualityNote$ocrNote"
                     )
                 )
             }.onFailure { err ->
-                _events.emit(
+                _events.send(
                     DocumentDetailEvent.ShowMessage(
                         "Không thể thay thế trang: ${err.message ?: "Không rõ"}"
                     )
@@ -1346,11 +1346,11 @@ class DocumentDetailViewModel(
             repository.applyFilterToAllPages(documentId, filter) { current, total ->
                 busyMessage.value = "Đang xử lý trang $current/$total..."
             }.onSuccess {
-                _events.emit(
+                _events.send(
                     DocumentDetailEvent.ShowMessage("Đã áp dụng \"${filter.shortLabel}\" cho tất cả trang")
                 )
             }.onFailure { err ->
-                _events.emit(DocumentDetailEvent.ShowMessage("Lỗi xử lý hàng loạt: ${err.message ?: "Không rõ"}"))
+                _events.send(DocumentDetailEvent.ShowMessage("Lỗi xử lý hàng loạt: ${err.message ?: "Không rõ"}"))
             }
             busyMessage.value = null
         }
@@ -1361,8 +1361,31 @@ class DocumentDetailViewModel(
         viewModelScope.launch {
             busyMessage.value = "Đang xoay trang ${page.pageIndex + 1}..."
             repository.rotatePage(page.id, clockwise = clockwise, rebuildPdfNow = true)
+                .onSuccess {
+                    // Xóa OCR cũ để tránh tọa độ bounding box & Overlay bị lệch sau khi xoay 90°.
+                    val hadOcr = page.ocrStatus == OcrStatus.DONE ||
+                        ocrRepository.getPageParagraphs(page.id).isNotEmpty()
+                    if (hadOcr) {
+                        ocrRepository.clearPageOcr(page.id)
+                    }
+                    if (selectedPageIndex.value == page.pageIndex) {
+                        overlayParagraphId.value = null
+                        overlayEnabled.value = false
+                        readAlongManuallyStopped = true
+                        readAlongState.update { it.copy(activeParagraphId = null, lastSentenceId = null) }
+                        dismissSentenceSheet()
+                        ttsManager.stop()
+                    }
+                    if (hadOcr) {
+                        _events.send(
+                            DocumentDetailEvent.ShowMessage(
+                                "Đã xoay trang ${page.pageIndex + 1} (đã xóa OCR cũ để tránh lệch vùng chữ)"
+                            )
+                        )
+                    }
+                }
                 .onFailure { err ->
-                    _events.emit(
+                    _events.send(
                         DocumentDetailEvent.ShowMessage("Không thể xoay trang: ${err.message ?: "Không rõ"}")
                     )
                 }
@@ -1376,10 +1399,10 @@ class DocumentDetailViewModel(
             busyMessage.value = "Đang xóa trang..."
             repository.deletePage(documentId, page.id)
                 .onSuccess {
-                    _events.emit(DocumentDetailEvent.ShowMessage("Đã xóa trang và cập nhật PDF"))
+                    _events.send(DocumentDetailEvent.ShowMessage("Đã xóa trang và cập nhật PDF"))
                 }
                 .onFailure { err ->
-                    _events.emit(
+                    _events.send(
                         DocumentDetailEvent.ShowMessage(err.message ?: "Không thể xóa trang")
                     )
                 }
@@ -1393,10 +1416,10 @@ class DocumentDetailViewModel(
             busyMessage.value = "Đang sắp xếp trang và cập nhật PDF..."
             repository.reorderPages(documentId, orderedPageIds)
                 .onSuccess {
-                    _events.emit(DocumentDetailEvent.ShowMessage("Đã sắp xếp lại thứ tự trang và cập nhật PDF"))
+                    _events.send(DocumentDetailEvent.ShowMessage("Đã sắp xếp lại thứ tự trang và cập nhật PDF"))
                 }
                 .onFailure { err ->
-                    _events.emit(
+                    _events.send(
                         DocumentDetailEvent.ShowMessage(err.message ?: "Không thể sắp xếp lại trang")
                     )
                 }
@@ -1421,6 +1444,7 @@ class DocumentDetailViewModel(
                 },
                 initialFilter = targetFilter,
                 autoDeskew = settings.autoEnhanceTextOnImport,
+                qualityPreset = settings.pdfQualityPreset,
                 onProgress = { current, total ->
                     busyMessage.value = "Đang thêm trang $current/$total..."
                 }
@@ -1436,9 +1460,9 @@ class DocumentDetailViewModel(
                 } else {
                     "Đã thêm trang mới (tổng ${pages.size} trang)"
                 }
-                _events.emit(DocumentDetailEvent.ShowMessage(msg))
+                _events.send(DocumentDetailEvent.ShowMessage(msg))
             }.onFailure { err ->
-                _events.emit(
+                _events.send(
                     DocumentDetailEvent.ShowMessage("Lỗi thêm trang: ${err.message ?: "Không rõ"}")
                 )
             }
@@ -1451,9 +1475,9 @@ class DocumentDetailViewModel(
         viewModelScope.launch {
             busyMessage.value = "Đang tái tạo file PDF..."
             repository.rebuildDocumentPdf(documentId)
-                .onSuccess { _events.emit(DocumentDetailEvent.ShowMessage("Đã tái tạo file PDF thành công")) }
+                .onSuccess { _events.send(DocumentDetailEvent.ShowMessage("Đã tái tạo file PDF thành công")) }
                 .onFailure { err ->
-                    _events.emit(DocumentDetailEvent.ShowMessage("Lỗi tạo PDF: ${err.message ?: "Không rõ"}"))
+                    _events.send(DocumentDetailEvent.ShowMessage("Lỗi tạo PDF: ${err.message ?: "Không rõ"}"))
                 }
             busyMessage.value = null
         }
@@ -1462,8 +1486,8 @@ class DocumentDetailViewModel(
     fun renameDocument(newTitle: String) {
         viewModelScope.launch {
             repository.renameDocument(documentId, newTitle)
-                .onSuccess { _events.emit(DocumentDetailEvent.ShowMessage("Đã đổi tên tài liệu")) }
-                .onFailure { _events.emit(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể đổi tên")) }
+                .onSuccess { _events.send(DocumentDetailEvent.ShowMessage("Đã đổi tên tài liệu")) }
+                .onFailure { _events.send(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể đổi tên")) }
         }
     }
 
@@ -1472,9 +1496,9 @@ class DocumentDetailViewModel(
             repository.moveDocumentToFolder(documentId, folderName)
                 .onSuccess {
                     val label = folderName.ifBlank { "Chung" }
-                    _events.emit(DocumentDetailEvent.ShowMessage("Đã chuyển vào thư mục \"$label\""))
+                    _events.send(DocumentDetailEvent.ShowMessage("Đã chuyển vào thư mục \"$label\""))
                 }
-                .onFailure { _events.emit(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể chuyển thư mục")) }
+                .onFailure { _events.send(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể chuyển thư mục")) }
         }
     }
 
@@ -1482,15 +1506,13 @@ class DocumentDetailViewModel(
         viewModelScope.launch {
             ocrRepository.cancelBackgroundOcr(documentId)
             repository.deleteDocument(documentId)
-                .onSuccess { _events.emit(DocumentDetailEvent.DocumentDeleted) }
-                .onFailure { _events.emit(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể xóa tài liệu")) }
+                .onSuccess { _events.send(DocumentDetailEvent.DocumentDeleted) }
+                .onFailure { _events.send(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể xóa tài liệu")) }
         }
     }
 
     fun notifyMessage(message: String) {
-        viewModelScope.launch {
-            _events.emit(DocumentDetailEvent.ShowMessage(message))
-        }
+        _events.trySend(DocumentDetailEvent.ShowMessage(message))
     }
 
     override fun onCleared() {

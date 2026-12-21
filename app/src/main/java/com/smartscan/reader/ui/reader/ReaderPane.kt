@@ -87,6 +87,7 @@ fun ReaderPane(
     readerTheme: ReaderTheme = ReaderTheme.DEFAULT,
     defaultOcrMode: OcrMode,
     hasGeminiApiKey: Boolean,
+    hasTextAiProvider: Boolean = hasGeminiApiKey,
     isOcrBusy: Boolean,
     englishStudyAddonEnabled: Boolean = true,
     ttsState: TtsPlaybackState,
@@ -536,7 +537,7 @@ fun ReaderPane(
                                     summary = aiSummary,
                                     isSummarizing = isSummarizing,
                                     errorMessage = summaryError,
-                                    hasAiProvider = hasGeminiApiKey,
+                                    hasAiProvider = hasTextAiProvider,
                                     onSummarize = onSummarizeDocument,
                                     onCopySummary = {
                                         copyTextToClipboard(context, "Tóm tắt AI", aiSummary)
@@ -611,6 +612,7 @@ private fun ReaderEmptyState(
     ocrStatus: String,
     selectedMode: OcrMode,
     hasGeminiApiKey: Boolean,
+    hasTextAiProvider: Boolean = hasGeminiApiKey,
     isOcrBusy: Boolean,
     englishStudyAddonEnabled: Boolean = true,
     onModeChange: (OcrMode) -> Unit,

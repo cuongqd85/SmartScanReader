@@ -30,7 +30,50 @@ class IncomingShareHandlerTest {
 
         assertTrue(IncomingShareValidator.isImageMimeOrName("image/png", null))
         assertTrue(IncomingShareValidator.isImageMimeOrName(null, "scan_01.webp"))
+        assertTrue(IncomingShareValidator.isImageMimeOrName("image/heic", null))
+        assertTrue(IncomingShareValidator.isImageMimeOrName("*/*", "photo.HEIF"))
         assertFalse(IncomingShareValidator.isImageMimeOrName("application/pdf", "doc.pdf"))
+
+        assertTrue(IncomingShareValidator.isHeifMimeOrName("image/heic", null))
+        assertTrue(IncomingShareValidator.isHeifMimeOrName("image/heif-sequence", null))
+        assertTrue(IncomingShareValidator.isHeifMimeOrName("application/octet-stream", "IMG_1234.HEIC"))
+        assertFalse(IncomingShareValidator.isHeifMimeOrName("image/jpeg", "IMG_1234.JPG"))
+
+        assertTrue(IncomingShareValidator.isTextLessonMimeOrName("text/plain", null))
+        assertTrue(IncomingShareValidator.isTextLessonMimeOrName("text/markdown", null))
+        assertTrue(IncomingShareValidator.isTextLessonMimeOrName("application/octet-stream", "lesson.md"))
+        assertTrue(IncomingShareValidator.isTextLessonMimeOrName("*/*", "reading.txt"))
+        assertFalse(IncomingShareValidator.isTextLessonMimeOrName("application/pdf", "reading.pdf"))
+    }
+
+    @Test
+    fun detectsPdfMagicBytesAndSniffsGenericMimeFiles() {
+        assertTrue(IncomingShareValidator.isPdfMagicBytes("%PDF-1.7\n".toByteArray(Charsets.US_ASCII)))
+        assertFalse(IncomingShareValidator.isPdfMagicBytes("%PDF".toByteArray(Charsets.US_ASCII)))
+        assertFalse(IncomingShareValidator.isPdfMagicBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00)))
+
+        val pdfFile = tempFolder.newFile("disguised.bin")
+        pdfFile.writeBytes("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n".toByteArray(Charsets.US_ASCII))
+        assertTrue(IncomingShareValidator.sniffIsPdf(pdfFile))
+
+        val jpegFile = tempFolder.newFile("photo.bin")
+        jpegFile.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10))
+        assertFalse(IncomingShareValidator.sniffIsPdf(jpegFile))
+
+        val emptyFile = tempFolder.newFile("empty.bin")
+        emptyFile.writeBytes(ByteArray(0))
+        assertFalse(IncomingShareValidator.sniffIsPdf(emptyFile))
+    }
+
+    @Test
+    fun resolvesImageExtensionsPreservingHeicAndHeif() {
+        assertEquals("heic", IncomingShareValidator.resolveImageExtension("IMG_001.HEIC", "image/heic"))
+        assertEquals("heic", IncomingShareValidator.resolveImageExtension(null, "image/heic-sequence"))
+        assertEquals("heif", IncomingShareValidator.resolveImageExtension("sample.heif", "*/*"))
+        assertEquals("png", IncomingShareValidator.resolveImageExtension("diagram.png", "application/octet-stream"))
+        assertEquals("webp", IncomingShareValidator.resolveImageExtension(null, "image/webp"))
+        assertEquals("bmp", IncomingShareValidator.resolveImageExtension("old.bmp", null))
+        assertEquals("jpg", IncomingShareValidator.resolveImageExtension("scan.jpeg", "image/jpeg"))
     }
 
     @Test
@@ -87,6 +130,18 @@ class IncomingShareHandlerTest {
         assertEquals(
             "Trang bia",
             IncomingShareValidator.sanitizeDisplayTitle("C:\\Downloads\\Trang bia.JPG")
+        )
+        assertEquals(
+            "IMG 2026",
+            IncomingShareValidator.sanitizeDisplayTitle("IMG 2026.HEIC")
+        )
+        assertEquals(
+            "Unit 3 Reading",
+            IncomingShareValidator.sanitizeDisplayTitle("Unit 3 Reading.md")
+        )
+        assertEquals(
+            "Vocabulary Notes",
+            IncomingShareValidator.sanitizeDisplayTitle("Vocabulary Notes.txt")
         )
         assertEquals(
             "Tài liệu chia sẻ",

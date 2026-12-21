@@ -3,11 +3,17 @@ package com.smartscan.reader.ui.settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -17,12 +23,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.smartscan.reader.domain.ai.ImportInspection
+import kotlinx.coroutines.launch
 
 /**
  * Dialog xuất bộ cấu hình đa AI API (.json qua SAF hoặc sao chép chuỗi JSON),
@@ -57,7 +65,12 @@ fun ExportAiConfigDialog(
         onDismissRequest = onDismiss,
         title = { Text("Xuất bộ API Key") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
                     text = "Chuyển toàn bộ danh sách AI Provider & Key sang máy khác dạng file .json hoặc chuỗi văn bản.",
                     style = MaterialTheme.typography.bodySmall,
@@ -149,13 +162,15 @@ fun ImportAiConfigDialog(
     initialRawJson: String,
     onPickFile: () -> Unit,
     onInspect: (String) -> Result<ImportInspection>,
-    onImportConfirm: (rawJson: String, password: String?, replaceExisting: Boolean) -> Result<String>,
+    onImportConfirm: suspend (rawJson: String, password: String?, replaceExisting: Boolean) -> Result<String>,
     onDismiss: () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     var jsonDraft by remember(initialRawJson) { mutableStateOf(initialRawJson) }
     var password by remember { mutableStateOf("") }
     var replaceExisting by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    var isImporting by remember { mutableStateOf(false) }
 
     val inspection = remember(jsonDraft) {
         if (jsonDraft.isBlank()) null else onInspect(jsonDraft).getOrNull()
@@ -163,12 +178,18 @@ fun ImportAiConfigDialog(
     val requiresPassword = inspection?.isEncrypted == true
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isImporting) onDismiss() },
         title = { Text("Nhập bộ API Key") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedButton(
                     onClick = onPickFile,
+                    enabled = !isImporting,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Chọn file .json từ thiết bị")
@@ -236,21 +257,37 @@ fun ImportAiConfigDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val res = onImportConfirm(
-                        jsonDraft,
-                        if (requiresPassword) password else null,
-                        replaceExisting
-                    )
-                    res.onSuccess { onDismiss() }
-                        .onFailure { err -> errorText = err.message ?: "Nhập cấu hình thất bại." }
+                    if (isImporting) return@Button
+                    errorText = null
+                    isImporting = true
+                    scope.launch {
+                        val res = onImportConfirm(
+                            jsonDraft,
+                            if (requiresPassword) password else null,
+                            replaceExisting
+                        )
+                        isImporting = false
+                        res.onSuccess { onDismiss() }
+                            .onFailure { err -> errorText = err.message ?: "Nhập cấu hình thất bại." }
+                    }
                 },
-                enabled = jsonDraft.isNotBlank()
+                enabled = jsonDraft.isNotBlank() && !isImporting
             ) {
-                Text("Nhập ngay")
+                if (isImporting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Đang nhập...")
+                } else {
+                    Text("Nhập ngay")
+                }
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isImporting) {
                 Text("Đóng")
             }
         }

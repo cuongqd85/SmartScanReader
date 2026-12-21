@@ -3,8 +3,11 @@ package com.smartscan.reader.domain.scanner
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.os.Build
+import androidx.annotation.RequiresApi
 import java.io.File
 import java.io.FileOutputStream
 import kotlinx.coroutines.async
@@ -28,6 +31,7 @@ import kotlin.math.sin
 object ImageFilterProcessor {
 
     private const val DEFAULT_MAX_DIMENSION = 2200
+    const val SAFE_ORIGINAL_MAX_DIMENSION = 3600
     const val MAX_PARALLEL_PAGES = 2
 
     /**
@@ -84,56 +88,74 @@ object ImageFilterProcessor {
     ): IntArray {
         require(width > 0 && height > 0) { "Kích thước ảnh phải lớn hơn 0" }
         require(source.size == width * height) { "Kích thước mảng pixel không khớp" }
-        if (width < 3 || height < 3 || amount <= 0f) return source.copyOf()
+        val dst = source.copyOf()
+        applyUnsharpMaskLuminanceInPlace(dst, width, height, amount, threshold)
+        return dst
+    }
 
-        val count = source.size
-        val lum = IntArray(count)
+    /**
+     * Unsharp Mask in-place sử dụng 2 mảng `ByteArray` (2 B/pixel thay vì 12 B/pixel `IntArray`),
+     * tính Gaussian dọc trực tiếp không cấp phát mảng `blur` hay `dst` thứ ba để tránh OOM trên ảnh lớn.
+     */
+    internal fun applyUnsharpMaskLuminanceInPlace(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        amount: Float = 1.4f,
+        threshold: Int = 7
+    ) {
+        if (width < 3 || height < 3 || amount <= 0f) return
+
+        val count = pixels.size
+        val lum = ByteArray(count)
         for (i in 0 until count) {
-            val px = source[i]
+            val px = pixels[i]
             val r = (px ushr 16) and 0xFF
             val g = (px ushr 8) and 0xFF
             val b = px and 0xFF
-            lum[i] = (r * 77 + g * 150 + b * 29) shr 8
+            lum[i] = ((r * 77 + g * 150 + b * 29) shr 8).toByte()
         }
 
-        // Gaussian 3x3 tách chiều [1, 2, 1] / 4 (chạy nhanh O(W*H), không cấp phát thêm ngoài 2 mảng).
-        val horiz = IntArray(count)
+        // Gaussian 3x3 tách chiều [1, 2, 1] / 4 (chỉ dùng thêm 1 mảng horiz ByteArray).
+        val horiz = ByteArray(count)
         for (y in 0 until height) {
             val row = y * width
-            horiz[row] = (lum[row] * 3 + lum[row + 1]) shr 2
+            val l0 = lum[row].toInt() and 0xFF
+            val l1 = lum[row + 1].toInt() and 0xFF
+            horiz[row] = ((l0 * 3 + l1) shr 2).toByte()
             for (x in 1 until width - 1) {
-                horiz[row + x] = (lum[row + x - 1] + (lum[row + x] shl 1) + lum[row + x + 1]) shr 2
+                val left = lum[row + x - 1].toInt() and 0xFF
+                val mid = lum[row + x].toInt() and 0xFF
+                val right = lum[row + x + 1].toInt() and 0xFF
+                horiz[row + x] = ((left + (mid shl 1) + right) shr 2).toByte()
             }
-            horiz[row + width - 1] = (lum[row + width - 2] + lum[row + width - 1] * 3) shr 2
+            val lastPrev = lum[row + width - 2].toInt() and 0xFF
+            val last = lum[row + width - 1].toInt() and 0xFF
+            horiz[row + width - 1] = ((lastPrev + last * 3) shr 2).toByte()
         }
 
-        val blur = IntArray(count)
+        val safeThreshold = threshold.coerceAtLeast(0)
         for (y in 0 until height) {
             val yUp = max(0, y - 1) * width
             val yMid = y * width
             val yDn = min(height - 1, y + 1) * width
             for (x in 0 until width) {
-                blur[yMid + x] = (horiz[yUp + x] + (horiz[yMid + x] shl 1) + horiz[yDn + x]) shr 2
+                val idx = yMid + x
+                val blurVal = ((horiz[yUp + x].toInt() and 0xFF) +
+                    ((horiz[idx].toInt() and 0xFF) shl 1) +
+                    (horiz[yDn + x].toInt() and 0xFF)) shr 2
+                val diff = (lum[idx].toInt() and 0xFF) - blurVal
+                if (abs(diff) >= safeThreshold) {
+                    val px = pixels[idx]
+                    val delta = (diff * amount).roundToInt()
+                    val a = (px ushr 24) and 0xFF
+                    val r = (((px ushr 16) and 0xFF) + delta).coerceIn(0, 255)
+                    val g = (((px ushr 8) and 0xFF) + delta).coerceIn(0, 255)
+                    val b = ((px and 0xFF) + delta).coerceIn(0, 255)
+                    pixels[idx] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
             }
         }
-
-        val safeThreshold = threshold.coerceAtLeast(0)
-        val dst = IntArray(count)
-        for (i in 0 until count) {
-            val px = source[i]
-            val diff = lum[i] - blur[i]
-            if (abs(diff) < safeThreshold) {
-                dst[i] = px
-            } else {
-                val delta = (diff * amount).roundToInt()
-                val a = (px ushr 24) and 0xFF
-                val r = (((px ushr 16) and 0xFF) + delta).coerceIn(0, 255)
-                val g = (((px ushr 8) and 0xFF) + delta).coerceIn(0, 255)
-                val b = ((px and 0xFF) + delta).coerceIn(0, 255)
-                dst[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
-            }
-        }
-        return dst
     }
 
     /**
@@ -319,14 +341,15 @@ object ImageFilterProcessor {
             }
         }
 
-        // Unsharp Mask có ngưỡng chống nhiễu giúp viền chữ sắc gọn trên nền giấy sạch.
-        return applyUnsharpMaskLuminance(
-            source = normalized,
+        // Unsharp Mask in-place có ngưỡng chống nhiễu giúp viền chữ sắc gọn mà không tăng đỉnh RAM.
+        applyUnsharpMaskLuminanceInPlace(
+            pixels = normalized,
             width = width,
             height = height,
             amount = 1.45f,
             threshold = 7
         )
+        return normalized
     }
 
     private fun applyMagicColorPixels(
@@ -420,7 +443,7 @@ object ImageFilterProcessor {
         val invBgW = if (bg.gridW > 1) (bg.gridW - 1).toFloat() / max(1, width - 1) else 0f
         val invBgH = if (bg.gridH > 1) (bg.gridH - 1).toFloat() / max(1, height - 1) else 0f
 
-        val normalizedLum = IntArray(source.size)
+        val normalizedLum = ByteArray(source.size)
         for (y in 0 until height) {
             val gy = y * invBgH
             val rowOffset = y * width
@@ -431,7 +454,7 @@ object ImageFilterProcessor {
                     0.114f * sampleGridBilinear(bg.b, bg.gridW, bg.gridH, gx, gy))
                     .coerceAtLeast(40f)
                 val lum = luminance(source[rowOffset + x])
-                normalizedLum[rowOffset + x] = (lum * 255f / bgLum).roundToInt().coerceIn(0, 255)
+                normalizedLum[rowOffset + x] = (lum * 255f / bgLum).roundToInt().coerceIn(0, 255).toByte()
             }
         }
 
@@ -444,7 +467,7 @@ object ImageFilterProcessor {
             val prevOffset = y * stride
             val currOffset = (y + 1) * stride
             for (x in 0 until width) {
-                rowSum += normalizedLum[srcOffset + x]
+                rowSum += (normalizedLum[srcOffset + x].toInt() and 0xFF)
                 integral[currOffset + x + 1] = integral[prevOffset + x + 1] + rowSum
             }
         }
@@ -466,7 +489,7 @@ object ImageFilterProcessor {
 
                 val p = source[rowOffset + x]
                 val a = (p ushr 24) and 0xFF
-                val lum = normalizedLum[rowOffset + x]
+                val lum = normalizedLum[rowOffset + x].toInt() and 0xFF
 
                 val isBlack = lum < 64 || (lum < 210 && lum * count * 100L < sum * 86L)
                 val value = if (isBlack) 0 else 255
@@ -630,15 +653,70 @@ object ImageFilterProcessor {
 
     // --- Android Bitmap & File helpers ---
 
+    /**
+     * Chọn lũy thừa 2 lớn nhất sao cho kích thước sau subsampling vẫn >= [maxDimension]
+     * (tránh tụt độ phân giải quá tay như ảnh 2800x3800 tụt về 700x950 khi maxDimension=2200).
+     */
+    fun calculateInSampleSize(srcW: Int, srcH: Int, maxDimension: Int): Int {
+        if (srcW <= 0 || srcH <= 0 || maxDimension <= 0) return 1
+        var sampleSize = 1
+        while (max(srcW / (sampleSize * 2), srcH / (sampleSize * 2)) >= maxDimension) {
+            sampleSize *= 2
+        }
+        return sampleSize
+    }
+
+    fun calculateScaledSize(srcW: Int, srcH: Int, maxDimension: Int): ImageSize {
+        if (srcW <= 0 || srcH <= 0 || maxDimension <= 0) {
+            return ImageSize(srcW.coerceAtLeast(1), srcH.coerceAtLeast(1))
+        }
+        val largest = max(srcW, srcH)
+        if (largest <= maxDimension) return ImageSize(srcW, srcH)
+        val ratio = maxDimension.toFloat() / largest.toFloat()
+        return ImageSize(
+            width = (srcW * ratio).roundToInt().coerceAtLeast(1),
+            height = (srcH * ratio).roundToInt().coerceAtLeast(1)
+        )
+    }
+
+    fun calculateRotatedBounds(width: Int, height: Int, angleDegrees: Float): ImageSize {
+        val rad = abs(angleDegrees) * (PI / 180.0)
+        val cosA = abs(cos(rad))
+        val sinA = abs(sin(rad))
+        val newW = (width * cosA + height * sinA).roundToInt().coerceAtLeast(width)
+        val newH = (height * cosA + width * sinA).roundToInt().coerceAtLeast(height)
+        return ImageSize(newW, newH)
+    }
+
+    private fun isHeifFile(file: File): Boolean {
+        val ext = file.extension.lowercase()
+        return ext == "heic" || ext == "heif"
+    }
+
     fun readImageSize(file: File): ImageSize {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, options)
-        val rotation = readExifRotation(file)
-        return if (rotation == 90 || rotation == 270) {
-            ImageSize(options.outHeight.coerceAtLeast(0), options.outWidth.coerceAtLeast(0))
-        } else {
-            ImageSize(options.outWidth.coerceAtLeast(0), options.outHeight.coerceAtLeast(0))
+        if (options.outWidth > 0 && options.outHeight > 0) {
+            val rotation = readExifRotation(file)
+            return if (rotation == 90 || rotation == 270) {
+                ImageSize(options.outHeight.coerceAtLeast(0), options.outWidth.coerceAtLeast(0))
+            } else {
+                ImageSize(options.outWidth.coerceAtLeast(0), options.outHeight.coerceAtLeast(0))
+            }
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isHeifFile(file)) {
+            return runCatching {
+                var size = ImageSize(0, 0)
+                val source = ImageDecoder.createSource(file)
+                val bm = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    size = ImageSize(info.size.width, info.size.height)
+                    decoder.setTargetSize(1, 1)
+                }
+                if (!bm.isRecycled) bm.recycle()
+                size
+            }.getOrDefault(ImageSize(0, 0))
+        }
+        return ImageSize(0, 0)
     }
 
     fun decodeSampledBitmap(file: File, maxDimension: Int = DEFAULT_MAX_DIMENSION): Bitmap {
@@ -646,27 +724,55 @@ object ImageFilterProcessor {
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val srcW = bounds.outWidth
         val srcH = bounds.outHeight
+
+        if ((srcW <= 0 || srcH <= 0) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isHeifFile(file)) {
+            return decodeWithImageDecoder(file, maxDimension)
+        }
         require(srcW > 0 && srcH > 0) { "Không thể đọc kích thước ảnh: ${file.name}" }
 
-        var sampleSize = 1
-        while (max(srcW / sampleSize, srcH / sampleSize) > maxDimension) {
-            sampleSize *= 2
-        }
-
+        val sampleSize = calculateInSampleSize(srcW, srcH, maxDimension)
         val decodeOptions = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
-            ?: error("Không thể giải mã ảnh: ${file.name}")
+        val rawDecoded = BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
+            ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isHeifFile(file)) {
+                return decodeWithImageDecoder(file, maxDimension)
+            } else {
+                error("Không thể giải mã ảnh: ${file.name}")
+            }
 
-        val exifRotation = readExifRotation(file)
-        if (exifRotation == 0) return decoded
+        val oriented = run {
+            val exifRotation = readExifRotation(file)
+            if (exifRotation == 0) {
+                rawDecoded
+            } else {
+                val matrix = Matrix().apply { postRotate(exifRotation.toFloat()) }
+                val rotated = Bitmap.createBitmap(rawDecoded, 0, 0, rawDecoded.width, rawDecoded.height, matrix, true)
+                if (rotated !== rawDecoded) rawDecoded.recycle()
+                rotated
+            }
+        }
 
-        val matrix = Matrix().apply { postRotate(exifRotation.toFloat()) }
-        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-        if (rotated !== decoded) decoded.recycle()
-        return rotated
+        val targetSize = calculateScaledSize(oriented.width, oriented.height, maxDimension)
+        return if (targetSize.width < oriented.width || targetSize.height < oriented.height) {
+            val scaled = Bitmap.createScaledBitmap(oriented, targetSize.width, targetSize.height, true)
+            if (scaled !== oriented) oriented.recycle()
+            scaled
+        } else {
+            oriented
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeWithImageDecoder(file: File, maxDimension: Int): Bitmap {
+        val source = ImageDecoder.createSource(file)
+        return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = true
+            val target = calculateScaledSize(info.size.width, info.size.height, maxDimension)
+            decoder.setTargetSize(target.width, target.height)
+        }
     }
 
     fun applyFilter(bitmap: Bitmap, filter: PageFilter): Bitmap {
@@ -683,31 +789,46 @@ object ImageFilterProcessor {
 
     fun autoDeskewFileIfNeeded(
         file: File,
-        jpegQuality: Int = 92
+        jpegQuality: Int = 92,
+        outputFile: File = file
     ): Float {
         if (!file.exists() || file.length() == 0L) return 0f
-        val srcBitmap = decodeSampledBitmap(file, maxDimension = 1800)
+        val sampleBitmap = runCatching {
+            decodeSampledBitmap(file, maxDimension = 900)
+        }.getOrNull() ?: return 0f
+
+        val angle = try {
+            val sw = sampleBitmap.width
+            val sh = sampleBitmap.height
+            val pixels = IntArray(sw * sh)
+            sampleBitmap.getPixels(pixels, 0, sw, 0, 0, sw, sh)
+            estimateSkewAngleDegrees(pixels, sw, sh)
+        } catch (_: Throwable) {
+            0f
+        } finally {
+            if (!sampleBitmap.isRecycled) sampleBitmap.recycle()
+        }
+        if (angle == 0f) return 0f
+
+        val srcBitmap = decodeSampledBitmap(file, maxDimension = SAFE_ORIGINAL_MAX_DIMENSION)
         var rotatedBitmap: Bitmap? = null
         return try {
             val width = srcBitmap.width
             val height = srcBitmap.height
-            val pixels = IntArray(width * height)
-            srcBitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-            val angle = estimateSkewAngleDegrees(pixels, width, height)
-            if (angle == 0f) return 0f
-
-            val matrix = Matrix().apply { postRotate(angle) }
-            val rotated = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val expanded = calculateRotatedBounds(width, height, angle)
+            val rotated = Bitmap.createBitmap(expanded.width, expanded.height, Bitmap.Config.ARGB_8888)
             val canvas = android.graphics.Canvas(rotated)
             canvas.drawColor(Color.WHITE)
-            val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG)
-            matrix.postTranslate(0f, 0f)
+            val paint = android.graphics.Paint(
+                android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG
+            )
             val pivotMatrix = Matrix().apply {
-                postRotate(angle, width / 2f, height / 2f)
+                postTranslate((expanded.width - width) / 2f, (expanded.height - height) / 2f)
+                postRotate(angle, expanded.width / 2f, expanded.height / 2f)
             }
             canvas.drawBitmap(srcBitmap, pivotMatrix, paint)
             rotatedBitmap = rotated
-            writeBitmapAtomically(rotated, file, jpegQuality)
+            writeBitmapAtomically(rotated, outputFile, jpegQuality)
             angle
         } catch (_: Throwable) {
             0f
@@ -750,9 +871,10 @@ object ImageFilterProcessor {
         sourceFile: File,
         destinationFile: File,
         clockwise: Boolean = true,
-        jpegQuality: Int = 92
+        jpegQuality: Int = 95
     ): ImageSize {
-        val srcBitmap = decodeSampledBitmap(sourceFile)
+        // Giữ nguyên độ phân giải gốc (chỉ giới hạn nếu vượt SAFE_ORIGINAL_MAX_DIMENSION = 3600px).
+        val srcBitmap = decodeSampledBitmap(sourceFile, maxDimension = SAFE_ORIGINAL_MAX_DIMENSION)
         var rotatedBitmap: Bitmap? = null
         return try {
             val matrix = Matrix().apply { postRotate(if (clockwise) 90f else -90f) }
@@ -775,8 +897,8 @@ object ImageFilterProcessor {
     }
 
     fun writeBitmapAtomically(bitmap: Bitmap, destinationFile: File, jpegQuality: Int = 92) {
-        destinationFile.parentFile?.mkdirs()
-        val tempFile = File(destinationFile.parentFile, "${destinationFile.name}.tmp")
+        val parentDir = destinationFile.parentFile?.apply { mkdirs() }
+        val tempFile = File.createTempFile("${destinationFile.name}.", ".tmp", parentDir)
         val isPng = destinationFile.extension.equals("png", ignoreCase = true)
         val format = if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
         val quality = if (isPng) 100 else jpegQuality.coerceIn(50, 100)
@@ -785,33 +907,48 @@ object ImageFilterProcessor {
                 val ok = bitmap.compress(format, quality, out)
                 check(ok) { "Không thể nén ảnh ra file ${destinationFile.name}" }
                 out.flush()
+                runCatching { out.fd.sync() }
             }
-            if (destinationFile.exists()) {
-                destinationFile.delete()
-            }
-            check(tempFile.renameTo(destinationFile)) {
-                "Không thể ghi đè file ${destinationFile.name}"
-            }
-        } catch (e: Throwable) {
-            tempFile.delete()
-            throw e
+            replaceFileAtomically(tempFile, destinationFile)
+        } finally {
+            if (tempFile.exists()) tempFile.delete()
         }
     }
 
     private fun copyAtomically(src: File, dst: File) {
-        dst.parentFile?.mkdirs()
-        val temp = File(dst.parentFile, "${dst.name}.tmp")
+        val parentDir = dst.parentFile?.apply { mkdirs() }
+        val temp = File.createTempFile("${dst.name}.", ".tmp", parentDir)
         try {
             src.inputStream().use { input ->
-                temp.outputStream().use { output ->
+                FileOutputStream(temp).use { output ->
                     input.copyTo(output)
+                    output.flush()
+                    runCatching { output.fd.sync() }
                 }
             }
-            if (dst.exists()) dst.delete()
-            check(temp.renameTo(dst)) { "Không thể lưu file ${dst.name}" }
-        } catch (e: Throwable) {
-            temp.delete()
-            throw e
+            replaceFileAtomically(temp, dst)
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+    }
+
+    /**
+     * Thay thế nguyên tử kiểu POSIX: gọi thẳng `renameTo` không xóa `destinationFile` trước.
+     * Chỉ fallback copy khi `renameTo` trả về `false` (ví dụ trên Windows JVM hoặc khác filesystem).
+     */
+    fun replaceFileAtomically(tempFile: File, destinationFile: File) {
+        destinationFile.parentFile?.mkdirs()
+        if (tempFile.renameTo(destinationFile)) return
+        // Fallback an toàn cho hệ tệp không hỗ trợ overwrite bằng renameTo (Windows JVM / cross-volume).
+        tempFile.inputStream().use { input ->
+            FileOutputStream(destinationFile).use { output ->
+                input.copyTo(output)
+                output.flush()
+                runCatching { output.fd.sync() }
+            }
+        }
+        check(destinationFile.exists() && destinationFile.length() == tempFile.length()) {
+            "Không thể lưu file nguyên tử tại ${destinationFile.absolutePath}"
         }
     }
 

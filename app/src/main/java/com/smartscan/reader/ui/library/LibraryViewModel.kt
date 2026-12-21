@@ -29,21 +29,22 @@ import com.smartscan.reader.ui.common.PostScanSaveCoordinator
 import com.smartscan.reader.ui.common.PostScanSaveDraft
 import com.smartscan.reader.ui.common.PostScanSaveRequest
 import com.smartscan.reader.ui.common.PreparedPdfExport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,13 +69,18 @@ data class LibraryUiState(
     val postScanDraft: PostScanSaveDraft? = null,
     val isSelectionMode: Boolean = false,
     val selectedDocumentIds: List<String> = emptyList(),
-    val settings: AppSettings = AppSettings()
+    val settings: AppSettings = AppSettings(),
+    private val selectableDocumentsById: Map<String, DocumentEntity> = emptyMap()
 ) {
     val selectedCount: Int get() = selectedDocumentIds.size
     val selectedDocuments: List<DocumentEntity>
         get() {
             if (selectedDocumentIds.isEmpty()) return emptyList()
-            val byId = documents.associateBy { it.id }
+            val byId = if (selectableDocumentsById.isNotEmpty()) {
+                selectableDocumentsById
+            } else {
+                documents.associateBy { it.id }
+            }
             return selectedDocumentIds.mapNotNull { byId[it] }
         }
 }
@@ -118,8 +124,8 @@ class LibraryViewModel(
     private val selectedDocIds = MutableStateFlow<List<String>>(emptyList())
     private val settingsState = settingsDataStore?.settingsFlow ?: MutableStateFlow(AppSettings())
 
-    private val _events = MutableSharedFlow<LibraryEvent>()
-    val events: SharedFlow<LibraryEvent> = _events.asSharedFlow()
+    private val _events = Channel<LibraryEvent>(Channel.BUFFERED)
+    val events: Flow<LibraryEvent> = _events.receiveAsFlow()
 
     private val activeOcrFlow: StateFlow<Map<String, OcrProgress>> =
         ocrRepository?.activeDocumentOcr ?: MutableStateFlow(emptyMap())
@@ -137,9 +143,13 @@ class LibraryViewModel(
         } else {
             flow {
                 emit(ContentSearchState(isSearching = true))
-                val hits = runCatching {
+                val hits = try {
                     repo.searchContent(rawQuery = trimmedQuery, selectedFolder = folder)
-                }.getOrDefault(emptyList())
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    emptyList()
+                }
                 emit(ContentSearchState(hits = hits, isSearching = false))
             }
         }
@@ -171,7 +181,8 @@ class LibraryViewModel(
             searchQuery = query,
             selectedFolder = folder,
             isGridView = grid,
-            isLoading = false
+            isLoading = false,
+            selectableDocumentsById = docs.associateBy { it.id }
         )
     }
 
@@ -209,15 +220,17 @@ class LibraryViewModel(
         activeOcrFlow,
         extraUiFlow
     ) { base, contentSearch, activeOcr, extra ->
-        val validIds = base.documents.map { it.id }.toSet()
+        val hitIds = if (base.searchQuery.isBlank()) emptySet() else contentSearch.hits.map { it.documentId }.toSet()
+        val validIds = base.documents.map { it.id }.toSet() + hitIds
         val sanitizedIds = extra.selection.ids.filter { it in validIds }
+        val hasSelectable = base.documents.isNotEmpty() || hitIds.isNotEmpty()
         base.copy(
             contentHits = if (base.searchQuery.isBlank()) emptyList() else contentSearch.hits,
             isSearchingContent = if (base.searchQuery.isBlank()) false else contentSearch.isSearching,
             activeDocumentOcr = activeOcr,
             busyMessage = extra.busy,
             postScanDraft = extra.draft,
-            isSelectionMode = extra.selection.active && base.documents.isNotEmpty(),
+            isSelectionMode = extra.selection.active && hasSelectable,
             selectedDocumentIds = sanitizedIds,
             settings = extra.settings
         )
@@ -371,12 +384,12 @@ class LibraryViewModel(
                         "Đã lưu \"${finalDoc.title}\" (${finalDoc.pageCount} trang)"
                     }
                     val savedMsg = if (startedAutoOcr) "$baseMsg • Đang OCR nền..." else baseMsg
-                    _events.emit(LibraryEvent.ShowMessage(savedMsg))
-                    _events.emit(LibraryEvent.OpenDocument(finalDoc.id, autoTitled = usedSmartTitle))
+                    _events.send(LibraryEvent.ShowMessage(savedMsg))
+                    _events.send(LibraryEvent.OpenDocument(finalDoc.id, autoTitled = usedSmartTitle))
                 }
             }.onFailure { err ->
                 busyMessage.value = null
-                _events.emit(LibraryEvent.ShowMessage("Lỗi khi lưu bản quét: ${err.message ?: "Không rõ"}"))
+                _events.send(LibraryEvent.ShowMessage("Lỗi khi lưu bản quét: ${err.message ?: "Không rõ"}"))
             }
         }
     }
@@ -403,12 +416,12 @@ class LibraryViewModel(
             }
             busyMessage.value = null
             result.onSuccess { doc ->
-                _events.emit(
+                _events.send(
                     LibraryEvent.ShowMessage("Đã tạo tài liệu mẫu \"${doc.title}\" (${doc.pageCount} trang)")
                 )
-                _events.emit(LibraryEvent.OpenDocument(doc.id))
+                _events.send(LibraryEvent.OpenDocument(doc.id))
             }.onFailure { err ->
-                _events.emit(
+                _events.send(
                     LibraryEvent.ShowMessage("Không thể tạo tài liệu mẫu: ${err.message ?: "Không rõ"}")
                 )
             }
@@ -454,17 +467,21 @@ class LibraryViewModel(
                         } else {
                             "Đã nhập \"${doc.title}\" (${doc.pageCount} trang)"
                         }
-                        _events.emit(LibraryEvent.ShowMessage(message))
-                        _events.emit(LibraryEvent.OpenDocument(doc.id))
+                        _events.send(LibraryEvent.ShowMessage(message))
+                        _events.send(LibraryEvent.OpenDocument(doc.id))
                     }
                 }.onFailure { err ->
-                    repository.documentDirectory(docId).deleteRecursively()
-                    _events.emit(LibraryEvent.ShowMessage("Lỗi lưu PDF: ${err.message ?: "Không rõ"}"))
+                    withContext(Dispatchers.IO) { repository.documentDirectory(docId).deleteRecursively() }
+                    _events.send(LibraryEvent.ShowMessage("Lỗi lưu PDF: ${err.message ?: "Không rõ"}"))
                 }
+            } catch (ce: CancellationException) {
+                busyMessage.value = null
+                withContext(Dispatchers.IO) { repository.documentDirectory(docId).deleteRecursively() }
+                throw ce
             } catch (e: Throwable) {
                 busyMessage.value = null
-                repository.documentDirectory(docId).deleteRecursively()
-                _events.emit(LibraryEvent.ShowMessage("Không thể nhập PDF: ${e.message ?: "Không rõ"}"))
+                withContext(Dispatchers.IO) { repository.documentDirectory(docId).deleteRecursively() }
+                _events.send(LibraryEvent.ShowMessage("Không thể nhập PDF: ${e.message ?: "Không rõ"}"))
             }
         }
     }
@@ -472,8 +489,8 @@ class LibraryViewModel(
     fun renameDocument(documentId: String, newTitle: String) {
         viewModelScope.launch {
             repository.renameDocument(documentId, newTitle)
-                .onSuccess { _events.emit(LibraryEvent.ShowMessage("Đã đổi tên tài liệu")) }
-                .onFailure { _events.emit(LibraryEvent.ShowMessage(it.message ?: "Không thể đổi tên")) }
+                .onSuccess { _events.send(LibraryEvent.ShowMessage("Đã đổi tên tài liệu")) }
+                .onFailure { _events.send(LibraryEvent.ShowMessage(it.message ?: "Không thể đổi tên")) }
         }
     }
 
@@ -482,9 +499,9 @@ class LibraryViewModel(
             repository.moveDocumentToFolder(documentId, folderName)
                 .onSuccess {
                     val label = folderName.ifBlank { "Chung" }
-                    _events.emit(LibraryEvent.ShowMessage("Đã chuyển vào thư mục \"$label\""))
+                    _events.send(LibraryEvent.ShowMessage("Đã chuyển vào thư mục \"$label\""))
                 }
-                .onFailure { _events.emit(LibraryEvent.ShowMessage(it.message ?: "Không thể chuyển thư mục")) }
+                .onFailure { _events.send(LibraryEvent.ShowMessage(it.message ?: "Không thể chuyển thư mục")) }
         }
     }
 
@@ -492,8 +509,8 @@ class LibraryViewModel(
         viewModelScope.launch {
             ocrRepository?.cancelBackgroundOcr(documentId)
             repository.deleteDocument(documentId)
-                .onSuccess { _events.emit(LibraryEvent.ShowMessage("Đã xóa tài liệu")) }
-                .onFailure { _events.emit(LibraryEvent.ShowMessage(it.message ?: "Không thể xóa tài liệu")) }
+                .onSuccess { _events.send(LibraryEvent.ShowMessage("Đã xóa tài liệu")) }
+                .onFailure { _events.send(LibraryEvent.ShowMessage(it.message ?: "Không thể xóa tài liệu")) }
         }
     }
 
@@ -542,7 +559,7 @@ class LibraryViewModel(
             busyMessage.value = null
             clearSelection()
             val label = folderName.ifBlank { "Chung" }
-            _events.emit(LibraryEvent.ShowMessage("Đã chuyển $moved/${ids.size} tài liệu vào thư mục \"$label\""))
+            _events.send(LibraryEvent.ShowMessage("Đã chuyển $moved/${ids.size} tài liệu vào thư mục \"$label\""))
         }
     }
 
@@ -558,7 +575,7 @@ class LibraryViewModel(
             }
             busyMessage.value = null
             clearSelection()
-            _events.emit(LibraryEvent.ShowMessage("Đã xóa $deleted/${ids.size} tài liệu"))
+            _events.send(LibraryEvent.ShowMessage("Đã xóa $deleted/${ids.size} tài liệu"))
         }
     }
 
@@ -590,14 +607,14 @@ class LibraryViewModel(
                     false
                 }
                 val suffix = if (startedAutoOcr) " • Đang OCR nền..." else ""
-                _events.emit(
+                _events.send(
                     LibraryEvent.ShowMessage(
                         "Đã gộp thành \"${merged.title}\" (${merged.pageCount} trang)$suffix"
                     )
                 )
-                _events.emit(LibraryEvent.OpenDocument(merged.id))
+                _events.send(LibraryEvent.OpenDocument(merged.id))
             }.onFailure { err ->
-                _events.emit(LibraryEvent.ShowMessage(err.message ?: "Không thể gộp các tài liệu đã chọn."))
+                _events.send(LibraryEvent.ShowMessage(err.message ?: "Không thể gộp các tài liệu đã chọn."))
             }
         }
     }
@@ -633,7 +650,7 @@ class LibraryViewModel(
                     "Đã xếp hàng $queued/${selectedDocs.size} tài liệu lên ${provider.displayName} (lỗi: $firstError)"
                 else -> firstError ?: "Không thể đẩy tài liệu lên ${provider.displayName}."
             }
-            _events.emit(LibraryEvent.ShowMessage(message))
+            _events.send(LibraryEvent.ShowMessage(message))
         }
     }
     // endregion
@@ -641,9 +658,7 @@ class LibraryViewModel(
     fun dismissPostScanDraftAndOpen() {
         val draft = postScanDraft.value ?: return
         postScanDraft.value = null
-        viewModelScope.launch {
-            _events.emit(LibraryEvent.OpenDocument(draft.document.id, autoTitled = draft.autoTitled))
-        }
+        _events.trySend(LibraryEvent.OpenDocument(draft.document.id, autoTitled = draft.autoTitled))
     }
 
     fun confirmPostScanSave(request: PostScanSaveRequest) {
@@ -659,18 +674,18 @@ class LibraryViewModel(
             }
             busyMessage.value = null
             result.onSuccess { outcome ->
-                _events.emit(LibraryEvent.ShowMessage(outcome.message))
+                _events.send(LibraryEvent.ShowMessage(outcome.message))
                 when {
                     outcome.pendingSafCreate != null ->
-                        _events.emit(LibraryEvent.LaunchSafCreateDocument(outcome.pendingSafCreate, outcome.document.id))
+                        _events.send(LibraryEvent.LaunchSafCreateDocument(outcome.pendingSafCreate, outcome.document.id))
                     outcome.pendingShare != null ->
-                        _events.emit(LibraryEvent.SharePreparedPdf(outcome.pendingShare, outcome.document.title, outcome.document.id))
+                        _events.send(LibraryEvent.SharePreparedPdf(outcome.pendingShare, outcome.document.title, outcome.document.id))
                     outcome.shouldOpenViewer ->
-                        _events.emit(LibraryEvent.OpenDocument(outcome.document.id, autoTitled = request.autoTitled))
+                        _events.send(LibraryEvent.OpenDocument(outcome.document.id, autoTitled = request.autoTitled))
                 }
             }.onFailure { err ->
-                _events.emit(LibraryEvent.ShowMessage(err.message ?: "Không thể hoàn tất lưu tài liệu."))
-                _events.emit(LibraryEvent.OpenDocument(request.document.id, autoTitled = request.autoTitled))
+                _events.send(LibraryEvent.ShowMessage(err.message ?: "Không thể hoàn tất lưu tài liệu."))
+                _events.send(LibraryEvent.OpenDocument(request.document.id, autoTitled = request.autoTitled))
             }
         }
     }
@@ -682,10 +697,10 @@ class LibraryViewModel(
             connector.takePersistableTreePermission(treeUri)
                 .onSuccess { label ->
                     ds.setSafDefaultFolder(treeUri.toString(), label)
-                    _events.emit(LibraryEvent.ShowMessage("Đã đặt thư mục lưu mặc định: \"$label\""))
+                    _events.send(LibraryEvent.ShowMessage("Đã đặt thư mục lưu mặc định: \"$label\""))
                 }
                 .onFailure { err ->
-                    _events.emit(LibraryEvent.ShowMessage(err.message ?: "Không thể lưu quyền thư mục."))
+                    _events.send(LibraryEvent.ShowMessage(err.message ?: "Không thể lưu quyền thư mục."))
                 }
         }
     }
@@ -695,15 +710,15 @@ class LibraryViewModel(
         viewModelScope.launch {
             busyMessage.value = "Đang lưu PDF ra thư mục đã chọn..."
             val res = connector.writeFileToDocumentUri(targetUri, prepared.file)
-            if (prepared.isTemporary) runCatching { prepared.file.delete() }
+            if (prepared.isTemporary) withContext(Dispatchers.IO) { runCatching { prepared.file.delete() } }
             busyMessage.value = null
             res.onSuccess {
-                _events.emit(LibraryEvent.ShowMessage("Đã lưu \"${prepared.suggestedFileName}\" thành công"))
+                _events.send(LibraryEvent.ShowMessage("Đã lưu \"${prepared.suggestedFileName}\" thành công"))
                 if (openDocumentId != null) {
-                    _events.emit(LibraryEvent.OpenDocument(openDocumentId))
+                    _events.send(LibraryEvent.OpenDocument(openDocumentId))
                 }
             }.onFailure { err ->
-                _events.emit(LibraryEvent.ShowMessage(err.message ?: "Không thể ghi tệp PDF."))
+                _events.send(LibraryEvent.ShowMessage(err.message ?: "Không thể ghi tệp PDF."))
             }
         }
     }
@@ -712,14 +727,12 @@ class LibraryViewModel(
         val manager = cloudUploadManager ?: return
         viewModelScope.launch {
             manager.retryDocument(documentId)
-            _events.emit(LibraryEvent.ShowMessage("Đang thử tải lại tài liệu lên Cloud..."))
+            _events.send(LibraryEvent.ShowMessage("Đang thử tải lại tài liệu lên Cloud..."))
         }
     }
 
     fun notifyMessage(message: String) {
-        viewModelScope.launch {
-            _events.emit(LibraryEvent.ShowMessage(message))
-        }
+        _events.trySend(LibraryEvent.ShowMessage(message))
     }
 
     companion object {

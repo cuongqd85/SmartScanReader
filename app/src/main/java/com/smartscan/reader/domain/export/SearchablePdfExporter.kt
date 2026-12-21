@@ -256,6 +256,7 @@ class AndroidSearchablePdfBackend(
             FileOutputStream(outputTempFile).use { out ->
                 pdfDocument.writeTo(out)
                 out.flush()
+                runCatching { out.fd.sync() }
             }
         } finally {
             pdfDocument.close()
@@ -291,7 +292,7 @@ class SearchablePdfExporter(
             extension = ExportFormat.SEARCHABLE_PDF.extension
         )
         val outputFile = File(outputDir, fileName)
-        val tempFile = File(outputDir, "$fileName.tmp")
+        val tempFile = File.createTempFile("$fileName.", ".tmp", outputDir)
 
         try {
             val written = backend.writeSearchablePdf(pages, tempFile, qualityPreset.maxBitmapDimension)
@@ -301,16 +302,10 @@ class SearchablePdfExporter(
             check(tempFile.exists() && tempFile.length() > 0L) {
                 "Không tạo được file Searchable PDF tạm."
             }
-            if (outputFile.exists()) {
-                outputFile.delete()
-            }
-            check(tempFile.renameTo(outputFile)) {
-                "Không thể lưu file Searchable PDF tại ${outputFile.absolutePath}"
-            }
+            ImageFilterProcessor.replaceFileAtomically(tempFile, outputFile)
             outputFile
-        } catch (e: Throwable) {
-            tempFile.delete()
-            throw e
+        } finally {
+            if (tempFile.exists()) tempFile.delete()
         }
     }
 }
