@@ -39,17 +39,26 @@ import com.smartscan.reader.data.local.entity.VocabEntity
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.VocabRepository
+import com.smartscan.reader.domain.ai.AiProviderConfig
+import com.smartscan.reader.domain.ai.AiProviderType
 import com.smartscan.reader.domain.backup.BackupRestoreManager
+import com.smartscan.reader.domain.branding.AppIconOption
+import com.smartscan.reader.domain.cloud.CloudAccountConfig
+import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.export.BilingualPdfExporter
 import com.smartscan.reader.domain.export.PlainTextExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.export.VocabCsvExporter
+import com.smartscan.reader.domain.ocr.DocumentLanguage
+import com.smartscan.reader.domain.ocr.DocumentLanguageDetector
 import com.smartscan.reader.domain.ocr.MlKitOcrEngine
 import com.smartscan.reader.domain.ocr.OcrPageResult
 import com.smartscan.reader.domain.ocr.OcrRunner
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
+import com.smartscan.reader.domain.scanner.ImageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfImportHelper
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.tts.EnglishTtsManager
 import com.smartscan.reader.domain.update.AppUpdateChecker
@@ -209,16 +218,16 @@ class SmartScanE2EInstrumentedTest {
                 folderName = bundle.folderName
             ).getOrThrow()
 
-            // v1.1.0: Smart Title Generator phát hiện đúng tiêu đề/header trên nửa trên trang 1 + ngày tháng (dd-MM-yyyy)
+            // v1.5.0+: Smart Title Generator chuẩn hóa dạng YYMMDD_<Trich yeu dung khoang trang>
             val smartTitle = SmartTitleGenerator(ocrEngine = mlKitEngine)
                 .generateTitleFromImage(File(doc.coverImagePath), timestampMillis = 1_766_275_200_000L)
-            val dateSuffixRegex = Regex("""\(\d{2}-\d{2}-\d{4}\)$""")
+            val yyMmDdPrefixRegex = Regex("""^\d{6}_.+""")
             assertTrue(
-                "SmartTitleGenerator should detect heading from page 1: ${smartTitle.title}",
+                "SmartTitleGenerator v2 should detect heading with YYMMDD prefix: ${smartTitle.title}",
                 smartTitle.usedDetectedHeading &&
-                    (smartTitle.title.contains("SMART READING GUIDE", ignoreCase = true) ||
+                    (smartTitle.title.contains("Smart Reading Guide", ignoreCase = true) ||
                         smartTitle.title.contains("Daily Reading", ignoreCase = true)) &&
-                    dateSuffixRegex.containsMatchIn(smartTitle.title)
+                    yyMmDdPrefixRegex.containsMatchIn(smartTitle.title)
             )
 
             val summary = ocrRepo.runOcrForDocument(doc.id, modeOverride = OcrMode.MLKIT_OFFLINE).getOrThrow()
@@ -491,6 +500,129 @@ class SmartScanE2EInstrumentedTest {
         }
     }
 
+    @Test
+    fun v140ToV170_sharpText_quality_replacePage_mergeDocuments_presets_language_backupV2() = runBlocking {
+        val tempRoot = newTempDir("e2e_v170")
+        val db = inMemoryDb()
+        try {
+            val repo = DocumentRepository(
+                documentDao = db.documentDao(),
+                documentsRootDir = File(tempRoot, "documents")
+            )
+            val bundle = SampleDocumentGenerator().generateSampleEnglishDocument()
+            val docA = repo.saveScannedDocument(
+                title = "261221_Sample Doc A",
+                pageStreamProviders = bundle.pages.map { page -> { ByteArrayInputStream(page.jpegBytes) } },
+                folderName = "Học tập",
+                initialFilter = PageFilter.SHARP_TEXT,
+                autoDeskew = true,
+                qualityPreset = PdfQualityPreset.STANDARD
+            ).getOrThrow()
+
+            val pagesA = repo.getPages(docA.id)
+            assertEquals(2, pagesA.size)
+            assertEquals(PageFilter.SHARP_TEXT.name, pagesA[0].filterType)
+            assertTrue("Quality score should be analyzed", pagesA[0].qualityScore in 0..100)
+            val directQuality = ImageQualityAnalyzer.analyzeFile(File(pagesA[0].imagePath))
+            assertNotNull(directQuality)
+            assertTrue(directQuality!!.score in 0..100)
+
+            // Test replacePage + PdfQualityPreset COMPACT vs HIGH
+            val replaced = repo.replacePage(
+                documentId = docA.id,
+                pageId = pagesA[0].id,
+                newImageStreamProvider = { ByteArrayInputStream(bundle.pages[1].jpegBytes) },
+                filterOverride = PageFilter.SHARP_TEXT
+            ).getOrThrow()
+            assertEquals(PageFilter.SHARP_TEXT.name, replaced.filterType)
+            assertTrue(File(replaced.imagePath).exists())
+
+            val compactPdf = File(tempRoot, "compact.pdf")
+            val highPdf = File(tempRoot, "high.pdf")
+            repo.exportCompressedPdf(docA.id, compactPdf, PdfQualityPreset.COMPACT).getOrThrow()
+            repo.exportCompressedPdf(docA.id, highPdf, PdfQualityPreset.HIGH).getOrThrow()
+            assertEquals(2, countPdfPages(compactPdf))
+            assertEquals(2, countPdfPages(highPdf))
+            assertTrue("Compact PDF should exist", compactPdf.length() > 0L)
+
+            // Test mergeDocuments (v1.7.0): gộp docA (2 trang) + docB (1 trang) -> 3 trang, giữ nguyên bản gốc
+            val docB = repo.saveScannedDocument(
+                title = "261221_Sample Doc B",
+                pageStreamProviders = listOf { ByteArrayInputStream(bundle.pages[0].jpegBytes) },
+                folderName = "Công việc",
+                initialFilter = PageFilter.ORIGINAL
+            ).getOrThrow()
+
+            val merged = repo.mergeDocuments(
+                documentIds = listOf(docA.id, docB.id),
+                newTitle = "261221_Gop 2 tai lieu",
+                folderName = "Tổng hợp",
+                qualityPreset = PdfQualityPreset.STANDARD
+            ).getOrThrow()
+            assertEquals(3, merged.pageCount)
+            assertEquals("Tổng hợp", merged.folderName)
+            assertEquals(3, countPdfPages(File(merged.pdfPath)))
+            assertEquals(2, repo.getDocumentById(docA.id)?.pageCount)
+            assertEquals(1, repo.getDocumentById(docB.id)?.pageCount)
+
+            // Test DocumentLanguageDetector (v1.7.0)
+            assertEquals(
+                DocumentLanguage.VI,
+                DocumentLanguageDetector.detect("QUYẾT ĐỊNH Về việc phê duyệt dự án nâng cấp hạ tầng kỹ thuật năm 2026.")
+            )
+            assertEquals(
+                DocumentLanguage.EN,
+                DocumentLanguageDetector.detect("Consistent daily reading builds vocabulary naturally and strengthens comprehension.")
+            )
+
+            // Test BackupRestoreManager Schema v2 (v1.7.0) + metadata author Nguyen Hoang Cuong
+            val exporter = BackupRestoreManager(
+                vocabDao = db.vocabDao(),
+                translationDao = db.translationDao(),
+                settingsProvider = {
+                    AppSettings(
+                        appIconOption = AppIconOption.EMERALD_CHAMPAGNE,
+                        autoEnhanceTextOnImport = true,
+                        namingStripAccents = true,
+                        pdfQualityPreset = PdfQualityPreset.COMPACT,
+                        aiProviders = listOf(
+                            AiProviderConfig(
+                                id = "p-or",
+                                type = AiProviderType.OPENROUTER,
+                                displayName = "OpenRouter",
+                                baseUrl = AiProviderType.OPENROUTER.defaultBaseUrl,
+                                encryptedApiKey = "sk-or-secret-test",
+                                selectedModel = "google/gemini-2.5-flash"
+                            )
+                        ),
+                        cloudAccounts = listOf(
+                            CloudAccountConfig(
+                                provider = CloudProviderType.GOOGLE_DRIVE,
+                                encryptedAccessToken = "oauth-secret-test",
+                                defaultFolderName = "SmartScan Cloud",
+                                enabled = true
+                            )
+                        )
+                    )
+                },
+                settingsApplier = { _, _ -> false }
+            )
+            val zipOut = ByteArrayOutputStream()
+            val summary = exporter.exportToStream(zipOut, includeApiKey = false).getOrThrow()
+            assertEquals(2, summary.schemaVersion)
+            assertEquals("Nguyen Hoang Cuong", summary.author)
+            assertFalse(summary.includesApiKey)
+            val rawZip = zipOut.toByteArray()
+            val restored = exporter.restoreFromStream(ByteArrayInputStream(rawZip)).getOrThrow()
+            assertEquals(2, restored.sourceSchemaVersion)
+            assertEquals("Nguyen Hoang Cuong", restored.author)
+            assertFalse(restored.apiKeyRestored)
+        } finally {
+            db.close()
+            tempRoot.deleteRecursively()
+        }
+    }
+
     @OptIn(ExperimentalTestApi::class)
     @Test
     fun uiFlow_v130_ocr_sepia_readAlong_fullTextSearch_reorder_vocab_settings() {
@@ -529,10 +661,11 @@ class SmartScanE2EInstrumentedTest {
         composeRule.waitUntilAtLeastOneExists(hasText("OCR toàn bộ (2 trang)"), timeoutMillis = 10_000)
         composeRule.onNodeWithText("OCR toàn bộ (2 trang)").performClick()
 
-        // Đợi OCR hoàn tất cả 2 trang và hiển thị kết quả ML Kit Offline
+        // Đợi OCR hoàn tất cả 2 trang và hiển thị kết quả ML Kit Offline (kèm ngôn ngữ EN) + nút Tóm tắt v1.7.0
         composeRule.waitUntilAtLeastOneExists(hasText("ML Kit Offline", substring = true), timeoutMillis = 40_000)
         composeRule.waitUntilDoesNotExist(hasText("Đang nhận dạng chữ", substring = true), timeoutMillis = 45_000)
         composeRule.onNodeWithText("Copy trang").assertExists()
+        composeRule.onNodeWithText("Tóm tắt").assertExists()
 
         // Kiểm tra nút chuyển trang hoạt động ngay trong ReaderPane (không cần quay về PDF)
         composeRule.onNodeWithContentDescription("Trang sau").performClick()
@@ -586,10 +719,17 @@ class SmartScanE2EInstrumentedTest {
         composeRule.onNodeWithText("File văn bản (.txt)").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Đóng").performClick()
 
-        // Quay lại Thư viện -> xóa từ khóa tìm kiếm -> kiểm tra Sổ tay Từ vựng & Cài đặt
+        // Quay lại Thư viện -> xóa từ khóa tìm kiếm -> kiểm tra chế độ Chọn nhiều (v1.7.0)
         composeRule.onNodeWithContentDescription("Quay lại").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
         composeRule.onNodeWithContentDescription("Xóa tìm kiếm").performClick()
+
+        composeRule.waitUntilAtLeastOneExists(hasText("tài liệu", substring = true), timeoutMillis = 10_000)
+        composeRule.onNodeWithContentDescription("Chọn nhiều").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Đã chọn 0"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Gộp PDF").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Thoát chọn nhiều").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 5_000)
 
         composeRule.onNodeWithText("Từ vựng").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Sổ tay từ vựng"), timeoutMillis = 10_000)
@@ -600,7 +740,9 @@ class SmartScanE2EInstrumentedTest {
         composeRule.onNodeWithText("Giấy vàng Sepia").assertIsDisplayed()
         composeRule.onNodeWithText("Dịch Offline Anh – Việt (ML Kit)").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Sao lưu & Khôi phục").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Định dạng: Schema v2 • Nguyen Hoang Cuong").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Cập nhật ứng dụng").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Designed & Crafted by Nguyen Hoang Cuong").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithText("v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             .onFirst()
             .performScrollTo()
