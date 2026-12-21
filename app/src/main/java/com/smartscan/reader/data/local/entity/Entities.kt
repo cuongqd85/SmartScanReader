@@ -21,6 +21,18 @@ object OcrSource {
     const val NONE = "NONE"
     const val MLKIT = "MLKIT"
     const val GEMINI = "GEMINI"
+
+    fun displayLabel(source: String): String {
+        return when {
+            source == GEMINI -> "Gemini AI Pro"
+            source == MLKIT -> "ML Kit Offline"
+            source.startsWith("AI_") -> {
+                val raw = source.removePrefix("AI_").lowercase().replaceFirstChar { it.uppercase() }
+                "$raw Vision AI"
+            }
+            else -> "OCR"
+        }
+    }
 }
 
 object CloudSyncStatus {

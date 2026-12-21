@@ -10,6 +10,10 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.smartscan.reader.domain.ai.AiProviderConfig
+import com.smartscan.reader.domain.ai.AiProviderType
+import com.smartscan.reader.domain.ai.AiTaskRouting
+import com.smartscan.reader.domain.ai.AiTaskType
 import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.tts.TtsAccent
@@ -18,6 +22,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.IOException
 
 private val Context.smartScanDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -79,6 +85,8 @@ enum class ReaderTheme(
 data class AppSettings(
     val geminiApiKey: String = "",
     val geminiModel: String = SettingsDataStore.DEFAULT_GEMINI_MODEL,
+    val aiProviders: List<AiProviderConfig> = emptyList(),
+    val aiTaskRouting: AiTaskRouting = AiTaskRouting(),
     val defaultOcrMode: OcrMode = OcrMode.MLKIT_OFFLINE,
     val defaultPageFilter: PageFilter = PageFilter.ORIGINAL,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -93,27 +101,104 @@ data class AppSettings(
     val aiVoiceEndpoint: String = "",
     val readerFontSizeSp: Float = SettingsDataStore.DEFAULT_READER_FONT_SIZE_SP,
     val autoNameAfterScan: Boolean = true,
+    val namingStripAccents: Boolean = true,
+    val namingPreferDocumentDate: Boolean = true,
+    val namingUseAiWhenAvailable: Boolean = true,
     val autoOcrAfterImport: Boolean = true,
     val autoCheckUpdates: Boolean = true,
     val lastUpdateCheckMs: Long = 0L,
     val skippedUpdateVersion: String = ""
 ) {
-    val hasGeminiApiKey: Boolean get() = geminiApiKey.isNotBlank()
+    val hasGeminiApiKey: Boolean
+        get() = geminiApiKey.isNotBlank() ||
+            aiProviders.any { it.enabled && it.type == AiProviderType.GEMINI && it.encryptedApiKey.isNotBlank() }
+
+    val hasAnyAiProvider: Boolean
+        get() = geminiApiKey.isNotBlank() ||
+            aiProviders.any { it.enabled && it.hasCredentialOrLocal }
+
+    val hasAnyVisionAiProvider: Boolean
+        get() = geminiApiKey.isNotBlank() ||
+            aiProviders.any { it.enabled && it.type.supportsTask(AiTaskType.VISION_OCR) && it.hasCredentialOrLocal }
+
+    val hasAnyTextAiProvider: Boolean
+        get() = geminiApiKey.isNotBlank() ||
+            aiProviders.any { it.enabled && it.type.supportsTask(AiTaskType.TEXT_TRANSLATE_NAME) && it.hasCredentialOrLocal }
+
+    val hasAnyAudioAiProvider: Boolean
+        get() = geminiApiKey.isNotBlank() ||
+            aiVoiceEndpoint.isNotBlank() ||
+            aiProviders.any { it.enabled && it.type.supportsTask(AiTaskType.AUDIO_TTS) && it.hasCredentialOrLocal }
+
+    fun effectiveProviderConfigs(): List<AiProviderConfig> {
+        if (aiProviders.isNotEmpty()) return aiProviders
+        if (geminiApiKey.isBlank()) return emptyList()
+        return listOf(
+            AiProviderConfig(
+                id = LEGACY_GEMINI_PROVIDER_ID,
+                type = AiProviderType.GEMINI,
+                displayName = AiProviderType.GEMINI.displayName,
+                baseUrl = AiProviderType.GEMINI.defaultBaseUrl,
+                encryptedApiKey = geminiApiKey,
+                selectedModel = geminiModel,
+                audioModel = aiVoiceModel,
+                enabled = true,
+                priority = 0
+            )
+        )
+    }
+
+    companion object {
+        const val LEGACY_GEMINI_PROVIDER_ID = "legacy-gemini"
+    }
 }
 
 class SettingsDataStore(
-    private val dataStore: DataStore<Preferences>
+    private val dataStore: DataStore<Preferences>,
+    val secretCipher: SecretCipher = PassThroughSecretCipher
 ) {
-    constructor(context: Context) : this(context.applicationContext.smartScanDataStore)
+    constructor(context: Context) : this(
+        dataStore = context.applicationContext.smartScanDataStore,
+        secretCipher = AndroidKeystoreSecretCipher.createOrFallback()
+    )
+
+    private val settingsJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    @Volatile
+    private var legacyMigrationCompleted = false
 
     val settingsFlow: Flow<AppSettings> = dataStore.data
         .catch { err ->
             if (err is IOException) emit(emptyPreferences()) else throw err
         }
         .map { prefs ->
+            val rawGeminiKey = prefs[KEY_GEMINI_API_KEY].orEmpty().trim()
+            val decryptedGeminiKey = secretCipher.decrypt(rawGeminiKey)
+            val providersRaw = prefs[KEY_AI_PROVIDERS].orEmpty()
+            val parsedProviders = if (providersRaw.isNotBlank()) {
+                runCatching {
+                    settingsJson.decodeFromString<List<AiProviderConfig>>(providersRaw)
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val routingRaw = prefs[KEY_AI_TASK_ROUTING].orEmpty()
+            val parsedRouting = if (routingRaw.isNotBlank()) {
+                runCatching {
+                    settingsJson.decodeFromString<AiTaskRouting>(routingRaw)
+                }.getOrDefault(AiTaskRouting())
+            } else {
+                AiTaskRouting()
+            }
+
             AppSettings(
-                geminiApiKey = prefs[KEY_GEMINI_API_KEY].orEmpty().trim(),
+                geminiApiKey = decryptedGeminiKey,
                 geminiModel = sanitizeModelName(prefs[KEY_GEMINI_MODEL]),
+                aiProviders = parsedProviders,
+                aiTaskRouting = parsedRouting,
                 defaultOcrMode = OcrMode.fromName(prefs[KEY_DEFAULT_OCR_MODE]),
                 defaultPageFilter = PageFilter.fromName(prefs[KEY_DEFAULT_PAGE_FILTER]),
                 themeMode = ThemeMode.fromName(prefs[KEY_THEME_MODE]),
@@ -130,6 +215,9 @@ class SettingsDataStore(
                 readerFontSizeSp = (prefs[KEY_READER_FONT_SIZE_SP] ?: DEFAULT_READER_FONT_SIZE_SP)
                     .coerceIn(MIN_READER_FONT_SIZE_SP, MAX_READER_FONT_SIZE_SP),
                 autoNameAfterScan = prefs[KEY_AUTO_NAME_AFTER_SCAN] ?: true,
+                namingStripAccents = prefs[KEY_NAMING_STRIP_ACCENTS] ?: true,
+                namingPreferDocumentDate = prefs[KEY_NAMING_PREFER_DOC_DATE] ?: true,
+                namingUseAiWhenAvailable = prefs[KEY_NAMING_USE_AI] ?: true,
                 autoOcrAfterImport = prefs[KEY_AUTO_OCR_AFTER_IMPORT] ?: true,
                 autoCheckUpdates = prefs[KEY_AUTO_CHECK_UPDATES] ?: true,
                 lastUpdateCheckMs = prefs[KEY_LAST_UPDATE_CHECK_MS] ?: 0L,
@@ -137,18 +225,199 @@ class SettingsDataStore(
             )
         }
 
-    suspend fun getSettings(): AppSettings = settingsFlow.first()
+    suspend fun getSettings(): AppSettings {
+        migratePlaintextSecretsIfNeeded()
+        return settingsFlow.first()
+    }
+
+    /**
+     * Tự động mã hóa `gemini_api_key` plaintext cũ bằng Android Keystore ở lần đọc đầu tiên
+     * và chuyển sang danh sách đa AI Provider nếu danh sách đang trống.
+     */
+    suspend fun migratePlaintextSecretsIfNeeded() {
+        if (legacyMigrationCompleted) return
+        dataStore.edit { prefs ->
+            val rawGeminiKey = prefs[KEY_GEMINI_API_KEY].orEmpty().trim()
+            var plainKey = ""
+            var needsGeminiRewrite = false
+            if (rawGeminiKey.isNotEmpty() && !secretCipher.isEncrypted(rawGeminiKey)) {
+                plainKey = rawGeminiKey
+                val encrypted = secretCipher.encryptIfNeeded(rawGeminiKey)
+                if (encrypted != rawGeminiKey) {
+                    prefs[KEY_GEMINI_API_KEY] = encrypted
+                    needsGeminiRewrite = true
+                }
+            } else if (rawGeminiKey.isNotEmpty()) {
+                plainKey = secretCipher.decrypt(rawGeminiKey)
+            }
+
+            val providersRaw = prefs[KEY_AI_PROVIDERS].orEmpty()
+            val existingProviders = if (providersRaw.isNotBlank()) {
+                runCatching {
+                    settingsJson.decodeFromString<List<AiProviderConfig>>(providersRaw)
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+
+            var updatedProviders = existingProviders.map { cfg ->
+                if (cfg.encryptedApiKey.isNotBlank() && !secretCipher.isEncrypted(cfg.encryptedApiKey)) {
+                    cfg.copy(encryptedApiKey = secretCipher.encryptIfNeeded(cfg.encryptedApiKey))
+                } else {
+                    cfg
+                }
+            }
+            var providersChanged = updatedProviders != existingProviders
+
+            if (updatedProviders.isEmpty() && plainKey.isNotBlank()) {
+                val seeded = AiProviderConfig(
+                    id = AppSettings.LEGACY_GEMINI_PROVIDER_ID,
+                    type = AiProviderType.GEMINI,
+                    displayName = AiProviderType.GEMINI.displayName,
+                    baseUrl = AiProviderType.GEMINI.defaultBaseUrl,
+                    encryptedApiKey = secretCipher.encryptIfNeeded(plainKey),
+                    selectedModel = sanitizeModelName(prefs[KEY_GEMINI_MODEL]),
+                    audioModel = sanitizeAiVoiceModel(prefs[KEY_AI_VOICE_MODEL]),
+                    enabled = true,
+                    priority = 0
+                )
+                updatedProviders = listOf(seeded)
+                providersChanged = true
+            }
+
+            if (providersChanged || needsGeminiRewrite) {
+                if (providersChanged) {
+                    prefs[KEY_AI_PROVIDERS] = settingsJson.encodeToString(updatedProviders)
+                }
+            }
+        }
+        legacyMigrationCompleted = true
+    }
 
     suspend fun setGeminiApiKey(apiKey: String) {
+        val clean = apiKey.trim()
+        val encrypted = secretCipher.encryptIfNeeded(clean)
         dataStore.edit { prefs ->
-            prefs[KEY_GEMINI_API_KEY] = apiKey.trim()
+            prefs[KEY_GEMINI_API_KEY] = encrypted
+            val currentList = decodeProviders(prefs[KEY_AI_PROVIDERS])
+            val idx = currentList.indexOfFirst {
+                it.id == AppSettings.LEGACY_GEMINI_PROVIDER_ID || it.type == AiProviderType.GEMINI
+            }
+            val nextList = when {
+                idx >= 0 && clean.isEmpty() && currentList[idx].id == AppSettings.LEGACY_GEMINI_PROVIDER_ID ->
+                    currentList.filterIndexed { i, _ -> i != idx }
+                idx >= 0 -> currentList.toMutableList().apply {
+                    set(idx, get(idx).copy(encryptedApiKey = encrypted))
+                }
+                clean.isNotEmpty() -> currentList + AiProviderConfig(
+                    id = AppSettings.LEGACY_GEMINI_PROVIDER_ID,
+                    type = AiProviderType.GEMINI,
+                    displayName = AiProviderType.GEMINI.displayName,
+                    baseUrl = AiProviderType.GEMINI.defaultBaseUrl,
+                    encryptedApiKey = encrypted,
+                    selectedModel = sanitizeModelName(prefs[KEY_GEMINI_MODEL]),
+                    audioModel = sanitizeAiVoiceModel(prefs[KEY_AI_VOICE_MODEL]),
+                    enabled = true,
+                    priority = (currentList.maxOfOrNull { it.priority } ?: -1) + 1
+                )
+                else -> currentList
+            }
+            prefs[KEY_AI_PROVIDERS] = settingsJson.encodeToString(nextList)
         }
     }
 
     suspend fun setGeminiModel(model: String) {
+        val clean = sanitizeModelName(model)
         dataStore.edit { prefs ->
-            prefs[KEY_GEMINI_MODEL] = sanitizeModelName(model)
+            prefs[KEY_GEMINI_MODEL] = clean
+            val currentList = decodeProviders(prefs[KEY_AI_PROVIDERS])
+            val idx = currentList.indexOfFirst {
+                it.id == AppSettings.LEGACY_GEMINI_PROVIDER_ID || it.type == AiProviderType.GEMINI
+            }
+            if (idx >= 0) {
+                val updated = currentList.toMutableList().apply {
+                    set(idx, get(idx).copy(selectedModel = clean))
+                }
+                prefs[KEY_AI_PROVIDERS] = settingsJson.encodeToString(updated)
+            }
         }
+    }
+
+    suspend fun setAiProviders(providers: List<AiProviderConfig>) {
+        val secured = providers.mapIndexed { idx, cfg ->
+            cfg.copy(
+                encryptedApiKey = secretCipher.encryptIfNeeded(cfg.encryptedApiKey),
+                priority = idx
+            )
+        }
+        dataStore.edit { prefs ->
+            prefs[KEY_AI_PROVIDERS] = settingsJson.encodeToString(secured)
+            // Đồng bộ ngược cho Gemini legacy (Backup .zip v1 và tương thích cũ)
+            val primaryGemini = secured.firstOrNull { it.type == AiProviderType.GEMINI && it.enabled }
+                ?: secured.firstOrNull { it.type == AiProviderType.GEMINI }
+            if (primaryGemini != null) {
+                prefs[KEY_GEMINI_API_KEY] = primaryGemini.encryptedApiKey
+                if (primaryGemini.selectedModel.isNotBlank()) {
+                    prefs[KEY_GEMINI_MODEL] = sanitizeModelName(primaryGemini.selectedModel)
+                }
+            }
+        }
+    }
+
+    suspend fun upsertAiProvider(config: AiProviderConfig, rawApiKeyOverride: String? = null) {
+        val current = getSettings().aiProviders.toMutableList()
+        val encryptedKey = if (rawApiKeyOverride != null) {
+            secretCipher.encryptIfNeeded(rawApiKeyOverride)
+        } else {
+            secretCipher.encryptIfNeeded(config.encryptedApiKey)
+        }
+        val secured = config.copy(encryptedApiKey = encryptedKey)
+        val existingIdx = current.indexOfFirst { it.id == secured.id }
+        if (existingIdx >= 0) {
+            current[existingIdx] = secured
+        } else {
+            current.add(secured.copy(priority = current.size))
+        }
+        setAiProviders(current)
+    }
+
+    suspend fun deleteAiProvider(providerId: String) {
+        val settings = getSettings()
+        val remaining = settings.aiProviders.filterNot { it.id == providerId }
+        val removedWasGemini = settings.aiProviders.any { it.id == providerId && it.type == AiProviderType.GEMINI }
+        dataStore.edit { prefs ->
+            prefs[KEY_AI_PROVIDERS] = settingsJson.encodeToString(
+                remaining.mapIndexed { idx, cfg -> cfg.copy(priority = idx) }
+            )
+            if (removedWasGemini && remaining.none { it.type == AiProviderType.GEMINI }) {
+                prefs[KEY_GEMINI_API_KEY] = ""
+            }
+            val currentRouting = settings.aiTaskRouting
+            val sanitizedRouting = currentRouting.copy(
+                defaultProviderId = currentRouting.defaultProviderId.takeUnless { it == providerId }.orEmpty(),
+                visionProviderId = currentRouting.visionProviderId.takeUnless { it == providerId }.orEmpty(),
+                textProviderId = currentRouting.textProviderId.takeUnless { it == providerId }.orEmpty(),
+                audioProviderId = currentRouting.audioProviderId.takeUnless { it == providerId }.orEmpty()
+            )
+            prefs[KEY_AI_TASK_ROUTING] = settingsJson.encodeToString(sanitizedRouting)
+        }
+    }
+
+    suspend fun setAiTaskRouting(routing: AiTaskRouting) {
+        dataStore.edit { prefs ->
+            prefs[KEY_AI_TASK_ROUTING] = settingsJson.encodeToString(routing)
+        }
+    }
+
+    fun decryptApiKey(storedValue: String): String = secretCipher.decrypt(storedValue)
+
+    fun encryptApiKey(plainText: String): String = secretCipher.encryptIfNeeded(plainText)
+
+    private fun decodeProviders(raw: String?): List<AiProviderConfig> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            settingsJson.decodeFromString<List<AiProviderConfig>>(raw)
+        }.getOrDefault(emptyList())
     }
 
     suspend fun setDefaultOcrMode(mode: OcrMode) {
@@ -224,6 +493,24 @@ class SettingsDataStore(
         }
     }
 
+    suspend fun setNamingStripAccents(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_NAMING_STRIP_ACCENTS] = enabled
+        }
+    }
+
+    suspend fun setNamingPreferDocumentDate(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_NAMING_PREFER_DOC_DATE] = enabled
+        }
+    }
+
+    suspend fun setNamingUseAiWhenAvailable(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_NAMING_USE_AI] = enabled
+        }
+    }
+
     suspend fun setAutoOcrAfterImport(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[KEY_AUTO_OCR_AFTER_IMPORT] = enabled
@@ -278,6 +565,8 @@ class SettingsDataStore(
 
         private val KEY_GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         private val KEY_GEMINI_MODEL = stringPreferencesKey("gemini_model")
+        private val KEY_AI_PROVIDERS = stringPreferencesKey("ai_providers_json")
+        private val KEY_AI_TASK_ROUTING = stringPreferencesKey("ai_task_routing_json")
         private val KEY_DEFAULT_OCR_MODE = stringPreferencesKey("default_ocr_mode")
         private val KEY_DEFAULT_PAGE_FILTER = stringPreferencesKey("default_page_filter")
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
@@ -292,6 +581,9 @@ class SettingsDataStore(
         private val KEY_AI_VOICE_ENDPOINT = stringPreferencesKey("ai_voice_endpoint")
         private val KEY_READER_FONT_SIZE_SP = floatPreferencesKey("reader_font_size_sp")
         private val KEY_AUTO_NAME_AFTER_SCAN = booleanPreferencesKey("auto_name_after_scan")
+        private val KEY_NAMING_STRIP_ACCENTS = booleanPreferencesKey("naming_strip_accents")
+        private val KEY_NAMING_PREFER_DOC_DATE = booleanPreferencesKey("naming_prefer_doc_date")
+        private val KEY_NAMING_USE_AI = booleanPreferencesKey("naming_use_ai")
         private val KEY_AUTO_OCR_AFTER_IMPORT = booleanPreferencesKey("auto_ocr_after_import")
         private val KEY_AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         private val KEY_LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")

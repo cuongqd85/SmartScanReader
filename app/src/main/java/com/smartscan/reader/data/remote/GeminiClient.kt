@@ -406,6 +406,117 @@ class GeminiClient(
         }
     }
 
+    suspend fun generateDocumentNaming(
+        apiKey: String,
+        model: String,
+        pageText: String,
+        jpegBytes: ByteArray? = null
+    ): Result<com.smartscan.reader.domain.ai.AiDocumentNamingPayload> = withContext(Dispatchers.IO) {
+        val parts = mutableListOf(
+            GeminiPart(
+                text = com.smartscan.reader.domain.ai.AiPrompts.documentNamingPrompt(
+                    pageText = pageText,
+                    hasImage = jpegBytes != null && jpegBytes.isNotEmpty()
+                )
+            )
+        )
+        if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+            parts.add(
+                GeminiPart(
+                    inlineData = GeminiInlineData(
+                        mimeType = "image/jpeg",
+                        data = Base64.getEncoder().encodeToString(jpegBytes)
+                    )
+                )
+            )
+        }
+        val requestPayload = GeminiGenerateRequest(
+            contents = listOf(GeminiContent(parts = parts)),
+            generationConfig = GeminiGenerationConfig(
+                temperature = 0.1,
+                responseMimeType = "application/json",
+                responseSchema = documentNamingSchema()
+            )
+        )
+        executeGenerateContent(apiKey, model, requestPayload).mapCatching { body ->
+            val raw = extractCandidateJsonText(
+                responseBody = body,
+                json = json,
+                emptyErrorMessage = "Gemini không trả về gợi ý đặt tên tài liệu."
+            )
+            com.smartscan.reader.domain.ai.AiJsonUtils.parseDocumentNamingPayload(raw, json)
+        }
+    }
+
+    suspend fun listAllModelsWithCapabilities(
+        apiKey: String
+    ): Result<List<com.smartscan.reader.domain.ai.AiModelInfo>> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Vui lòng nhập Gemini API Key trước khi tải danh sách model.")
+            )
+        }
+        runCatching {
+            val collected = fetchRawModelsList(cleanKey)
+            mapAllModelsWithCapabilities(collected)
+        }.recoverCatching { err ->
+            throw when (err) {
+                is GeminiRequestException -> err
+                is IOException -> IOException("Không thể kết nối mạng để tải danh sách model Gemini.", err)
+                else -> err
+            }
+        }
+    }
+
+    private fun fetchRawModelsList(cleanKey: String): List<GeminiModelListItem> {
+        val collected = mutableListOf<GeminiModelListItem>()
+        var pageToken: String? = null
+        var pages = 0
+        do {
+            val url = buildString {
+                append(baseUrl.trimEnd('/'))
+                append("/models?pageSize=200")
+                if (!pageToken.isNullOrBlank()) {
+                    append("&pageToken=")
+                    append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
+                }
+            }
+            val request = Request.Builder()
+                .url(url)
+                .header("x-goog-api-key", cleanKey)
+                .get()
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val responseBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw GeminiRequestException(
+                        code = response.code,
+                        message = mapHttpErrorMessage(response.code, "models", parseErrorDetail(responseBody))
+                    )
+                }
+                val parsed = json.decodeFromString<GeminiModelsListResponse>(responseBody)
+                if (parsed.error != null) {
+                    throw GeminiRequestException(
+                        code = parsed.error.code ?: 500,
+                        message = parsed.error.message ?: "Lỗi phản hồi danh sách model từ Gemini."
+                    )
+                }
+                collected.addAll(parsed.models)
+                pageToken = parsed.nextPageToken?.takeIf { it.isNotBlank() }
+            }
+            pages++
+        } while (pageToken != null && pages < 3)
+        return collected
+    }
+
+    fun withBaseUrl(overrideBaseUrl: String): GeminiClient {
+        val clean = overrideBaseUrl.trim().trimEnd('/')
+        if (clean.isEmpty() || clean == baseUrl.trim().trimEnd('/')) return this
+        return GeminiClient(httpClient = httpClient, baseUrl = clean, json = json)
+    }
+
     override suspend fun listAvailableModels(
         apiKey: String
     ): Result<List<GeminiModelInfo>> = withContext(Dispatchers.IO) {
@@ -417,45 +528,7 @@ class GeminiClient(
         }
 
         runCatching {
-            val collected = mutableListOf<GeminiModelListItem>()
-            var pageToken: String? = null
-            var pages = 0
-            do {
-                val url = buildString {
-                    append(baseUrl.trimEnd('/'))
-                    append("/models?pageSize=200")
-                    if (!pageToken.isNullOrBlank()) {
-                        append("&pageToken=")
-                        append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
-                    }
-                }
-                val request = Request.Builder()
-                    .url(url)
-                    .header("x-goog-api-key", cleanKey)
-                    .get()
-                    .build()
-
-                httpClient.newCall(request).execute().use { response ->
-                    val responseBody = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        throw GeminiRequestException(
-                            code = response.code,
-                            message = mapHttpErrorMessage(response.code, "models", parseErrorDetail(responseBody))
-                        )
-                    }
-                    val parsed = json.decodeFromString<GeminiModelsListResponse>(responseBody)
-                    if (parsed.error != null) {
-                        throw GeminiRequestException(
-                            code = parsed.error.code ?: 500,
-                            message = parsed.error.message ?: "Lỗi phản hồi danh sách model từ Gemini."
-                        )
-                    }
-                    collected.addAll(parsed.models)
-                    pageToken = parsed.nextPageToken?.takeIf { it.isNotBlank() }
-                }
-                pages++
-            } while (pageToken != null && pages < 3)
-
+            val collected = fetchRawModelsList(cleanKey)
             filterAndSortModels(collected)
         }.recoverCatching { err ->
             throw when (err) {
@@ -720,6 +793,70 @@ Rules:
             ),
             required = listOf("word", "meaning")
         )
+
+        private fun documentNamingSchema(): GeminiSchema = GeminiSchema(
+            type = "OBJECT",
+            properties = mapOf(
+                "category" to GeminiSchema(type = "STRING"),
+                "doc_date_yymmdd" to GeminiSchema(type = "STRING"),
+                "doc_type_code" to GeminiSchema(type = "STRING"),
+                "doc_number" to GeminiSchema(type = "STRING"),
+                "short_summary" to GeminiSchema(type = "STRING"),
+                "alternative_titles" to GeminiSchema(
+                    type = "ARRAY",
+                    items = GeminiSchema(type = "STRING")
+                ),
+                "suggested_folder" to GeminiSchema(type = "STRING"),
+                "one_line_summary" to GeminiSchema(type = "STRING")
+            ),
+            required = listOf("category", "short_summary", "one_line_summary")
+        )
+
+        private fun mapAllModelsWithCapabilities(
+            items: List<GeminiModelListItem>
+        ): List<com.smartscan.reader.domain.ai.AiModelInfo> {
+            val hardExcluded = listOf("embedding", "aqa", "imagen", "veo", "robotics", "computer-use")
+            return items.mapNotNull { item ->
+                val rawName = item.name?.trim().orEmpty()
+                val id = rawName.removePrefix("models/").trim()
+                if (id.isEmpty()) return@mapNotNull null
+                val lowerId = id.lowercase()
+                val supportsGenerate = item.supportedGenerationMethods.any {
+                    it.equals("generateContent", ignoreCase = true)
+                }
+                if (!supportsGenerate) return@mapNotNull null
+                if (hardExcluded.any { lowerId.contains(it) }) return@mapNotNull null
+
+                val caps = mutableSetOf<com.smartscan.reader.domain.ai.AiCapability>()
+                val isTts = lowerId.contains("tts")
+                val isAudio = isTts || lowerId.contains("audio") || lowerId.contains("live")
+                if (isAudio) {
+                    caps.add(com.smartscan.reader.domain.ai.AiCapability.AUDIO)
+                }
+                if (!isTts) {
+                    caps.add(com.smartscan.reader.domain.ai.AiCapability.TEXT)
+                    if (lowerId.startsWith("gemini-") && !lowerId.contains("text-")) {
+                        caps.add(com.smartscan.reader.domain.ai.AiCapability.VISION)
+                    }
+                }
+                com.smartscan.reader.domain.ai.AiModelInfo(
+                    id = id,
+                    displayName = item.displayName?.trim()?.takeIf { it.isNotBlank() } ?: id,
+                    description = item.description?.trim().orEmpty(),
+                    capabilities = caps,
+                    inputTokenLimit = item.inputTokenLimit
+                )
+            }
+                .distinctBy { it.id }
+                .sortedWith(
+                    compareByDescending<com.smartscan.reader.domain.ai.AiModelInfo> {
+                        modelVersionScore(it.id)
+                    }
+                        .thenByDescending { modelTierScore(it.id) }
+                        .thenByDescending { modelStabilityScore(it.id) }
+                        .thenBy { it.id }
+                )
+        }
 
         private fun extractCandidateJsonText(
             responseBody: String,

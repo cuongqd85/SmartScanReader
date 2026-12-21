@@ -2,10 +2,12 @@ package com.smartscan.reader.domain.translate
 
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.remote.GeminiTranslationApi
+import com.smartscan.reader.domain.ai.AiServiceGateway
 
 class HybridTranslationService(
     private val geminiApi: GeminiTranslationApi,
     private val offlineTranslator: OfflineTranslator,
+    private val aiGateway: AiServiceGateway? = null,
     private val settingsProvider: suspend () -> AppSettings
 ) {
 
@@ -18,25 +20,45 @@ class HybridTranslationService(
             return Result.failure(IllegalArgumentException("Không có nội dung câu để dịch."))
         }
         val settings = settingsProvider()
-        var geminiFailure: Throwable? = null
+        var aiFailure: Throwable? = null
+        val canUseAi = if (aiGateway != null) settings.hasAnyTextAiProvider else settings.hasGeminiApiKey
 
-        if (settings.hasGeminiApiKey) {
-            val online = geminiApi.translateSentence(
-                apiKey = settings.geminiApiKey,
-                model = settings.geminiModel,
-                sentence = cleanSentence,
-                paragraphContext = paragraphContext
-            )
-            if (online.isSuccess) {
-                return Result.success(
-                    TranslationResult(
-                        translatedText = online.getOrThrow(),
-                        provider = TranslationProvider.GEMINI,
-                        fromCache = false
-                    )
+        if (canUseAi) {
+            if (aiGateway != null) {
+                val online = aiGateway.translateSentence(
+                    sentence = cleanSentence,
+                    paragraphContext = paragraphContext
                 )
+                if (online.isSuccess) {
+                    val res = online.getOrThrow()
+                    return Result.success(
+                        TranslationResult(
+                            translatedText = res.value,
+                            provider = TranslationProvider.fromAiProvider(res.providerType),
+                            fromCache = false,
+                            fallbackNote = res.fallbackReason
+                        )
+                    )
+                }
+                aiFailure = online.exceptionOrNull()
+            } else {
+                val online = geminiApi.translateSentence(
+                    apiKey = settings.geminiApiKey,
+                    model = settings.geminiModel,
+                    sentence = cleanSentence,
+                    paragraphContext = paragraphContext
+                )
+                if (online.isSuccess) {
+                    return Result.success(
+                        TranslationResult(
+                            translatedText = online.getOrThrow(),
+                            provider = TranslationProvider.GEMINI,
+                            fromCache = false
+                        )
+                    )
+                }
+                aiFailure = online.exceptionOrNull()
             }
-            geminiFailure = online.exceptionOrNull()
         }
 
         val offline = offlineTranslator.translateEnToVi(cleanSentence)
@@ -45,12 +67,13 @@ class HybridTranslationService(
                 TranslationResult(
                     translatedText = offline.getOrThrow(),
                     provider = TranslationProvider.MLKIT_OFFLINE,
-                    fromCache = false
+                    fromCache = false,
+                    fallbackNote = aiFailure?.let { "AI không khả dụng → đã tự chuyển sang ML Kit Offline." }
                 )
             )
         }
 
-        return Result.failure(buildCombinedFailure(geminiFailure, offline.exceptionOrNull(), settings.hasGeminiApiKey))
+        return Result.failure(buildCombinedFailure(aiFailure, offline.exceptionOrNull(), canUseAi))
     }
 
     suspend fun translateParagraph(paragraph: String): Result<TranslationResult> {
@@ -59,24 +82,41 @@ class HybridTranslationService(
             return Result.failure(IllegalArgumentException("Không có nội dung khổ văn để dịch."))
         }
         val settings = settingsProvider()
-        var geminiFailure: Throwable? = null
+        var aiFailure: Throwable? = null
+        val canUseAi = if (aiGateway != null) settings.hasAnyTextAiProvider else settings.hasGeminiApiKey
 
-        if (settings.hasGeminiApiKey) {
-            val online = geminiApi.translateParagraph(
-                apiKey = settings.geminiApiKey,
-                model = settings.geminiModel,
-                paragraph = cleanParagraph
-            )
-            if (online.isSuccess) {
-                return Result.success(
-                    TranslationResult(
-                        translatedText = online.getOrThrow(),
-                        provider = TranslationProvider.GEMINI,
-                        fromCache = false
+        if (canUseAi) {
+            if (aiGateway != null) {
+                val online = aiGateway.translateParagraph(cleanParagraph)
+                if (online.isSuccess) {
+                    val res = online.getOrThrow()
+                    return Result.success(
+                        TranslationResult(
+                            translatedText = res.value,
+                            provider = TranslationProvider.fromAiProvider(res.providerType),
+                            fromCache = false,
+                            fallbackNote = res.fallbackReason
+                        )
                     )
+                }
+                aiFailure = online.exceptionOrNull()
+            } else {
+                val online = geminiApi.translateParagraph(
+                    apiKey = settings.geminiApiKey,
+                    model = settings.geminiModel,
+                    paragraph = cleanParagraph
                 )
+                if (online.isSuccess) {
+                    return Result.success(
+                        TranslationResult(
+                            translatedText = online.getOrThrow(),
+                            provider = TranslationProvider.GEMINI,
+                            fromCache = false
+                        )
+                    )
+                }
+                aiFailure = online.exceptionOrNull()
             }
-            geminiFailure = online.exceptionOrNull()
         }
 
         val offline = offlineTranslator.translateEnToVi(cleanParagraph)
@@ -85,12 +125,13 @@ class HybridTranslationService(
                 TranslationResult(
                     translatedText = offline.getOrThrow(),
                     provider = TranslationProvider.MLKIT_OFFLINE,
-                    fromCache = false
+                    fromCache = false,
+                    fallbackNote = aiFailure?.let { "AI không khả dụng → đã tự chuyển sang ML Kit Offline." }
                 )
             )
         }
 
-        return Result.failure(buildCombinedFailure(geminiFailure, offline.exceptionOrNull(), settings.hasGeminiApiKey))
+        return Result.failure(buildCombinedFailure(aiFailure, offline.exceptionOrNull(), canUseAi))
     }
 
     suspend fun explainSentenceForLearner(
@@ -98,19 +139,27 @@ class HybridTranslationService(
         paragraphContext: String
     ): Result<SentenceExplanation> {
         val settings = settingsProvider()
-        if (!settings.hasGeminiApiKey) {
+        val canUseAi = if (aiGateway != null) settings.hasAnyTextAiProvider else settings.hasGeminiApiKey
+        if (!canUseAi) {
             return Result.failure(
                 IllegalStateException(
-                    "Cần cấu hình Gemini API Key trong Cài đặt để phân tích ngữ pháp & từ vựng chi tiết."
+                    "Cần cấu hình AI API Key (Gemini, OpenRouter, OpenAI, Claude, Groq...) trong Cài đặt để phân tích ngữ pháp & từ vựng chi tiết."
                 )
             )
         }
-        return geminiApi.explainSentenceForLearner(
-            apiKey = settings.geminiApiKey,
-            model = settings.geminiModel,
-            sentence = sentence,
-            paragraphContext = paragraphContext
-        )
+        return if (aiGateway != null) {
+            aiGateway.explainSentenceForLearner(
+                sentence = sentence,
+                paragraphContext = paragraphContext
+            ).map { it.value }
+        } else {
+            geminiApi.explainSentenceForLearner(
+                apiKey = settings.geminiApiKey,
+                model = settings.geminiModel,
+                sentence = sentence,
+                paragraphContext = paragraphContext
+            )
+        }
     }
 
     suspend fun lookupWordInContext(
@@ -122,19 +171,29 @@ class HybridTranslationService(
             return Result.failure(IllegalArgumentException("Từ cần tra đang trống."))
         }
         val settings = settingsProvider()
-        var geminiFailure: Throwable? = null
+        var aiFailure: Throwable? = null
+        val canUseAi = if (aiGateway != null) settings.hasAnyTextAiProvider else settings.hasGeminiApiKey
 
-        if (settings.hasGeminiApiKey) {
-            val online = geminiApi.lookupWordInContext(
-                apiKey = settings.geminiApiKey,
-                model = settings.geminiModel,
-                word = cleanWord,
-                sentence = sentence
-            )
-            if (online.isSuccess) {
-                return Result.success(online.getOrThrow() to TranslationProvider.GEMINI)
+        if (canUseAi) {
+            if (aiGateway != null) {
+                val online = aiGateway.lookupWordInContext(word = cleanWord, sentence = sentence)
+                if (online.isSuccess) {
+                    val res = online.getOrThrow()
+                    return Result.success(res.value to TranslationProvider.fromAiProvider(res.providerType))
+                }
+                aiFailure = online.exceptionOrNull()
+            } else {
+                val online = geminiApi.lookupWordInContext(
+                    apiKey = settings.geminiApiKey,
+                    model = settings.geminiModel,
+                    word = cleanWord,
+                    sentence = sentence
+                )
+                if (online.isSuccess) {
+                    return Result.success(online.getOrThrow() to TranslationProvider.GEMINI)
+                }
+                aiFailure = online.exceptionOrNull()
             }
-            geminiFailure = online.exceptionOrNull()
         }
 
         val offline = offlineTranslator.translateEnToVi(cleanWord)
@@ -142,31 +201,31 @@ class HybridTranslationService(
             val lookup = WordLookupResult(
                 word = cleanWord,
                 meaning = offline.getOrThrow(),
-                usageNote = "Dịch nhanh offline (thêm Gemini API Key để xem IPA & nghĩa theo ngữ cảnh)."
+                usageNote = "Dịch nhanh offline (thêm AI API Key để xem IPA & nghĩa theo ngữ cảnh)."
             )
             return Result.success(lookup to TranslationProvider.MLKIT_OFFLINE)
         }
 
-        return Result.failure(buildCombinedFailure(geminiFailure, offline.exceptionOrNull(), settings.hasGeminiApiKey))
+        return Result.failure(buildCombinedFailure(aiFailure, offline.exceptionOrNull(), canUseAi))
     }
 
     private fun buildCombinedFailure(
-        geminiError: Throwable?,
+        aiError: Throwable?,
         offlineError: Throwable?,
         hasApiKey: Boolean
     ): Throwable {
         val msg = when {
-            hasApiKey && geminiError != null && offlineError is MlKitTranslator.OfflineModelNotDownloadedException -> {
-                "Không dịch được bằng Gemini (${geminiError.message ?: "lỗi mạng"}) và chưa tải gói dịch Offline trong Cài đặt."
+            hasApiKey && aiError != null && offlineError is MlKitTranslator.OfflineModelNotDownloadedException -> {
+                "Không dịch được bằng AI (${aiError.message ?: "lỗi mạng"}) và chưa tải gói dịch Offline trong Cài đặt."
             }
-            hasApiKey && geminiError != null -> {
-                geminiError.message ?: offlineError?.message ?: "Không thể dịch văn bản."
+            hasApiKey && aiError != null -> {
+                aiError.message ?: offlineError?.message ?: "Không thể dịch văn bản."
             }
             offlineError != null -> {
                 offlineError.message ?: "Không thể dịch văn bản offline."
             }
-            else -> "Không thể dịch văn bản. Hãy kiểm tra cài đặt Gemini hoặc gói dịch Offline."
+            else -> "Không thể dịch văn bản. Hãy kiểm tra cài đặt AI Provider hoặc gói dịch Offline."
         }
-        return IllegalStateException(msg, geminiError ?: offlineError)
+        return IllegalStateException(msg, aiError ?: offlineError)
     }
 }

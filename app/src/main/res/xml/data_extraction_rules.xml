@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <!-- Loại trừ DataStore chứa API Key và secret khỏi sao lưu đám mây Android 12+ -->
+        <exclude domain="file" path="datastore/" />
+        <exclude domain="file" path="datastore/smartscan_settings.preferences_pb" />
+    </cloud-backup>
+    <device-transfer>
+        <!-- Loại trừ secret ràng buộc Android Keystore khi chuyển sang thiết bị mới -->
+        <exclude domain="file" path="datastore/" />
+        <exclude domain="file" path="datastore/smartscan_settings.preferences_pb" />
+    </device-transfer>
+</data-extraction-rules>

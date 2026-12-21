@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Loại trừ DataStore chứa API Key và secret đã mã hóa khỏi Android Auto Backup -->
+    <exclude domain="file" path="datastore/" />
+    <exclude domain="file" path="datastore/smartscan_settings.preferences_pb" />
+</full-backup-content>

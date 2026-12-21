@@ -69,6 +69,21 @@ class DocumentRepositoryTest {
             }
         }
 
+        override suspend fun updateDocumentAiMetadata(
+            documentId: String,
+            docCategory: String,
+            aiSummary: String,
+            updatedAt: Long
+        ) {
+            documentsFlow.value = documentsFlow.value.map {
+                if (it.id == documentId) {
+                    it.copy(docCategory = docCategory, aiSummary = aiSummary, updatedAt = updatedAt)
+                } else {
+                    it
+                }
+            }
+        }
+
         override suspend fun updateDocumentMeta(
             documentId: String,
             pdfPath: String,

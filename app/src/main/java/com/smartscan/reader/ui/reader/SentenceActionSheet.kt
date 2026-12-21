@@ -498,7 +498,7 @@ fun SentenceActionSheet(
 
                 if (!hasGeminiApiKey && sheetState.explainError == null) {
                     Text(
-                        text = "Tính năng phân tích sâu dùng Gemini API Key (nhập trong Cài đặt).",
+                        text = "Tính năng phân tích sâu dùng AI API Key (Gemini, OpenRouter, OpenAI, Claude, Groq... trong Cài đặt).",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

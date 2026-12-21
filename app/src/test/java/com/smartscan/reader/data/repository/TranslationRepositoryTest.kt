@@ -282,7 +282,7 @@ class TranslationRepositoryTest {
         val result = repo.translateSentence("s3", "Test sentence.", "Test sentence.")
         assertTrue(result.isFailure)
         val msg = result.exceptionOrNull()?.message.orEmpty()
-        assertTrue(msg.contains("Gemini") && msg.contains("Offline"))
+        assertTrue(msg.contains("AI") && msg.contains("Offline"))
     }
 
     @Test
@@ -300,7 +300,7 @@ class TranslationRepositoryTest {
         )
         val noKeyResult = noKeyRepo.explainSentence("s4", "She finished the book.", "She finished the book.")
         assertTrue(noKeyResult.isFailure)
-        assertTrue(noKeyResult.exceptionOrNull()?.message?.contains("Gemini API Key") == true)
+        assertTrue(noKeyResult.exceptionOrNull()?.message?.contains("AI API Key") == true)
 
         // Có API key -> gọi Gemini 1 lần, lưu cache + OcrDao, lần 2 hit cache
         val withKeyRepo = TranslationRepository(

@@ -11,11 +11,13 @@ import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.data.repository.OcrRepository
+import com.smartscan.reader.domain.ai.AiDocumentNamingService
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.ScanResultData
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
+import com.smartscan.reader.domain.scanner.TitleNamingOptions
 import com.smartscan.reader.domain.search.ContentSearchHit
 import com.smartscan.reader.ui.common.FormatUtils
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +79,7 @@ class LibraryViewModel(
     private val settingsDataStore: SettingsDataStore? = null,
     private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator(),
     private val smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator(),
+    private val aiDocumentNamingService: AiDocumentNamingService? = null,
     private val ocrRepository: OcrRepository? = null
 ) : ViewModel() {
 
@@ -211,14 +214,61 @@ class LibraryViewModel(
                 var usedSmartTitle = false
                 if (autoNameEnabled && doc.coverImagePath.isNotBlank()) {
                     busyMessage.value = "Đang đọc tiêu đề trang 1..."
-                    val smartResult = smartTitleGenerator.generateTitleFromImage(
-                        firstPageFile = File(doc.coverImagePath),
-                        timestampMillis = doc.createdAt
+                    val coverFile = File(doc.coverImagePath)
+                    val namingOptions = TitleNamingOptions(
+                        stripAccents = settings?.namingStripAccents ?: true,
+                        preferDocumentDate = settings?.namingPreferDocumentDate ?: true
                     )
-                    if (smartResult.usedDetectedHeading && smartResult.title != doc.title) {
-                        val renamed = repository.renameDocument(doc.id, smartResult.title)
+                    val smartResult = smartTitleGenerator.generateTitleFromImage(
+                        firstPageFile = coverFile,
+                        timestampMillis = doc.createdAt,
+                        options = namingOptions
+                    )
+                    var bestTitle = smartResult.title
+                    var hasUsefulTitle = smartResult.usedDetectedHeading
+
+                    // Tầng 2: Nếu bật AI và có provider khả dụng, nâng cấp đặt tên & tóm tắt 1 dòng
+                    val namingService = aiDocumentNamingService
+                    if (namingService != null &&
+                        settings?.namingUseAiWhenAvailable == true &&
+                        settings.hasAnyTextAiProvider
+                    ) {
+                        busyMessage.value = "AI đang chuẩn hóa tên & tóm tắt..."
+                        val aiResult = namingService.suggestNaming(
+                            pageText = smartResult.extractedText,
+                            firstPageImage = coverFile,
+                            timestampMillis = doc.createdAt,
+                            fallbackDateYyMmDd = smartResult.detectedDateYyMmDd
+                        )
+                        aiResult.onSuccess { rec ->
+                            bestTitle = rec.title
+                            hasUsefulTitle = true
+                            repository.updateDocumentAiMetadata(
+                                documentId = doc.id,
+                                docCategory = rec.category,
+                                aiSummary = rec.oneLineSummary
+                            )
+                            finalDoc = finalDoc.copy(
+                                docCategory = rec.category,
+                                aiSummary = rec.oneLineSummary
+                            )
+                        }
+                    } else if (smartResult.isOfficialDocument) {
+                        repository.updateDocumentAiMetadata(
+                            documentId = doc.id,
+                            docCategory = "OFFICIAL_DOCUMENT",
+                            aiSummary = smartResult.summary
+                        )
+                        finalDoc = finalDoc.copy(
+                            docCategory = "OFFICIAL_DOCUMENT",
+                            aiSummary = smartResult.summary
+                        )
+                    }
+
+                    if (hasUsefulTitle && bestTitle != doc.title) {
+                        val renamed = repository.renameDocument(doc.id, bestTitle)
                         if (renamed.isSuccess) {
-                            finalDoc = doc.copy(title = smartResult.title)
+                            finalDoc = finalDoc.copy(title = bestTitle)
                             usedSmartTitle = true
                         }
                     }
@@ -365,6 +415,7 @@ class LibraryViewModel(
             settingsDataStore: SettingsDataStore,
             sampleDocumentGenerator: SampleDocumentGenerator,
             smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator(),
+            aiDocumentNamingService: AiDocumentNamingService? = null,
             ocrRepository: OcrRepository? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -375,6 +426,7 @@ class LibraryViewModel(
                     settingsDataStore = settingsDataStore,
                     sampleDocumentGenerator = sampleDocumentGenerator,
                     smartTitleGenerator = smartTitleGenerator,
+                    aiDocumentNamingService = aiDocumentNamingService,
                     ocrRepository = ocrRepository
                 ) as T
             }

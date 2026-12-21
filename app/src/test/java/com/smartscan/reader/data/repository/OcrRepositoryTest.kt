@@ -53,6 +53,12 @@ class OcrRepositoryTest {
         }
         override suspend fun updateDocumentTitle(documentId: String, title: String, updatedAt: Long) {}
         override suspend fun updateDocumentFolder(documentId: String, folderName: String, updatedAt: Long) {}
+        override suspend fun updateDocumentAiMetadata(
+            documentId: String,
+            docCategory: String,
+            aiSummary: String,
+            updatedAt: Long
+        ) {}
         override suspend fun updateDocumentMeta(
             documentId: String,
             pdfPath: String,

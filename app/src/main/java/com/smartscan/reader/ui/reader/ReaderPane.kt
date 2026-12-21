@@ -408,11 +408,7 @@ fun ReaderPane(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val sourceLabel = when (page.ocrSource) {
-                                    OcrSource.GEMINI -> "Gemini AI Pro"
-                                    OcrSource.MLKIT -> "ML Kit Offline"
-                                    else -> "OCR"
-                                }
+                                val sourceLabel = OcrSource.displayLabel(page.ocrSource)
                                 Surface(
                                     color = MaterialTheme.colorScheme.secondaryContainer,
                                     shape = RoundedCornerShape(20.dp)
@@ -555,7 +551,7 @@ private fun ReaderEmptyState(
                 if (selectedMode == OcrMode.GEMINI_PRO && !hasGeminiApiKey) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Cần nhập Gemini API Key trong mục Cài đặt để dùng AI Pro.",
+                        text = "Cần cấu hình AI Provider hỗ trợ Vision trong Cài đặt để dùng AI Pro.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.error,
                         textAlign = TextAlign.Center

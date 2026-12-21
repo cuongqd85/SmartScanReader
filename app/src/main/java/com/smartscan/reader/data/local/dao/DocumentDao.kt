@@ -34,6 +34,17 @@ interface DocumentDao {
     suspend fun updateDocumentFolder(documentId: String, folderName: String, updatedAt: Long)
 
     @Query(
+        "UPDATE documents SET docCategory = :docCategory, aiSummary = :aiSummary, " +
+            "updatedAt = :updatedAt WHERE id = :documentId"
+    )
+    suspend fun updateDocumentAiMetadata(
+        documentId: String,
+        docCategory: String,
+        aiSummary: String,
+        updatedAt: Long
+    )
+
+    @Query(
         "UPDATE documents SET pdfPath = :pdfPath, coverImagePath = :coverImagePath, " +
             "pageCount = :pageCount, updatedAt = :updatedAt WHERE id = :documentId"
     )

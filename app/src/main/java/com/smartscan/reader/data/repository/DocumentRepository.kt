@@ -653,6 +653,21 @@ class DocumentRepository(
             }
         }
 
+    suspend fun updateDocumentAiMetadata(
+        documentId: String,
+        docCategory: String,
+        aiSummary: String
+    ): Result<Unit> = withContext(ioDispatcher) {
+        runCatching {
+            documentDao.updateDocumentAiMetadata(
+                documentId = documentId,
+                docCategory = docCategory.trim(),
+                aiSummary = aiSummary.trim(),
+                updatedAt = clock()
+            )
+        }
+    }
+
     suspend fun deleteDocument(documentId: String): Result<Unit> = withContext(ioDispatcher) {
         runCatching {
             documentDao.deleteDocumentById(documentId)

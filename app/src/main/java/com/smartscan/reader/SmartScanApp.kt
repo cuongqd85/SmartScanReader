@@ -8,9 +8,12 @@ import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.TranslationRepository
 import com.smartscan.reader.data.repository.VocabRepository
+import com.smartscan.reader.domain.ai.AiDocumentNamingService
+import com.smartscan.reader.domain.ai.AiServiceGateway
 import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.export.BilingualPdfExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
+import com.smartscan.reader.domain.ocr.AiVisionOcrEngine
 import com.smartscan.reader.domain.ocr.GeminiOcrEngine
 import com.smartscan.reader.domain.ocr.HybridOcrCoordinator
 import com.smartscan.reader.domain.ocr.MlKitOcrEngine
@@ -29,6 +32,7 @@ import com.smartscan.reader.domain.update.AppUpdateDownloader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 
 class AppContainer(application: Application) {
@@ -64,6 +68,21 @@ class AppContainer(application: Application) {
 
     val geminiClient: GeminiClient by lazy { GeminiClient() }
 
+    val aiServiceGateway: AiServiceGateway by lazy {
+        AiServiceGateway.createDefault(
+            geminiClient = geminiClient,
+            settingsProvider = { settingsDataStore.getSettings() },
+            secretCipher = settingsDataStore.secretCipher
+        )
+    }
+
+    val aiDocumentNamingService: AiDocumentNamingService by lazy {
+        AiDocumentNamingService(
+            aiGateway = aiServiceGateway,
+            settingsProvider = { settingsDataStore.getSettings() }
+        )
+    }
+
     val mlKitOcrEngine: MlKitOcrEngine by lazy { MlKitOcrEngine() }
 
     val smartTitleGenerator: SmartTitleGenerator by lazy {
@@ -87,10 +106,17 @@ class AppContainer(application: Application) {
         )
     }
 
+    val aiVisionOcrEngine: AiVisionOcrEngine by lazy {
+        AiVisionOcrEngine(
+            aiGateway = aiServiceGateway,
+            settingsProvider = { settingsDataStore.getSettings() }
+        )
+    }
+
     val hybridOcrCoordinator: HybridOcrCoordinator by lazy {
         HybridOcrCoordinator(
             mlKitEngine = mlKitOcrEngine,
-            geminiEngine = geminiOcrEngine
+            geminiEngine = aiVisionOcrEngine
         )
     }
 
@@ -100,7 +126,8 @@ class AppContainer(application: Application) {
         HybridTranslationService(
             geminiApi = geminiClient,
             offlineTranslator = mlKitTranslator,
-            settingsProvider = { settingsDataStore.getSettings() }
+            settingsProvider = { settingsDataStore.getSettings() },
+            aiGateway = aiServiceGateway
         )
     }
 
@@ -108,7 +135,8 @@ class AppContainer(application: Application) {
         AiVoiceTtsManager(
             cacheDir = ttsAudioCacheDir,
             synthesizer = geminiClient,
-            settingsProvider = { settingsDataStore.getSettings() }
+            settingsProvider = { settingsDataStore.getSettings() },
+            aiGateway = aiServiceGateway
         )
     }
 
@@ -176,6 +204,10 @@ class SmartScanApp : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        // Tự động mã hóa gemini_api_key plaintext cũ bằng Android Keystore ngay khi khởi chạy.
+        container.applicationScope.launch {
+            runCatching { container.settingsDataStore.migratePlaintextSecretsIfNeeded() }
+        }
     }
 
     override fun onTerminate() {

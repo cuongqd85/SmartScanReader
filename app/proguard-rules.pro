@@ -1,8 +1,9 @@
 # ProGuard rules for SmartScanReader
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod, RuntimeVisibleAnnotations
 
-# Keep kotlinx.serialization DTOs & translation/update/backup models
+# Keep kotlinx.serialization DTOs & AI/translation/update/backup models
 -keep class com.smartscan.reader.data.remote.** { *; }
+-keep class com.smartscan.reader.domain.ai.** { *; }
 -keep class com.smartscan.reader.domain.translate.** { *; }
 -keep class com.smartscan.reader.domain.update.** { *; }
 -keep class com.smartscan.reader.domain.backup.** { *; }

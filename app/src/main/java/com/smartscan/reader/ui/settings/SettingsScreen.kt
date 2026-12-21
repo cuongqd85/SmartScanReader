@@ -1,5 +1,8 @@
 package com.smartscan.reader.ui.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -18,8 +21,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.AutoStories
@@ -29,7 +36,10 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Palette
@@ -86,6 +96,10 @@ import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.ReaderTheme
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.ThemeMode
+import com.smartscan.reader.domain.ai.AiConfigPortability
+import com.smartscan.reader.domain.ai.AiProviderConfig
+import com.smartscan.reader.domain.ai.AiProviderType
+import com.smartscan.reader.domain.ai.AiTaskType
 import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.branding.AppIconManager
 import com.smartscan.reader.domain.branding.AppIconOption
@@ -125,12 +139,49 @@ fun SettingsScreen(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var apiKeyDraft by remember { mutableStateOf("") }
-    var modelDraft by remember { mutableStateOf(SettingsDataStore.DEFAULT_GEMINI_MODEL) }
     var aiVoiceModelDraft by remember { mutableStateOf(SettingsDataStore.DEFAULT_AI_VOICE_MODEL) }
     var aiVoiceEndpointDraft by remember { mutableStateOf("") }
-    var showApiKey by remember { mutableStateOf(false) }
     var includeApiKeyInBackup by remember { mutableStateOf(false) }
+    var editingProvider by remember { mutableStateOf<AiProviderConfig?>(null) }
+    var showAddProviderSheet by remember { mutableStateOf(false) }
+    var keyGuideProviderType by remember { mutableStateOf<AiProviderType?>(null) }
+    var showAdvancedRouting by remember { mutableStateOf(false) }
+    var showExportAiDialog by remember { mutableStateOf(false) }
+    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
+    var showImportAiDialog by remember { mutableStateOf(false) }
+    var importedJsonDraft by remember { mutableStateOf("") }
+
+    val exportAiConfigLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportAiConfigToStream(
+                outputStreamProvider = { context.contentResolver.openOutputStream(uri) },
+                password = pendingExportPassword
+            )
+        }
+        pendingExportPassword = null
+    }
+
+    val importAiConfigLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    .orEmpty()
+            }.onSuccess { content ->
+                if (content.isNotBlank()) {
+                    importedJsonDraft = content
+                    showImportAiDialog = true
+                } else {
+                    viewModel.showStatusMessage("File cấu hình đã chọn đang trống.")
+                }
+            }.onFailure { err ->
+                viewModel.showStatusMessage("Không thể đọc file cấu hình: ${err.message ?: "Lỗi"}")
+            }
+        }
+    }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip")
@@ -164,13 +215,9 @@ fun SettingsScreen(
     }
 
     LaunchedEffect(
-        state.settings.geminiApiKey,
-        state.settings.geminiModel,
         state.settings.aiVoiceModel,
         state.settings.aiVoiceEndpoint
     ) {
-        apiKeyDraft = state.settings.geminiApiKey
-        modelDraft = state.settings.geminiModel
         aiVoiceModelDraft = state.settings.aiVoiceModel
         aiVoiceEndpointDraft = state.settings.aiVoiceEndpoint
     }
@@ -180,9 +227,6 @@ fun SettingsScreen(
         snackbarHostState.showSnackbar(message)
         viewModel.consumeStatusMessage()
     }
-
-    val hasUnsavedChanges = apiKeyDraft.trim() != state.settings.geminiApiKey ||
-        SettingsDataStore.sanitizeModelName(modelDraft) != state.settings.geminiModel
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -364,11 +408,11 @@ fun SettingsScreen(
                 )
             }
 
-            // 1. OCR & Gemini API (BYOK)
+            // 1. Đa AI Provider Mở & OCR (BYOK, mã hóa Android Keystore)
             SettingsCard(
                 icon = Icons.Rounded.AutoAwesome,
-                title = "OCR & Gemini API (BYOK)",
-                subtitle = "API Key được lưu cục bộ trên máy, không gửi đi nơi nào khác ngoài Gemini API."
+                title = "Đa AI Provider & OCR (BYOK)",
+                subtitle = "Hỗ trợ nhiều hãng AI cùng lúc, tự động dự phòng 404/429. Toàn bộ API Key được mã hóa bằng Android Keystore."
             ) {
                 Text(
                     text = "Chế độ OCR mặc định",
@@ -389,15 +433,9 @@ fun SettingsScreen(
                             .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.Top
                     ) {
-                        RadioButton(
-                            selected = selected,
-                            onClick = null
-                        )
+                        RadioButton(selected = selected, onClick = null)
                         Column(modifier = Modifier.padding(start = 10.dp)) {
-                            Text(
-                                text = mode.displayName,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
+                            Text(text = mode.displayName, style = MaterialTheme.typography.bodyMedium)
                             Text(
                                 text = mode.description,
                                 style = MaterialTheme.typography.bodySmall,
@@ -407,216 +445,327 @@ fun SettingsScreen(
                     }
                 }
 
-                if (state.settings.defaultOcrMode == OcrMode.GEMINI_PRO && !state.settings.hasGeminiApiKey) {
+                if (state.settings.defaultOcrMode == OcrMode.GEMINI_PRO && !state.settings.hasAnyVisionAiProvider) {
                     Spacer(modifier = Modifier.height(4.dp))
+                    StatusBanner(
+                        isError = true,
+                        message = "Chưa có AI Provider hỗ trợ Vision OCR đang bật. Hãy thêm API Key (Gemini / OpenRouter / OpenAI / Claude...) bên dưới."
+                    )
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                val effectiveProviders = state.settings.effectiveProviderConfigs().sortedBy { it.priority }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Danh sách AI Provider (${effectiveProviders.size})",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    TextButton(
+                        onClick = {
+                            viewModel.resetProviderEditorState()
+                            editingProvider = null
+                            showAddProviderSheet = true
+                        }
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Thêm AI")
+                    }
+                }
+
+                if (effectiveProviders.isEmpty()) {
                     Surface(
-                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Chưa có API Key nào — app vẫn hoạt động hoàn toàn Offline (ML Kit OCR, Dịch & TTS thiết bị).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Mới bắt đầu? Thử Google Gemini hoặc OpenRouter (có hạn mức miễn phí).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { keyGuideProviderType = AiProviderType.GEMINI },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("? HD Gemini", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { keyGuideProviderType = AiProviderType.OPENROUTER },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("? HD OpenRouter", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        effectiveProviders.forEachIndexed { idx, provider ->
+                            val hasKey = provider.encryptedApiKey.isNotBlank()
+                            val credentialLabel = when {
+                                hasKey -> "Đã mã hóa Keystore"
+                                !provider.type.requiresApiKey -> "Local / Không cần Key"
+                                else -> "Chưa có API Key"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (provider.enabled) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    }
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "#${idx + 1} • ${provider.displayName}",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = buildString {
+                                                    append(provider.type.shortLabel)
+                                                    val m = provider.effectiveModel()
+                                                    if (m.isNotBlank()) append(" • $m")
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = credentialLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (hasKey || !provider.type.requiresApiKey) {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                } else {
+                                                    MaterialTheme.colorScheme.error
+                                                }
+                                            )
+                                        }
+                                        Switch(
+                                            checked = provider.enabled,
+                                            onCheckedChange = { enabled ->
+                                                viewModel.toggleAiProviderEnabled(provider.id, enabled)
+                                            }
+                                        )
+                                    }
+
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        TextButton(
+                                            onClick = { keyGuideProviderType = provider.type }
+                                        ) {
+                                            Icon(
+                                                Icons.AutoMirrored.Rounded.HelpOutline,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Hướng dẫn lấy Key", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                viewModel.resetProviderEditorState()
+                                                editingProvider = provider
+                                                showAddProviderSheet = true
+                                            }
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Edit,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Sửa", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        if (effectiveProviders.size > 1) {
+                                            IconButton(
+                                                onClick = { viewModel.moveAiProviderPriority(provider.id, moveUp = true) },
+                                                enabled = idx > 0,
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.ArrowUpward,
+                                                    contentDescription = "Ưu tiên cao hơn",
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { viewModel.moveAiProviderPriority(provider.id, moveUp = false) },
+                                                enabled = idx < effectiveProviders.lastIndex,
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.ArrowDownward,
+                                                    contentDescription = "Ưu tiên thấp hơn",
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { viewModel.deleteAiProvider(provider.id) },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.DeleteOutline,
+                                                contentDescription = "Xóa provider",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Auto-Fallback & Routing nâng cao
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(
-                            text = "Bạn đang chọn AI OCR Pro nhưng chưa lưu Gemini API Key. Hãy nhập key bên dưới.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            text = "Tự động chuyển dự phòng (Auto-Fallback)",
+                            style = MaterialTheme.typography.bodyMedium
                         )
+                        Text(
+                            text = "Khi model chính lỗi 404 / hết quota 429, tự thử sang provider kế tiếp (hoặc ML Kit Offline).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = state.settings.aiTaskRouting.autoFallbackEnabled,
+                        onCheckedChange = { enabled ->
+                            viewModel.updateAiTaskRouting(
+                                state.settings.aiTaskRouting.copy(autoFallbackEnabled = enabled)
+                            )
+                        }
+                    )
+                }
+
+                if (effectiveProviders.size > 1) {
+                    TextButton(onClick = { showAdvancedRouting = !showAdvancedRouting }) {
+                        Text(
+                            if (showAdvancedRouting) "Ẩn Routing nâng cao theo tác vụ"
+                            else "Tùy chỉnh Provider riêng cho OCR / Dịch / Giọng đọc"
+                        )
+                    }
+                    if (showAdvancedRouting) {
+                        val routing = state.settings.aiTaskRouting
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TaskRoutingSelectorRow(
+                                label = "Mặc định",
+                                selectedId = routing.defaultProviderId,
+                                providers = effectiveProviders,
+                                onSelect = { id ->
+                                    viewModel.updateAiTaskRouting(routing.copy(defaultProviderId = id))
+                                }
+                            )
+                            TaskRoutingSelectorRow(
+                                label = "Vision OCR",
+                                selectedId = routing.visionProviderId,
+                                providers = effectiveProviders.filter { it.type.supportsTask(AiTaskType.VISION_OCR) },
+                                onSelect = { id ->
+                                    viewModel.updateAiTaskRouting(routing.copy(visionProviderId = id))
+                                }
+                            )
+                            TaskRoutingSelectorRow(
+                                label = "Dịch & Đặt tên",
+                                selectedId = routing.textProviderId,
+                                providers = effectiveProviders.filter { it.type.supportsTask(AiTaskType.TEXT_TRANSLATE_NAME) },
+                                onSelect = { id ->
+                                    viewModel.updateAiTaskRouting(routing.copy(textProviderId = id))
+                                }
+                            )
+                            TaskRoutingSelectorRow(
+                                label = "Giọng đọc AI",
+                                selectedId = routing.audioProviderId,
+                                providers = effectiveProviders.filter { it.type.supportsTask(AiTaskType.AUDIO_TTS) },
+                                onSelect = { id ->
+                                    viewModel.updateAiTaskRouting(routing.copy(audioProviderId = id))
+                                }
+                            )
+                        }
                     }
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
-                OutlinedTextField(
-                    value = apiKeyDraft,
-                    onValueChange = { apiKeyDraft = it },
-                    label = { Text("Gemini API Key") },
-                    placeholder = { Text("AIza...") },
-                    singleLine = true,
-                    visualTransformation = if (showApiKey) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    trailingIcon = {
-                        IconButton(onClick = { showApiKey = !showApiKey }) {
-                            Icon(
-                                imageVector = if (showApiKey) {
-                                    Icons.Rounded.VisibilityOff
-                                } else {
-                                    Icons.Rounded.Visibility
-                                },
-                                contentDescription = if (showApiKey) "Ẩn API Key" else "Hiện API Key"
-                            )
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
+                // Import / Export bộ API riêng biệt
+                Text(
+                    text = "Chuyển máy / Sao lưu bộ API Key (.json)",
+                    style = MaterialTheme.typography.titleSmall
                 )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedTextField(
-                        value = modelDraft,
-                        onValueChange = { modelDraft = it },
-                        label = { Text("Gemini Model") },
-                        singleLine = true,
+                    OutlinedButton(
+                        onClick = { showExportAiDialog = true },
+                        enabled = effectiveProviders.isNotEmpty(),
                         modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                OutlinedButton(
-                    onClick = { viewModel.loadAvailableModels(apiKeyDraft) },
-                    enabled = !state.isLoadingModels && apiKeyDraft.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (state.isLoadingModels) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Đang tải danh sách Model...")
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
+                    ) {
+                        Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Tải danh sách Model")
-                    }
-                }
-
-                state.modelsLoadError?.let { err ->
-                    Spacer(modifier = Modifier.height(6.dp))
-                    StatusBanner(isError = true, message = err)
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                if (state.availableModels.isNotEmpty()) {
-                    Text(
-                        text = "Model còn hoạt động của Key (${state.availableModels.size})",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        state.availableModels.take(12).forEach { modelInfo ->
-                            FilterChip(
-                                selected = SettingsDataStore.sanitizeModelName(modelDraft) == modelInfo.id,
-                                onClick = { modelDraft = modelInfo.id },
-                                label = {
-                                    Text(
-                                        text = modelInfo.id,
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                }
-                            )
-                        }
-                    }
-                } else {
-                    Text(
-                        text = "Gợi ý mặc định (bấm \"Tải danh sách Model\" để lấy danh sách sống từ Key)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        SettingsDataStore.PRESET_GEMINI_MODELS.forEach { preset ->
-                            FilterChip(
-                                selected = SettingsDataStore.sanitizeModelName(modelDraft) == preset,
-                                onClick = { modelDraft = preset },
-                                label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Button(
-                        onClick = { viewModel.saveGeminiConfig(apiKeyDraft, modelDraft) },
-                        enabled = hasUnsavedChanges || apiKeyDraft.isNotBlank(),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Lưu cấu hình")
+                        Text("Xuất API", maxLines = 1)
                     }
                     OutlinedButton(
-                        onClick = { viewModel.testGeminiConnection(apiKeyDraft, modelDraft) },
-                        enabled = state.keyCheckStatus !is KeyCheckStatus.Checking && apiKeyDraft.isNotBlank(),
+                        onClick = {
+                            importedJsonDraft = ""
+                            showImportAiDialog = true
+                        },
                         modifier = Modifier.weight(1f)
                     ) {
-                        if (state.keyCheckStatus is KeyCheckStatus.Checking) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Đang thử...")
-                        } else {
-                            Text("Kiểm tra Key")
-                        }
+                        Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Nhập API", maxLines = 1)
                     }
                 }
-
-                if (state.settings.hasGeminiApiKey) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TextButton(
-                            onClick = {
-                                apiKeyDraft = ""
-                                viewModel.clearGeminiApiKey()
-                            }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Xóa API Key", color = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                }
-
-                when (val status = state.keyCheckStatus) {
-                    is KeyCheckStatus.Success -> {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        StatusBanner(
-                            isError = false,
-                            message = status.message
-                        )
-                    }
-                    is KeyCheckStatus.Error -> {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        StatusBanner(
-                            isError = true,
-                            message = status.message
-                        )
-                    }
-                    else -> Unit
+                state.portabilityMessage?.let { msg ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    StatusBanner(isError = state.portabilityIsError, message = msg)
                 }
             }
 
@@ -750,10 +899,10 @@ fun SettingsScreen(
 
                 if (state.settings.voiceProviderMode == VoiceProviderMode.AI_PREFERRED) {
                     Spacer(modifier = Modifier.height(6.dp))
-                    if (!state.settings.hasGeminiApiKey && state.settings.aiVoiceEndpoint.isBlank()) {
+                    if (!state.settings.hasAnyAudioAiProvider && state.settings.aiVoiceEndpoint.isBlank()) {
                         StatusBanner(
                             isError = true,
-                            message = "Chưa nhập Gemini API Key. Các câu đã lưu cache vẫn phát offline; câu mới sẽ tự về giọng đọc thiết bị."
+                            message = "Chưa có AI Provider hỗ trợ Audio TTS (Gemini / OpenAI / Groq). Các câu đã lưu cache vẫn phát offline; câu mới sẽ tự về giọng đọc thiết bị."
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                     }
@@ -912,7 +1061,7 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Text(
-                            text = "Đọc dòng tiêu đề trang 1 kèm ngày tháng (dd-MM-yyyy), có thể đổi tên lại nhanh.",
+                            text = "Đọc tiêu đề/số hiệu trang 1 theo chuẩn 261221_QD_125_Phe duyet du an hoặc 261221_Hoa don dien luc thang 12.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -921,6 +1070,75 @@ fun SettingsScreen(
                         checked = state.settings.autoNameAfterScan,
                         onCheckedChange = viewModel::setAutoNameAfterScan
                     )
+                }
+
+                if (state.settings.autoNameAfterScan) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Bỏ dấu tiếng Việt khi đặt tên",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = "Giữ khoảng trắng tự nhiên phần trích yếu sau dấu _ (VD: Phe duyet du an).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.settings.namingStripAccents,
+                            onCheckedChange = viewModel::setNamingStripAccents
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Ưu tiên ngày ban hành trên văn bản",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = "Trích ngày ký trên trang 1 (VD: ngày 15 tháng 12 năm 2026 → 261215), không có thì dùng ngày quét.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.settings.namingPreferDocumentDate,
+                            onCheckedChange = viewModel::setNamingPreferDocumentDate
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Dùng AI đặt tên & tóm tắt khi có Key",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = "Phân tích thông minh cả hồ sơ phi văn bản (hóa đơn, bản vẽ, ảnh chụp) và lưu tóm tắt 1 dòng.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.settings.namingUseAiWhenAvailable,
+                            onCheckedChange = viewModel::setNamingUseAiWhenAvailable
+                        )
+                    }
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
@@ -1439,6 +1657,117 @@ fun SettingsScreen(
             onDismiss = { viewModel.dismissUpdateDialog() },
             onShowMessage = { viewModel.showStatusMessage(it) }
         )
+    }
+
+    if (showAddProviderSheet) {
+        val currentConfig = editingProvider
+        val initialKey = remember(currentConfig) {
+            currentConfig?.let { viewModel.decryptProviderKey(it.encryptedApiKey) }.orEmpty()
+        }
+        AiProviderEditorSheet(
+            initialConfig = currentConfig,
+            initialPlainApiKey = initialKey,
+            loadedModels = state.providerModels,
+            isLoadingModels = state.isLoadingProviderModels,
+            modelsError = state.providerModelsError,
+            checkStatus = state.providerCheckStatus,
+            onLoadModels = { cfg, rawKey -> viewModel.loadModelsForProvider(cfg, rawKey) },
+            onTestConnection = { cfg, rawKey -> viewModel.testProviderConnection(cfg, rawKey) },
+            onOpenKeyGuide = { guideType -> keyGuideProviderType = guideType },
+            onSave = { cfg, rawKey ->
+                viewModel.saveAiProvider(cfg, rawKey)
+                showAddProviderSheet = false
+                editingProvider = null
+            },
+            onDismiss = {
+                showAddProviderSheet = false
+                editingProvider = null
+            }
+        )
+    }
+
+    keyGuideProviderType?.let { guideType ->
+        AiKeyGuideSheet(
+            providerType = guideType,
+            onDismiss = { keyGuideProviderType = null },
+            onMessage = { viewModel.showStatusMessage(it) }
+        )
+    }
+
+    if (showExportAiDialog) {
+        ExportAiConfigDialog(
+            onExportFile = { pw ->
+                pendingExportPassword = pw
+                showExportAiDialog = false
+                exportAiConfigLauncher.launch(AiConfigPortability.buildExportFileName())
+            },
+            onCopyJson = { pw ->
+                viewModel.buildExportedAiConfigJson(pw)
+                    .onSuccess { jsonText ->
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("SmartScan AI Config", jsonText))
+                        viewModel.showStatusMessage(
+                            if (!pw.isNullOrEmpty()) "Đã sao chép JSON mã hóa AES-256-GCM" else "Đã sao chép JSON cấu hình AI"
+                        )
+                        showExportAiDialog = false
+                    }
+                    .onFailure { err ->
+                        viewModel.showStatusMessage(err.message ?: "Không thể xuất JSON.")
+                    }
+            },
+            onDismiss = { showExportAiDialog = false }
+        )
+    }
+
+    if (showImportAiDialog) {
+        ImportAiConfigDialog(
+            initialRawJson = importedJsonDraft,
+            onPickFile = {
+                showImportAiDialog = false
+                importAiConfigLauncher.launch(
+                    arrayOf("application/json", "text/plain", "application/octet-stream")
+                )
+            },
+            onInspect = { raw -> viewModel.inspectAiConfigJson(raw) },
+            onImportConfirm = { raw, pw, replace ->
+                viewModel.importAiConfigJson(raw, pw, replace)
+            },
+            onDismiss = { showImportAiDialog = false }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TaskRoutingSelectorRow(
+    label: String,
+    selectedId: String,
+    providers: List<AiProviderConfig>,
+    onSelect: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            FilterChip(
+                selected = selectedId.isBlank(),
+                onClick = { onSelect("") },
+                label = { Text("Tự động / Mặc định", style = MaterialTheme.typography.labelSmall) }
+            )
+            providers.forEach { p ->
+                FilterChip(
+                    selected = selectedId == p.id,
+                    onClick = { onSelect(p.id) },
+                    label = { Text(p.displayName, style = MaterialTheme.typography.labelSmall) }
+                )
+            }
+        }
     }
 }
 

@@ -15,6 +15,12 @@ import com.smartscan.reader.data.remote.GeminiOcrApi
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.StorageStats
 import com.smartscan.reader.data.repository.TranslationRepository
+import com.smartscan.reader.domain.ai.AiConfigPortability
+import com.smartscan.reader.domain.ai.AiModelInfo
+import com.smartscan.reader.domain.ai.AiProviderConfig
+import com.smartscan.reader.domain.ai.AiServiceGateway
+import com.smartscan.reader.domain.ai.AiTaskRouting
+import com.smartscan.reader.domain.ai.ImportInspection
 import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
@@ -76,6 +82,12 @@ data class SettingsUiState(
     val availableModels: List<GeminiModelInfo> = emptyList(),
     val isLoadingModels: Boolean = false,
     val modelsLoadError: String? = null,
+    val providerModels: List<AiModelInfo> = emptyList(),
+    val isLoadingProviderModels: Boolean = false,
+    val providerModelsError: String? = null,
+    val providerCheckStatus: KeyCheckStatus = KeyCheckStatus.Idle,
+    val portabilityMessage: String? = null,
+    val portabilityIsError: Boolean = false,
     val ttsState: TtsPlaybackState = TtsPlaybackState(),
     val isCreatingSample: Boolean = false,
     val backupStatus: BackupStatusMessage = BackupStatusMessage.Idle,
@@ -91,6 +103,7 @@ class SettingsViewModel(
     private val translationRepository: TranslationRepository,
     private val offlineTranslator: OfflineTranslator,
     private val geminiApi: GeminiOcrApi,
+    private val aiGateway: AiServiceGateway? = null,
     private val ttsManager: EnglishTtsManager? = null,
     private val aiVoiceManager: AiVoiceTtsManager? = null,
     private val backupRestoreManager: BackupRestoreManager? = null,
@@ -570,6 +583,267 @@ class SettingsViewModel(
         }
     }
 
+    fun setNamingStripAccents(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setNamingStripAccents(enabled)
+        }
+    }
+
+    fun setNamingPreferDocumentDate(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setNamingPreferDocumentDate(enabled)
+        }
+    }
+
+    fun setNamingUseAiWhenAvailable(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setNamingUseAiWhenAvailable(enabled)
+        }
+    }
+
+    // region Đa AI Provider & Import/Export API
+    fun decryptProviderKey(encryptedValue: String): String {
+        return settingsDataStore.decryptApiKey(encryptedValue)
+    }
+
+    fun resetProviderEditorState() {
+        _uiState.update {
+            it.copy(
+                providerModels = emptyList(),
+                isLoadingProviderModels = false,
+                providerModelsError = null,
+                providerCheckStatus = KeyCheckStatus.Idle
+            )
+        }
+    }
+
+    fun saveAiProvider(config: AiProviderConfig, rawApiKey: String) {
+        viewModelScope.launch {
+            settingsDataStore.upsertAiProvider(config, rawApiKeyOverride = rawApiKey)
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Đã lưu ${config.displayName}" +
+                        if (config.selectedModel.isNotBlank()) " (${config.selectedModel})" else ""
+                )
+            }
+        }
+    }
+
+    fun toggleAiProviderEnabled(providerId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val current = _uiState.value.settings.aiProviders
+            val updated = current.map { if (it.id == providerId) it.copy(enabled = enabled) else it }
+            settingsDataStore.setAiProviders(updated)
+        }
+    }
+
+    fun moveAiProviderPriority(providerId: String, moveUp: Boolean) {
+        viewModelScope.launch {
+            val sorted = _uiState.value.settings.aiProviders.sortedBy { it.priority }.toMutableList()
+            val idx = sorted.indexOfFirst { it.id == providerId }
+            if (idx < 0) return@launch
+            val targetIdx = if (moveUp) idx - 1 else idx + 1
+            if (targetIdx !in sorted.indices) return@launch
+            val item = sorted.removeAt(idx)
+            sorted.add(targetIdx, item)
+            settingsDataStore.setAiProviders(sorted)
+        }
+    }
+
+    fun deleteAiProvider(providerId: String) {
+        viewModelScope.launch {
+            settingsDataStore.deleteAiProvider(providerId)
+            _uiState.update { it.copy(statusMessage = "Đã xóa cấu hình AI Provider") }
+        }
+    }
+
+    fun updateAiTaskRouting(routing: AiTaskRouting) {
+        viewModelScope.launch {
+            settingsDataStore.setAiTaskRouting(routing)
+        }
+    }
+
+    fun loadModelsForProvider(config: AiProviderConfig, rawApiKey: String) {
+        val gateway = aiGateway ?: return
+        if (config.type.requiresApiKey && rawApiKey.isBlank()) {
+            _uiState.update {
+                it.copy(providerModelsError = "Vui lòng nhập API Key cho ${config.displayName} trước khi tải model.")
+            }
+            return
+        }
+        if (_uiState.value.isLoadingProviderModels) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingProviderModels = true,
+                    providerModelsError = null
+                )
+            }
+            gateway.listModels(config, rawApiKeyOverride = rawApiKey.trim())
+                .onSuccess { models ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingProviderModels = false,
+                            providerModels = models,
+                            providerModelsError = null,
+                            statusMessage = "Đã tải ${models.size} model từ ${config.displayName}"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingProviderModels = false,
+                            providerModelsError = err.message ?: "Không thể tải danh sách model."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun testProviderConnection(config: AiProviderConfig, rawApiKey: String) {
+        val gateway = aiGateway ?: return
+        if (config.type.requiresApiKey && rawApiKey.isBlank()) {
+            _uiState.update {
+                it.copy(providerCheckStatus = KeyCheckStatus.Error("Vui lòng nhập API Key trước khi kiểm tra."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    providerCheckStatus = KeyCheckStatus.Checking,
+                    providerModelsError = null
+                )
+            }
+            gateway.verifyProvider(config, rawApiKeyOverride = rawApiKey.trim())
+                .onSuccess { res ->
+                    val message = if (res.autoSwitched) {
+                        "Kết nối tốt (${res.availableModels.size} model). Model \"${res.requestedModel}\" không có sẵn, gợi ý \"${res.resolvedModel}\"."
+                    } else {
+                        "Kết nối thành công (${res.availableModels.size} model). Sẵn sàng dùng \"${res.resolvedModel}\"."
+                    }
+                    _uiState.update {
+                        it.copy(
+                            providerModels = res.availableModels,
+                            providerCheckStatus = KeyCheckStatus.Success(
+                                message = message,
+                                resolvedModel = res.resolvedModel
+                            )
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            providerCheckStatus = KeyCheckStatus.Error(
+                                err.message ?: "Không thể kết nối tới ${config.displayName}."
+                            )
+                        )
+                    }
+                }
+        }
+    }
+
+    fun buildExportedAiConfigJson(password: String?): Result<String> = runCatching {
+        val s = _uiState.value.settings
+        AiConfigPortability.exportToJson(
+            providers = s.effectiveProviderConfigs(),
+            routing = s.aiTaskRouting,
+            decryptKey = { encrypted -> settingsDataStore.decryptApiKey(encrypted) },
+            password = password
+        )
+    }
+
+    fun exportAiConfigToStream(
+        outputStreamProvider: () -> OutputStream?,
+        password: String?
+    ) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val jsonText = buildExportedAiConfigJson(password).getOrThrow()
+                    val stream = outputStreamProvider()
+                        ?: error("Không thể mở tệp đích để lưu cấu hình AI.")
+                    stream.use { out ->
+                        out.write(jsonText.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                    !password.isNullOrEmpty()
+                }
+            }
+            result.onSuccess { encrypted ->
+                val note = if (encrypted) " (đã mã hóa AES-256-GCM)" else " (JSON thuần)"
+                val msg = "Đã xuất bộ cấu hình AI API$note."
+                _uiState.update {
+                    it.copy(
+                        portabilityMessage = msg,
+                        portabilityIsError = false,
+                        statusMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        portabilityMessage = err.message ?: "Xuất cấu hình AI thất bại.",
+                        portabilityIsError = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun inspectAiConfigJson(rawJson: String): Result<ImportInspection> {
+        return AiConfigPortability.inspectImportJson(rawJson)
+    }
+
+    fun importAiConfigJson(
+        rawJson: String,
+        password: String?,
+        replaceExisting: Boolean
+    ): Result<String> {
+        val parsedResult = AiConfigPortability.importFromJson(rawJson, password)
+        val bundle = parsedResult.getOrElse { err ->
+            _uiState.update {
+                it.copy(
+                    portabilityMessage = err.message ?: "Không thể nhập cấu hình AI.",
+                    portabilityIsError = true
+                )
+            }
+            return Result.failure(err)
+        }
+        val current = _uiState.value.settings
+        val merge = AiConfigPortability.mergeProviders(
+            existing = current.effectiveProviderConfigs(),
+            existingRouting = current.aiTaskRouting,
+            importedBundle = bundle,
+            encryptKey = { plain -> settingsDataStore.encryptApiKey(plain) },
+            decryptKey = { enc -> settingsDataStore.decryptApiKey(enc) },
+            replaceExisting = replaceExisting
+        )
+        viewModelScope.launch {
+            settingsDataStore.setAiProviders(merge.mergedProviders)
+            settingsDataStore.setAiTaskRouting(merge.resolvedRouting)
+        }
+        val summary = buildString {
+            append(if (replaceExisting) "Đã thay thế bằng " else "Đã nhập/gộp thêm ")
+            append("${merge.addedCount} AI Provider")
+            if (merge.skippedDuplicateCount > 0) {
+                append(" (bỏ qua ${merge.skippedDuplicateCount} trùng)")
+            }
+            append(".")
+        }
+        _uiState.update {
+            it.copy(
+                portabilityMessage = summary,
+                portabilityIsError = false,
+                statusMessage = summary
+            )
+        }
+        return Result.success(summary)
+    }
+    // endregion
+
     fun setAutoOcrAfterImport(enabled: Boolean) {
         viewModelScope.launch {
             settingsDataStore.setAutoOcrAfterImport(enabled)
@@ -699,6 +973,7 @@ class SettingsViewModel(
             translationRepository: TranslationRepository,
             offlineTranslator: OfflineTranslator,
             geminiApi: GeminiOcrApi,
+            aiGateway: AiServiceGateway? = null,
             ttsManager: EnglishTtsManager? = null,
             aiVoiceManager: AiVoiceTtsManager? = null,
             backupRestoreManager: BackupRestoreManager? = null,
@@ -715,6 +990,7 @@ class SettingsViewModel(
                     translationRepository = translationRepository,
                     offlineTranslator = offlineTranslator,
                     geminiApi = geminiApi,
+                    aiGateway = aiGateway,
                     ttsManager = ttsManager,
                     aiVoiceManager = aiVoiceManager,
                     backupRestoreManager = backupRestoreManager,

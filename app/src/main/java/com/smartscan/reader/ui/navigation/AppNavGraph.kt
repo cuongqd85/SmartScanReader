@@ -194,6 +194,7 @@ fun AppNavGraph(
                             settingsDataStore = container.settingsDataStore,
                             sampleDocumentGenerator = container.sampleDocumentGenerator,
                             smartTitleGenerator = container.smartTitleGenerator,
+                            aiDocumentNamingService = container.aiDocumentNamingService,
                             ocrRepository = container.ocrRepository
                         )
                     )
@@ -232,6 +233,7 @@ fun AppNavGraph(
                             translationRepository = container.translationRepository,
                             offlineTranslator = container.mlKitTranslator,
                             geminiApi = container.geminiClient,
+                            aiGateway = container.aiServiceGateway,
                             ttsManager = container.ttsManager,
                             aiVoiceManager = container.aiVoiceTtsManager,
                             backupRestoreManager = container.backupRestoreManager,

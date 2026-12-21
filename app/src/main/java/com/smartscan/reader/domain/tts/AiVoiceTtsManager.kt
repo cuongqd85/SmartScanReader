@@ -5,6 +5,7 @@ import android.media.MediaPlayer
 import android.media.PlaybackParams
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.domain.ai.AiServiceGateway
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -245,16 +246,25 @@ class AiVoiceTtsManager(
     private val synthesizer: AiSpeechSynthesizer,
     private val settingsProvider: suspend () -> AppSettings,
     private val audioPlayer: WavAudioPlayer = AndroidWavAudioPlayer(),
-    private val maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES
+    private val maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
+    private val aiGateway: AiServiceGateway? = null
 ) {
 
     init {
         cacheDir.mkdirs()
     }
 
-    fun cacheFileForKey(cacheKey: String): File {
+    fun cacheFileForKey(cacheKey: String, extension: String = "wav"): File {
         cacheDir.mkdirs()
-        return File(cacheDir, "$cacheKey.wav")
+        return File(cacheDir, "$cacheKey.$extension")
+    }
+
+    private fun findCachedAudioFile(cacheKey: String): File? {
+        val wav = cacheFileForKey(cacheKey, "wav")
+        if (wav.exists() && wav.length() > 44L) return wav
+        val mp3 = cacheFileForKey(cacheKey, "mp3")
+        if (mp3.exists() && mp3.length() > 44L) return mp3
+        return null
     }
 
     suspend fun getOrSynthesizeAudio(
@@ -279,34 +289,53 @@ class AiVoiceTtsManager(
             voiceName = voiceName,
             customEndpoint = customEndpoint
         )
-        val cachedFile = cacheFileForKey(key)
-        if (cachedFile.exists() && cachedFile.length() > 44L) {
+        val cachedFile = findCachedAudioFile(key)
+        if (cachedFile != null) {
             runCatching { cachedFile.setLastModified(System.currentTimeMillis()) }
             return@withContext Result.success(ResolvedAiAudio(audioFile = cachedFile, fromCache = true))
         }
 
-        if (settings.geminiApiKey.isBlank() && customEndpoint.isBlank()) {
+        val canUseGateway = aiGateway != null && (settings.hasAnyAudioAiProvider || customEndpoint.isNotBlank())
+        if (!canUseGateway && settings.geminiApiKey.isBlank() && customEndpoint.isBlank()) {
             return@withContext Result.failure(
-                IllegalStateException("Chưa cấu hình Gemini API Key cho giọng đọc AI.")
+                IllegalStateException("Chưa cấu hình AI API Key cho giọng đọc AI.")
             )
         }
 
-        val synthResult = synthesizer.synthesizeSpeech(
-            apiKey = settings.geminiApiKey,
-            model = effectiveModel,
-            text = cleanText,
-            voiceName = voiceName,
-            customEndpoint = customEndpoint
-        )
+        val synthResult = if (canUseGateway) {
+            aiGateway.synthesizeSpeech(
+                text = cleanText,
+                voiceName = voiceName,
+                modelOverride = settings.aiVoiceModel.trim().takeIf {
+                    it.isNotEmpty() && it != SettingsDataStore.DEFAULT_AI_VOICE_MODEL
+                }.orEmpty(),
+                customEndpoint = customEndpoint
+            ).map { it.value }
+        } else {
+            synthesizer.synthesizeSpeech(
+                apiKey = settings.geminiApiKey,
+                model = effectiveModel,
+                text = cleanText,
+                voiceName = voiceName,
+                customEndpoint = customEndpoint
+            )
+        }
         val audio = synthResult.getOrElse { err ->
             return@withContext Result.failure(err)
         }
 
         if (audio.wavBytes.size <= 44) {
             return@withContext Result.failure(
-                IllegalStateException("Phản hồi audio từ Gemini AI không hợp lệ hoặc trống.")
+                IllegalStateException("Phản hồi audio từ AI không hợp lệ hoặc trống.")
             )
         }
+
+        val targetExt = if (audio.mimeType.contains("mpeg", true) || audio.mimeType.contains("mp3", true)) {
+            "mp3"
+        } else {
+            "wav"
+        }
+        val targetFile = cacheFileForKey(key, targetExt)
 
         runCatching {
             val tmpFile = File(cacheDir, "$key.tmp")
@@ -314,13 +343,13 @@ class AiVoiceTtsManager(
                 out.write(audio.wavBytes)
                 out.flush()
             }
-            if (cachedFile.exists()) cachedFile.delete()
-            if (!tmpFile.renameTo(cachedFile)) {
-                tmpFile.copyTo(cachedFile, overwrite = true)
+            if (targetFile.exists()) targetFile.delete()
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
                 tmpFile.delete()
             }
             evictIfNeeded(maxCacheBytes)
-            ResolvedAiAudio(audioFile = cachedFile, fromCache = false)
+            ResolvedAiAudio(audioFile = targetFile, fromCache = false)
         }
     }
 
@@ -339,8 +368,9 @@ class AiVoiceTtsManager(
 
     fun getCacheStats(): AudioCacheStats {
         if (!cacheDir.exists()) return AudioCacheStats(fileCount = 0, totalBytes = 0L)
-        val files = cacheDir.listFiles()?.filter { it.isFile && it.extension.equals("wav", ignoreCase = true) }
-            .orEmpty()
+        val files = cacheDir.listFiles()?.filter {
+            it.isFile && (it.extension.equals("wav", ignoreCase = true) || it.extension.equals("mp3", ignoreCase = true))
+        }.orEmpty()
         return AudioCacheStats(
             fileCount = files.size,
             totalBytes = files.sumOf { it.length() }
@@ -360,14 +390,16 @@ class AiVoiceTtsManager(
 
     internal fun evictIfNeeded(limitBytes: Long = maxCacheBytes) {
         if (!cacheDir.exists()) return
-        val wavFiles = cacheDir.listFiles()
-            ?.filter { it.isFile && it.extension.equals("wav", ignoreCase = true) }
+        val audioFiles = cacheDir.listFiles()
+            ?.filter {
+                it.isFile && (it.extension.equals("wav", ignoreCase = true) || it.extension.equals("mp3", ignoreCase = true))
+            }
             ?.sortedBy { it.lastModified() }
             ?.toMutableList()
             ?: return
-        var total = wavFiles.sumOf { it.length() }
-        while (total > limitBytes && wavFiles.isNotEmpty()) {
-            val oldest = wavFiles.removeAt(0)
+        var total = audioFiles.sumOf { it.length() }
+        while (total > limitBytes && audioFiles.isNotEmpty()) {
+            val oldest = audioFiles.removeAt(0)
             val len = oldest.length()
             if (oldest.delete()) {
                 total -= len

@@ -620,7 +620,7 @@ fun DocumentDetailScreen(
                             fontSizeSp = state.settings.readerFontSizeSp,
                             readerTheme = state.settings.readerTheme,
                             defaultOcrMode = state.settings.defaultOcrMode,
-                            hasGeminiApiKey = state.settings.hasGeminiApiKey,
+                            hasGeminiApiKey = state.settings.hasAnyVisionAiProvider,
                             isOcrBusy = state.ocrProgress != null || state.busyMessage != null,
                             ttsState = state.ttsState,
                             learningState = state.learningState,
@@ -1222,7 +1222,7 @@ fun DocumentDetailScreen(
             sheetState = activeSheet,
             ttsState = state.ttsState,
             savedWordsLower = state.learningState.savedWordsLower,
-            hasGeminiApiKey = state.settings.hasGeminiApiKey,
+            hasGeminiApiKey = state.settings.hasAnyTextAiProvider,
             onDismiss = { viewModel.dismissSentenceSheet() },
             onCopyOriginal = { text ->
                 copyPlainText(context, "Câu tiếng Anh", text)
