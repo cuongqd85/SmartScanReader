@@ -693,3 +693,264 @@ Invoke-RestMethod -Method Post `
 >    - Xác minh `apksigner verify --verbose --print-certs` cho tất cả Release APKs (`standard` & `full`), tính SHA-256 và dung lượng thực tế.
 >    - Viết `docs/TEST_REPORT_v2.0.0.md`, cập nhật `PROJECT_PLAN.md` (hoàn thành 100% Đợt 13–15) & `README.md` (mô tả rõ 2 bản `Standard ~4.5 MB` vs `Full Offline ~11 MB`, chế độ Scan-first + Add-on Học Tiếng Anh, và tính năng Upload bài học/CSV).
 >    - Commit, `git push origin main`, tạo & đẩy tag `v2.0.0` (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`), và báo cáo tổng kết đầy đủ kèm link tạo GitHub Release `v2.0.0` cho người dùng.
+
+---
+
+## ĐỢT 16 (v2.1.0) — Hotfix Khẩn Cấp & Ổn Định Nền Tảng (Share, OAuth, Zoom/Overlay, Ảnh Gốc & Bảo Mật)
+
+- **Title:** `Đợt 16 (v2.1.0): SmartScan Reader — Sửa Triệt Để Share/OAuth/Zoom, Bảo Toàn Ảnh Gốc & Vá Bảo Mật`
+- **Tag:** `SmartScanReader`, `phase-16`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 16 (v2.1.0)** — chặng mở đầu cho chuỗi ổn định nền tảng & nâng cấp `v2.1.0` → `v2.4.0` của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md` (phần ĐỢT 16) trước khi code.
+>
+> **Lưu ý môi trường & quy chuẩn chung (áp dụng trên mọi máy Windows):**
+> - Tự chọn `$env:JAVA_HOME`: ưu tiên `"C:\Program Files\Android\Android Studio\jbr"`, nếu không có thì dùng `"$env:LOCALAPPDATA\Android\jdk-17"`.
+> - Đảm bảo `local.properties` trỏ đúng `sdk.dir` trên máy hiện tại (tuyệt đối không commit `local.properties` hay `*.jks`). Keystore ký Release ở `keystore/smartscan-release.jks`.
+> - Dùng `git` trong PATH hoặc `"$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe"`. Trước khi commit hãy kiểm tra `git status` sạch (nếu `.git/index` bị lệch do Google Drive sync mà working tree không đổi thì chạy `git reset` nhẹ trước khi `git add` đúng các file bạn đã sửa). Khi `git push`, đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - **Room `exportSchema = true`:** Luôn chạy các lệnh Gradle Debug / Test / Lint / Release / Flavor **tuần tự**, KHÔNG chạy song song nhiều task KSP. Giữ nguyên `android.enableResourceOptimizations=false` trong `gradle.properties`.
+>
+> **Phạm vi Đợt 16 (`v2.1.0`, `versionCode = 16`):**
+>
+> 1. **Sửa triệt để lỗi treo vĩnh viễn Share Intent & Cloud OAuth 2.0 Redirect + Nâng cấp toàn diện luồng Share:**
+>    - **Nguyên nhân gốc đã xác minh:** Trong `AppNavGraph.kt` (`L175-188` & `L211-220`), `LaunchedEffect(incomingShareIntent)` và `LaunchedEffect(oauthRedirectUri)` gọi `onConsume...()` (đặt `MutableStateFlow` về `null`) *trước* khi chạy tác vụ `suspend` trên IO/Network, làm Compose recompose với key `null` ở frame kế tiếp và **tự hủy coroutine giữa chừng**, khiến `shareBusyMessage` kẹt mãi trên `BusyProgressDialog` (`dismissOnBackPress = false`).
+>    - **Giải pháp kiến trúc:** Tạo `AppSessionViewModel` (scoped theo Activity, sống sót qua xoay màn hình!) để quản lý toàn bộ trạng thái & coroutine cho: Incoming Share (`sharePayload`, `shareBusyMessage`, `sharePostScanDraft`, `pendingShareSafCreate`, `shareJob` có thể hủy), OAuth 2.0 Callback (`handleOAuthRedirect`), và In-App Auto-Update (`autoUpdateInfo`, `autoDownloadState`, `autoDownloadJob`). Dùng `Channel(Channel.BUFFERED)` hoặc truyền trực tiếp lệnh từ `MainActivity` vào `AppSessionViewModel` (hoặc `onConsume` *sau khi* đã launch trên `viewModelScope` với `try { ... } finally { ... }`), đảm bảo KHÔNG BAO GIỜ tự hủy hoặc kẹt `BusyProgressDialog`.
+>    - **Sửa `MainActivity.kt`:** Không chặn vĩnh viễn cùng 1 file khi người dùng share/mở lại trong cùng phiên `singleTop` (chỉ chống xử lý lặp khi recreate bằng `savedInstanceState != null`, không dùng `lastHandledShareFingerprint` chặn `onNewIntent`).
+>    - **Mở rộng `AndroidManifest.xml` & `IncomingShareHandler.kt`:**
+>      - Hỗ trợ nhận PDF gửi với MIME `application/octet-stream` hoặc `*/*` (thêm hàm sniff magic bytes `%PDF-` trong `IncomingShareHandler`/`IncomingShareValidator`).
+>      - Hỗ trợ `ACTION_SEND_MULTIPLE` cho nhiều PDF hoặc hỗn hợp ảnh + PDF (nếu nhiều PDF thì nhập tuần tự hoặc hiển thị danh sách rõ ràng; nếu toàn ảnh giữ nguyên `IncomingShareSheet`).
+>      - Hỗ trợ ảnh `.heic` / `.heif` (nhận diện phần mở rộng & chuyển đổi/giải mã sạch bằng `ImageDecoder`/`BitmapFactory` khi cần thay vì gán sai đuôi `.jpg`).
+>      - Hỗ trợ nhận chia sẻ file `.txt`/`.md` và `ACTION_SEND` `text/plain` → đề xuất tạo nhanh bài học trong StudyHub (hoặc tài liệu văn bản) bằng `EnglishTextLessonImporter`.
+>      - Thêm callback tiến độ từng ảnh/file khi đọc share + cho phép nút **Hủy** trên hộp thoại chờ nhận tệp chia sẻ (`BusyProgressDialog` nhận tùy chọn `onCancel: (() -> Unit)? = null`).
+>      - Khi xác nhận nhập ảnh/PDF từ Share: tôn trọng `appSettings.pdfQualityPreset` và chạy `SmartTitleGenerator` / `AiDocumentNamingService` (khi bật `autoNameAfterScan`) đồng bộ với luồng Scan.
+>    - **Sửa `IncomingShareSheet.kt`:** Đổi `selectedDocId` thành `remember(payload.sessionId)` (không bị reset khi Room cập nhật nền); bọc bố cục ảnh bằng scroll hợp lý + `navigationBarsPadding()` để không bị cắt nút trên màn hình ngang/nhỏ.
+>
+> 2. **Sửa Viewer Zoom/Overlay & Bảo Toàn Chất Lượng Ảnh Gốc + Chống OOM + Ghi File Nguyên Tử:**
+>    - **`DocumentDetailScreen.kt` (`ZoomablePageImage` `L1557-1619`):** Chỉ gọi `change.consume()` khi `pointerCount >= 2` hoặc tổng khoảng kéo vượt `viewConfiguration.touchSlop`, để sự kiện chạm đứng yên vẫn đi tới `detectTapGestures` → khôi phục hoàn toàn **double-tap để thu nhỏ** và **chạm chọn khổ OCR Overlay khi đang phóng to**.
+>    - **`ImageFilterProcessor.kt`:**
+>      - Sửa `decodeSampledBitmap` (`L644-655`): chọn lũy thừa 2 lớn nhất sao cho kích thước giải mã vẫn `>= maxDimension`, sau đó scale chính xác xuống `maxDimension` bằng `Bitmap.createScaledBitmap` (tránh giảm 16× pixel như ảnh 2800×3800 tụt về 700×950 px).
+>      - Không phá hủy/ghi đè giảm chất lượng `originalFile` trong `autoDeskewFileIfNeeded` và `rotateImageFile` (giữ độ phân giải gốc & tránh cắt góc khi xoay góc nhỏ; deskew áp dụng lên bản hiển thị hoặc giữ canvas mở rộng hợp lý, chỉ giảm kích thước nếu thật sự vượt giới hạn an toàn như >3600 px).
+>      - Giảm đỉnh RAM trong `applySharpTextPixels` / `applyUnsharpMaskLuminance` / `applyBlackAndWhitePixels`: dùng `ByteArray` cho kênh luminance (`lum`/`horiz`/`blur`) và tái sử dụng mảng in-place thay vì giữ 8 mảng `IntArray`/`FloatArray` song song (~310 MB → <80 MB).
+>      - Sửa `writeBitmapAtomically`, `copyAtomically` (và tương tự ở `PdfBuilder.kt`, `SearchablePdfExporter.kt`, `BilingualPdfExporter.kt`): tạo file tạm tên duy nhất (`File.createTempFile`), gọi `fd.sync()`, và `renameTo(destinationFile)` trực tiếp **không** gọi `destinationFile.delete()` trước (fallback copy chỉ khi `renameTo` trả `false`). Xóa biến `matrix` thừa.
+>    - **`ImageQualityAnalyzer.kt`:** Sửa `ImageQualityResult.fromPersisted` (`L71-88`) khớp 100% logic của `analyzePixels` (`BLURRY in parsedIssues || score < 42 -> BLURRY`, `score < 65 || parsedIssues.isNotEmpty() -> BORDERLINE`), và chuẩn hóa kích thước bitmap phân tích về đúng `700 px` (không phụ thuộc bước nhảy lũy thừa 2).
+>    - **Xoay trang (`DocumentRepository.rotatePage` & `DocumentDetailViewModel.rotatePage` & `DocumentDetailScreen`):** Khi xoay trang 90°, xóa (hoặc xoay chuẩn 90° tọa độ) `ParagraphEntity` OCR cũ & reset `ocrStatus = NONE` nếu xóa, đồng thời đưa `rotationDegrees` và `lastModified` vào Coil `memoryCacheKey` / `diskCacheKey` để giữ-so-sánh `"So sánh"` luôn hiện đúng ảnh đã xoay.
+>
+> 3. **Vá Bảo Mật, Chống Crash Adapter AI & Auto Backup:**
+>    - **`SecretCipher.kt`:** Không bao giờ hạ cấp âm thầm về `PassThroughSecretCipher` trên Android production (chỉ dùng `PassThroughSecretCipher` khi inject từ JVM test). Xử lý khởi tạo Keystore lười (lazy retry), bắt `KeyPermanentlyInvalidatedException` / `AEADBadTagException` / `KeyStoreException` rõ ràng (không crash uncaught khi `encrypt`, và không nuốt âm thầm thành `""` mà có kết quả phân biệt/log cảnh báo).
+>    - **`SettingsScreen.kt` & `SettingsViewModel.kt` (Export AI có mật khẩu):** Chuyển trạng thái chờ xuất SAF (`pendingExportPassword` hoặc payload JSON đã mã hóa sẵn + cờ `requireEncryption`) vào `SettingsViewModel` (sống qua xoay màn hình) theo nguyên tắc **fail-closed**: nếu người dùng bật mã hóa mà mất mật khẩu/payload thì hủy và báo lỗi, tuyệt đối không ghi plaintext JSON.
+>    - **`OpenAiCompatibleAdapter.kt`, `AnthropicAdapter.kt`, `GeminiClient.kt`:** Đưa toàn bộ `Request.Builder().url(...).header(...)...build()` vào bên trong `runCatching` (và validate URL/header đầu vào) để không bao giờ crash app khi nhập sai Base URL / ký tự lạ trong API key/header.
+>    - **`SettingsDataStore.kt` & `AiServiceGateway.kt`:** Trong `setAiProviders()`, chỉ đồng bộ `KEY_GEMINI_API_KEY` từ provider Gemini **đang bật (`enabled = true`)**, ngược lại xóa rỗng `KEY_GEMINI_API_KEY = ""`. Trong `AppSettings`, chỉ fallback về `geminiApiKey` legacy khi `aiProviders.isEmpty()`. Trong `AiServiceGateway.resolveCandidates`, luôn giải mã `cfg.encryptedApiKey` của từng provider (không ghi đè key của `legacy-gemini` bằng `settings.geminiApiKey`).
+>    - **Backup XML & FileProvider:** Loại trừ `files/documents/` (và cân nhắc `smartscan_reader.db` vì đã có Backup `.zip` riêng) trong `res/xml/backup_rules.xml` & `res/xml/data_extraction_rules.xml`; xóa `<cache-path name="incoming_shares" ... />` không dùng trong `res/xml/file_paths.xml`.
+>
+> 4. **Xóa Độ Trễ 4 Giây UI, Dọn Tác Vụ Main-Thread, Giữ Trạng Thái Xoay Màn Hình & Sửa Lỗi UI Nhỏ:**
+>    - **Không chặn điều hướng bởi Snackbar:** Trong `VocabScreen.kt` (`L205`) và `AppNavGraph.kt` (`L145, 537, 571, 613, 650`), chạy `showSnackbar` trong `launch { ... }` không chặn, điều hướng `navController.navigate` / mở SAF / mở Share ngay lập tức.
+>    - **Đẩy tác vụ nặng khỏi Main thread:** Chuyển `AiConfigPortability` (120k PBKDF2 + Keystore), `VocabCsvExporter.exportToFile`, `IncomingShareHandler.cleanupSession`/`cleanupStaleSessions`, `deleteRecursively`, `ContentResolver` queries, và `VocabViewModel.lessonsFlow` (`.flowOn(Dispatchers.Default)`) sang `Dispatchers.Default`/`Dispatchers.IO`. Đổi `importAiConfigJson` thành `suspend` để chờ lưu DataStore xong trước khi báo thành công.
+>    - **One-shot Events & Vòng đời xoay màn hình:** Đổi `MutableSharedFlow()` (buffer=0) sang `Channel<Event>(Channel.BUFFERED)` + `receiveAsFlow()` ở `LibraryViewModel`, `DocumentDetailViewModel`, `VocabViewModel` (dùng `trySend` khi hủy OCR). Dùng `rememberSaveable` cho `didApplyInitialPage`, `dismissedQualityWarning`, `autoTitleNoticeShown` trong `DocumentDetailScreen`; chuyển `pagePendingReplace`, `pendingSafCreate` lên ViewModel; bỏ `DisposableEffect(Unit) { onDispose { viewModel.stopTts() } }` ở `DocumentDetailScreen` & `VocabScreen` (chỉ dừng TTS khi rời route thật sự hoặc trong `ViewModel.onCleared()`).
+>    - **Gộp 1 collector TTS duy nhất:** Giữ 1 `LaunchedEffect(Unit)` duy nhất trong `AppNavGraph` dùng `.map { Triple(it.ttsSpeed, it.ttsAccent, it.preferredTtsEngine) }.distinctUntilChanged()`, bỏ 2 collector trùng ở `DocumentDetailViewModel` & `VocabViewModel`.
+>    - **Sửa lỗi UI nhỏ đã xác minh:** `ExportDocumentSheet` thêm `enabled = enabled` vào `.clickable`; `ReaderPane` truyền đúng `hasTextAiProvider` cho `AiSummaryHeaderCard`; `ReorderPagesSheet` key `workingPages` theo `pages.map { it.id }`; `AiProviderEditorSheet` xóa `loadedModels`/`checkStatus` khi đổi hãng & chặn lưu khi thiếu API key bắt buộc; `LibraryScreen` ẩn `NavigationBar` khi ở chế độ chọn nhiều & cho phép chọn kết quả Content Search hợp lệ; thêm `verticalScroll` + `navigationBarsPadding()` cho các sheet/dialog dễ bị cắt ở màn hình ngang (`AddEnglishLessonSheet`, `AddVocabDialog`, `TtsFixDialog`, `ReorderPagesSheet`, `QualityWarningSheet`); bọc `try/finally` cho `holdingCompareOriginal`; rethrow `CancellationException` trong `LibraryViewModel`/`VocabViewModel`/`PostScanSaveCoordinator`.
+>
+> 5. **Unit Tests, E2E Verification, Build Tuần Tự, Commit, Push & Bàn Giao Đợt 17:**
+>    - Viết unit tests mới cho: `IncomingShareValidator`/`IncomingShareHandler` (PDF magic bytes `%PDF-`, HEIC, TXT/MD, re-share), `ImageFilterProcessor.decodeSampledBitmap` (không bị nhảy giảm phân giải quá tay), `ImageQualityResult.fromPersisted`, `SettingsDataStore.setAiProviders` (xóa stale Gemini key), `OpenAiCompatibleAdapter`/`AnthropicAdapter`/`GeminiClient` (malformed Base URL/header không crash), và `AppSessionViewModel`.
+>    - Bổ sung vào `SmartScanE2EInstrumentedTest.kt` các kịch bản test thực tế: gửi `ACTION_SEND` (ảnh & PDF) và `ACTION_VIEW` PDF vào `MainActivity` (xác minh `IncomingShareSheet` hiện ra sạch, KHÔNG treo `BusyProgressDialog`, và nhập thành công), gửi OAuth redirect callback (không treo loading), Zoom + chạm Overlay, và `ActivityScenario.recreate()` không mất trang đang xem.
+>    - Nâng `versionCode = 16`, `versionName = "2.1.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>      5. `.\gradlew.bat :app:assembleFullRelease`
+>      *(Nếu máy có AVD như `medium_phone`, chạy luôn `SmartScanE2EInstrumentedTest` kiểm chứng 0 crash/ANR rồi tắt emulator gọn.)*
+>    - Đánh dấu xong Đợt 16 trong `PROJECT_PLAN.md`, commit & `git push origin main`.
+>    - **Chỉ khi build + test + push thành công**, tự động khởi tạo **New Conversation cho Đợt 17 (`v2.2.0`)** bằng `ConversationService/CreateConversation` (truyền `projectId = $env:ANTIGRAVITY_PROJECT_ID`, `model = "pro"`, `tags = @("SmartScanReader", "phase-17")`) theo đúng prompt Đợt 17 trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 17 (v2.2.0) — Cloud WorkManager Bền Vững, Tối Ưu Dung Lượng Đĩa, Updater Chuẩn & Backup Schema v3
+
+- **Title:** `Đợt 17 (v2.2.0): SmartScan Reader — Cloud WorkManager, Tối Ưu Đĩa, Updater Chuẩn & Backup v3`
+- **Tag:** `SmartScanReader`, `phase-17`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 17 (v2.2.0)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md` (phần ĐỢT 17), và rà soát code từ Đợt 16 (`v2.1.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường & quy chuẩn chung:**
+> - Tự chọn `$env:JAVA_HOME` (`C:\Program Files\Android\Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`. Khi `git push`, đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - Kiểm tra `git status` sạch trước khi commit (không commit `local.properties` hay `*.jks`). Chạy các lệnh Gradle Debug / Test / Lint / Release / Flavor **tuần tự**.
+>
+> **Phạm vi Đợt 17 (`v2.2.0`, `versionCode = 17`):**
+>
+> 1. **Chuẩn hóa Cloud OAuth 2.0 & Hàng Đợi Tải Lên Bền Vững Bằng WorkManager:**
+>    - **`CloudConnectorRegistry.kt` & `SettingsDataStore.kt`:**
+>      - Thêm `Mutex` riêng cho từng `CloudProviderType` bao bọc toàn bộ luồng `withValidAccessToken` / `refreshAndPersist` (chống gửi trùng `refresh_token` làm vô hiệu hóa token xoay vòng của OneDrive/Dropbox).
+>      - Cập nhật ngay biến `account` và `refreshToken` cục bộ sau khi proactive refresh thành công để lỗi 403/429/5xx sau đó không ghi đè lại token cũ vào DataStore.
+>      - Đưa read-modify-write trong `SettingsDataStore.upsertCloudAccount` vào hẳn bên trong `dataStore.edit { ... }` để nguyên tử.
+>      - Kiểm tra hạn dùng TTL 15 phút cho `PendingOAuthSession.createdAtMs`; không giữ lại `encryptedRefreshToken` cũ khi người dùng đăng nhập sang tài khoản khác; chỉ lưu `clientId` vào `CloudAccountConfig` khi do người dùng nhập BYOK (không đóng băng BuildConfig Client ID).
+>    - **Sửa 3 Cloud Connectors & `OAuthPkceHelper`:**
+>      - **OneDrive (`OAuthPkceHelper.kt` & `OneDriveConnector.kt` & `AndroidManifest.xml`):** Dùng redirect URI chuẩn `com.smartscan.reader://oauth2redirect/onedrive` cho OneDrive (tương thích Microsoft Entra ID) và giữ nguyên đúng redirect URI đã khớp trong `parseRedirectUri`; xóa `android:pathPrefix` vô hiệu ở `<data>` không có `host` trong Manifest; trong `OneDriveConnector.ensureFolder`, tra trực tiếp theo đường dẫn `GET /me/drive/root:/{name}?$select=id,name,folder`; phân trang `@odata.nextLink` kèm `$filter=folder ne null` trong `listFolders`; dùng Upload Session (với `Content-Type: application/octet-stream` cho từng chunk) để tương thích cả OneDrive cá nhân lẫn Business và lấy tên file thực do server trả về.
+>      - **Dropbox (`DropboxConnector.kt` & `CloudModels.kt`):** Bổ sung chunked `upload_session` (`start`/`append_v2`/`finish`) cho file >150 MB (hoặc >8 MB); phân trang `has_more` / `list_folder/continue`; phân biệt rõ `conflict/folder` vs `conflict/file` trong `ensureFolder`; escape đầy đủ `ch.code < 0x20 || ch.code >= 0x7F` trong `escapeDropboxHeaderJson`.
+>      - **Google Drive (`GoogleDriveConnector.kt`):** Bổ sung `'root' in parents` khi `parentId == null` trong `listFolders`/`ensureFolder`, phân trang `nextPageToken`, và tự động tạo lại thư mục (`ensureFolder`) nếu upload gặp 404 do `defaultFolderId` đã bị xóa trên Cloud (áp dụng tương tự cho OneDrive).
+>    - **`CloudUploadManager.kt` + Android WorkManager (`androidx.work:work-runtime-ktx`):**
+>      - Chuyển file tạm chờ upload từ `cacheDir/exports/` sang `filesDir/pending_uploads/` để Android không xóa mất khi offline lâu.
+>      - Bảo vệ mọi thao tác đọc-sửa-ghi queue (`enqueueUpload`, `retryAllPendingAndFailed`, `retryDocument`, `clearFailedTasks`, `replaceTask`, `removeTask`) bằng `Mutex` & `dataStore.edit` nguyên tử; tự dọn file tạm cũ khi thay thế task trùng `(documentId, provider)`.
+>      - Tự đặt lại mọi task kẹt ở `STATUS_UPLOADING` về `STATUS_PENDING` khi mở lại app sau crash/kill.
+>      - Tích hợp `CloudUploadWorker` (`CoroutineWorker` với `NetworkType.CONNECTED` + exponential backoff) để hàng đợi tiếp tục tải lên tin cậy ngay cả khi người dùng thu nhỏ/thoát app.
+>    - **`CloudSettingsSection.kt`:** Hiện nút `"Lưu Client ID"` ngay cả khi `account.isConnected == true` nếu người dùng thay đổi nội dung (hoặc khóa chỉ đọc có nút sửa rõ ràng).
+>
+> 2. **Tối Ưu Dung Lượng Đĩa, Sửa SAF Truncation & Đồng Bộ `PdfQualityPreset` / `PostScanSave`:**
+>    - **Khử nhân đôi ảnh khi giữ bản gốc (`DocumentRepository.kt` & `PdfImportHelper.kt`):** Khi `initialFilter == PageFilter.ORIGINAL`, không tạo thêm bản copy 100% giống hệt nhau trong `pages/` — trỏ `imagePath` và `originalImagePath` cùng về file ảnh duy nhất, chỉ tạo file hiển thị riêng khi người dùng thực sự áp bộ lọc khác `ORIGINAL` (đảm bảo logic xóa file cũ kiểm tra `oldDisplayFile != originalFile` luôn an toàn). Kiểm chứng giảm ~35–45% dung lượng thư mục tài liệu.
+>    - **Đồng bộ `PdfQualityPreset`:** Truyền `qualityPreset` từ `AppSettings` vào `appendScannedPages`, `replacePage`, `deletePage`, `reorderPages`, `rebuildDocumentPdf`, `PdfImportHelper`, và sửa `DocumentDetailViewModel.exportDocument` để chọn `ORIGINAL_PDF` + `HIGH` thực sự tái tạo ở mức `HIGH` khi có ảnh trang.
+>    - **`SafStorageConnector.kt`:** Sửa `writeFileToDocumentUri` mở stream với mode `"rwt"` (fallback `"w"` + `channel.truncate(0L)`) để không làm hỏng file PDF ghi đè trên Android 10+; trong `saveFileToTreeUri`, chỉ ép đuôi `.pdf` khi `mimeType == "application/pdf"`.
+>    - **`PostScanSaveCoordinator.kt` & `PostScanSaveSheet.kt`:** Khi chọn `AppOnly` + `SEARCHABLE_PDF`, thay thế nguyên tử file `doc.pdfPath` bằng bản Searchable PDF đã tạo (và xóa file tạm), đồng thời nếu chọn `AppOnly` + `ORIGINAL_PDF` nhưng thay đổi `PdfQualityPreset` so với lúc lưu thì nén lại `doc.pdfPath` theo preset mới (không bỏ rơi file rác trong `cacheDir/exports/`).
+>
+> 3. **Chuẩn Hóa In-App Updater & Đổi App Icon Nguyên Tử:**
+>    - **`AppUpdateChecker.kt`:** Khớp ABI bằng ranh giới token regex (`(^|[^a-z0-9])<abi>([^a-z0-9]|$)` — tránh `"x86"` khớp `"x86_64"`), trả `null` nếu không có ABI/universal tương thích (không fallback bừa sang `candidatePool.first()`), không bao giờ chọn APK `debug` hoặc tự chuyển đổi `full` ↔ `standard`, kiểm tra ký tự hex trong `parseSha256Digest`.
+>    - **`AppUpdateDownloader.kt` & `UpdateDialog.kt` & `AppSessionViewModel`:** Rethrow `CancellationException`, hỗ trợ hủy OkHttp Call (`invokeOnCancellation`) + xóa `.part` khi lỗi/hủy, kiểm tra `downloaded == totalBytes` khi `totalBytes > 0`, thêm `Mutex` chống xóa đụng thư mục `updatesDir`, hiện nút **"Hủy tải"** & `LinearProgressIndicator()` không xác định khi `totalBytes <= 0`, và chỉ ghi `lastUpdateCheckMs` sau khi kiểm tra cập nhật thành công (`UpdateAvailable` hoặc `UpToDate`).
+>    - **`AppIconOption.kt` & `SettingsScreen.kt`:** Gọi `AppIconManager.detectActiveIcon(context)` để đồng bộ UI/DataStore với trạng thái `PackageManager` thực tế; lưu DataStore trước khi đổi alias; trên Android 13+ (API 33+) dùng `PackageManager.setComponentEnabledSettings(...)` để bật/tắt nguyên tử 1 lần.
+>
+> 4. **Sao Lưu & Khôi Phục Schema v3 (Mã Hóa Secrets + Tùy Chọn Sao Lưu Đầy Đủ Thư Viện):**
+>    - Nâng `BackupRestoreManager.CURRENT_SCHEMA_VERSION = 3` (giữ **100% tương thích ngược** đọc được cả file backup v1 & v2).
+>    - Khi người dùng bật xuất kèm API Key / OAuth Token, hỗ trợ đặt mật khẩu mã hóa **AES-256-GCM (PBKDF2WithHmacSHA256)** cho khối `secrets` trong file `.zip` (không còn ghi API Key/OAuth Token dạng plaintext khi đặt mật khẩu).
+>    - Bổ sung tùy chọn **Sao lưu đầy đủ Thư viện** (đóng gói thêm `documents.json` + ảnh trang/PDF + bảng OCR vào `.zip` có kiểm tra giới hạn an toàn, kèm chế độ gộp không ghi đè tài liệu hiện có khi khôi phục) bên cạnh **Sao lưu nhẹ (Cài đặt + Từ vựng + Cache dịch)**.
+>    - Khi khôi phục: đánh dấu `hasCompletedOnboarding = true` đúng theo `englishStudyAddonEnabled` (không bị `OnboardingResolver` ghi đè lại ở lần mở sau), kích hoạt `AppIconManager.applyIcon(...)` nếu có `Context`, xác thực lại quyền persistable URI cho `safDefaultTreeUri` (nếu máy mới chưa có quyền thì xóa rỗng và nhắc người dùng chọn lại), và tránh `setGeminiApiKey` ghi đè sai key khi đã có `aiProviders`.
+>
+> 5. **Unit Tests, Build Tuần Tự, Commit, Push & Bàn Giao Đợt 18:**
+>    - Viết unit tests cho: `CloudConnectorRegistry` (concurrent refresh Mutex + giữ token mới khi gặp 5xx + TTL session), `CloudUploadManager` (reset `STATUS_UPLOADING` khi khởi động + concurrent enqueue), `OneDriveConnector` / `DropboxConnector` / `GoogleDriveConnector` (pagination, path lookup, header control-char escape, 404 folder recreate), `AppUpdateChecker` (ABI boundary, no debug/edition cross-fallback), `AppUpdateDownloader` (truncation check), `BackupRestoreManager` v3 (encrypted secrets, full library round-trip, tương thích ngược v1/v2, onboarding sync), và disk deduplication trong `DocumentRepository`.
+>    - Nâng `versionCode = 17`, `versionName = "2.2.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>      5. `.\gradlew.bat :app:assembleFullRelease`
+>    - Đánh dấu xong Đợt 17 trong `PROJECT_PLAN.md`, commit & `git push origin main`.
+>    - **Chỉ khi build + test + push thành công**, tự động khởi tạo **New Conversation cho Đợt 18 (`v2.3.0`)** bằng `ConversationService/CreateConversation` (truyền `projectId = $env:ANTIGRAVITY_PROJECT_ID`, `model = "pro"`, `tags = @("SmartScanReader", "phase-18")`) theo đúng prompt Đợt 18 trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 18 (v2.3.0) — Tìm Kiếm FTS5 Tiếng Việt, Chuẩn Hóa Đa AI + NLP Tiếng Việt & Bộ Công Cụ PDF Pro
+
+- **Title:** `Đợt 18 (v2.3.0): SmartScan Reader — FTS5 Tiếng Việt, Đa AI Chuẩn Mực & PDF Pro (Split/Insert/Sign)`
+- **Tag:** `SmartScanReader`, `phase-18`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 18 (v2.3.0)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md` (phần ĐỢT 18), và rà soát code từ Đợt 16–17 (`v2.1.0`–`v2.2.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường & quy chuẩn chung:**
+> - Tự chọn `$env:JAVA_HOME` (`C:\Program Files\Android\Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`. Khi `git push`, đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - Kiểm tra `git status` sạch trước khi commit (không commit `local.properties` hay `*.jks`). Chạy các lệnh Gradle Debug / Test / Lint / Release / Flavor **tuần tự** (đặc biệt vì Đợt này có Room Migration `v2 → v3` và `exportSchema = true`, hãy đảm bảo file schema `app/schemas/.../3.json` được commit sạch).
+>
+> **Phạm vi Đợt 18 (`v2.3.0`, `versionCode = 18`):**
+>
+> 1. **Tìm Kiếm Toàn Văn FTS4/FTS5 Tiếng Việt Có Dấu & Không Dấu + Tối Ưu Room (`v2 → v3`):**
+>    - Tạo Room Migration `MIGRATION_2_3` (`AppDatabase.SCHEMA_VERSION = 3`):
+>      - Bổ sung bảng chỉ mục tìm kiếm toàn văn (`paragraphs_fts` dùng `@Fts4` với `tokenizer = FtsOptions.TOKENIZER_UNICODE61` hoặc FTS + cột chuẩn hóa `normalizedText` không dấu chữ thường) và tự động backfill dữ liệu `paragraphs` hiện có trong migration + cập nhật đồng bộ khi OCR / sửa khổ văn / dịch khổ văn.
+>      - Hỗ trợ tìm **tức thì (<10 ms)** cả có dấu lẫn không dấu, không phân biệt hoa/thường tiếng Việt (`"quyet dinh"` hoặc `"quyết định"` đều khớp `"QUYẾT ĐỊNH"` và `"Quyết định"`).
+>      - Đưa bộ lọc thư mục (`selectedFolder`, gồm cả `FOLDER_FILTER_UNCATEGORIZED`) vào thẳng mệnh đề `WHERE` của SQL **trước** `LIMIT` (không bao giờ rơi mất kết quả trong thư mục đang chọn).
+>      - Cho phép `LibraryViewModel.contentSearchFlow` cập nhật live khi có trang OCR mới hoàn tất (observe trigger nhẹ từ `OcrDao`), và tối ưu `FullTextSearchHelper.buildSnippet` (hoist `WHITESPACE_REGEX`, chuẩn hóa khoảng trắng cả `query`).
+>    - **Tối ưu an toàn & hiệu năng Room DAO:**
+>      - Thay `@Insert(onConflict = OnConflictStrategy.REPLACE)` trên các bảng cha (`DocumentDao`, `OcrDao`) sang `@Upsert` để tránh vô tình kích hoạt `ON DELETE CASCADE` mất dữ liệu con.
+>      - Xóa vòng lặp N+1 `deleteSentencesForParagraph` thừa (dựa vào `ON DELETE CASCADE` hoặc 1 câu lệnh bulk), bọc `clearPageOcr` trong `@Transaction`, bổ sung bulk query `getParagraphsForDocument`/`getSentencesForDocument` cho `OcrRepository.getDocumentExportPages`, dùng 1 câu bulk `UPDATE` trong `DocumentDao.deletePageAndReindex`.
+>
+> 2. **Chuẩn Hóa Toàn Diện Đa AI Provider & Nâng Cấp NLP Tiếng Việt / Tiếng Anh:**
+>    - **Đa AI Provider (`GeminiClient`, `OpenAiCompatibleAdapter`, `AnthropicAdapter`, `AiServiceGateway`, `AiPrompts`, `AiDocumentNamingService`):**
+>      - Sửa `GeminiParagraphDto.box2d` thành `List<Double>?` (kèm helper tự làm tròn về `Int` và tự quy đổi tọa độ `0..1` sang `0..1000`) → tương thích hoàn hảo Vision OCR trên GPT-4o, Claude, Pixtral, Qwen-VL.
+>      - Kiểm tra `finishReason` (`SAFETY`, `RECITATION`, `PROHIBITED_CONTENT`, `MAX_TOKENS`) trong `GeminiClient` và `stop_reason == "max_tokens"` trong `AnthropicAdapter` để báo lỗi/chuyển provider dự phòng thay vì trả rỗng im lặng.
+>      - Bổ sung HTTP `402` (OpenRouter/DeepSeek hết credit) vào `AiRequestException.isRetryableFallbackError` và `SerializationException` vào `AiServiceGateway.shouldFallbackForError`.
+>      - Trong `OpenAiCompatibleAdapter` & `AnthropicAdapter`: thay mọi `.jsonObject`/`.jsonArray` dễ crash khi gặp `JsonNull` sang safe cast (`as? JsonObject` / `as? JsonArray`); mở rộng retry bỏ `response_format` cho HTTP `400`/`422`; không gửi `temperature` với reasoning models (`o1`/`o3`/`o4`/`gpt-5`); hỗ trợ phân trang `listModels` Anthropic.
+>      - Sửa `AiServiceGateway.synthesizeSpeech`: chỉ áp dụng `customEndpoint` cho provider chính (không gửi API key của provider dự phòng sang `customEndpoint`), và hỗ trợ custom TTS endpoint không cần API key khi `effectiveProviderConfigs()` rỗng; sửa `AiDocumentNamingService` tự fallback về `TEXT_TRANSLATE_NAME` cho provider chỉ hỗ trợ Text (như DeepSeek) khi trang 1 có text ngắn (<40 ký tự).
+>      - Trong `AiPrompts`/`AiJsonUtils`: không chấp nhận chuỗi JSON vỡ (bắt đầu bằng `{`/`[`) làm bản dịch/tóm tắt lưu vào DB — ném `SerializationException` để kích hoạt fallback; bỏ trùng lặp prompt/parser trong `GeminiClient`; dùng `Base64.getMimeDecoder()`.
+>      - Chuyển toàn bộ lệnh gọi OkHttp từ `.execute()` chặn luồng sang `suspendCancellableCoroutine` + `call.enqueue` + `invokeOnCancellation { call.cancel() }`, rethrow `CancellationException` trong `AiServiceGateway`, và dùng chung **1 `OkHttpClient` gốc** (chia sẻ connection/thread pool) cho cả AI, Cloud, Updater. Dọn dead code (`GeminiOcrEngine` thừa, trường Gemini legacy không dùng trong `SettingsViewModel`).
+>      - Cải thiện `AiConfigPortability`: chuẩn hóa URL/model & chống trùng `id` ở cả 2 chế độ gộp/thay thế, xác thực `kdf`/`cipher` khi giải mã, xóa mảng `password`/`keyBytes` trong `finally`.
+>    - **Tinh chỉnh NLP Tiếng Việt & Bố Cục OCR:**
+>      - `DocumentLanguageDetector.kt`: chuẩn hóa `Normalizer.Form.NFC`, bổ sung đầy đủ 18 ký tự có dấu của `ă`/`ơ`/`ư` vào `VIETNAMESE_STRONG_CHARS`, xóa `"chủ tịch"` chết và các từ ngắn gây nhiễu tiếng Anh (`"an"`, `"so"`, `"to"`, `"can"`), đối chiếu cụm từ theo ranh giới từ.
+>      - `TextNormalizer.kt`: nhận diện văn bản tiếng Việt để không dán dính từ ghép xuống dòng (`kinh tế-\nxã hội` không biến thành `kinh tếxã hội`), giữ đúng dấu gạch nối của tiền tố tiếng Anh phổ biến (`well-`, `long-`, `self-`, `non-`).
+>      - `SentenceSplitter.kt`: bổ sung viết tắt tiếng Việt (`TP.`, `TS.`, `ThS.`, `GS.`, `PGS.`, `KS.`, `BS.`, `VD.`, `Q.`, `P.`, `TX.`, `TT.`, `STT.`), không cắt tiêu đề đánh số (`1. Mở đầu`, `Điều 1. Phạm vi`), dùng `Locale.ROOT`.
+>      - `SmartTitleGenerator.kt`: loại trừ `Mã số`, `Số ĐT`, `Số TK`, `Số nhà`, `Số lượng` khỏi `DOC_NUMBER_REGEX`; so khớp tiêu đề cơ quan (`Sở `, `Bộ `, `Phòng `) có xét dấu tiếng Việt để không xóa nhầm `"Số liệu..."`/`"Phong cách..."`/`"So..."`; giữ đúng dấu tiếng Việt sau `"Về việc"` khi `stripAccents = false`; kiểm tra ngày hợp lệ bằng `LocalDate.of(...)` và hỗ trợ thêm ngày ISO (`YYYY-MM-DD`) & ngày tiếng Anh (`21 Dec 2026`).
+>      - `ReadingOrderSorter.kt`: không hủy sắp xếp cả trang chỉ vì 1 block thiếu bbox; yêu cầu đủ mật độ/chiều cao cột theo dải (band-based) mới bật chế độ 2 cột để không bị lỗi ở trang hành chính có header 2 bên.
+>
+> 3. **Sửa Lỗi Xuất PDF/CSV & Bổ Sung Bộ Công Cụ PDF Pro (Split / Insert / Signature & Stamp):**
+>    - **Xuất file chuẩn in ấn:**
+>      - `BilingualPdfExporter.kt`: tách các khổ văn dài quá 1 trang A4 (không cắt cụt bản dịch tiếng Việt), chống rớt tiêu đề `"Trang X"` mồ côi cuối trang, đồng bộ chính xác `TextPaint`/chiều rộng giữa bước đo và bước vẽ; cả `BilingualPdfExporter` và `PlainTextExporter` tự ghép bản dịch từng câu (`SentenceEntity.translatedText`) khi `paragraph.translatedText` chưa có.
+>      - `SearchablePdfExporter.kt`: dùng binary search chọn cỡ chữ lớp text ẩn và phân bổ đều `lineHeight` không chồng chéo baseline khi văn bản dày.
+>      - `VocabCsvExporter.kt`: chống CSV Formula Injection (chèn tiền tố an toàn với ô bắt đầu bằng `=`, `+`, `-`, `@`, `\t`), làm sạch tên file & ghi nguyên tử.
+>    - **Bộ công cụ PDF Pro trong `DocumentDetailScreen` & `DocumentRepository`:**
+>      - **Tách trang PDF (`splitDocument`):** Chọn các trang hoặc nhập khoảng trang (ví dụ `1-3, 5`) để tách thành một tài liệu PDF mới trong thư viện (tùy chọn giữ nguyên hoặc xóa trang đã tách ở tài liệu gốc).
+>      - **Chèn trang vào vị trí bất kỳ (`insertPagesAt`):** Cho phép chèn ảnh từ thư viện, quét trang mới hoặc chèn từ PDF khác vào **trước/sau trang đang xem** (thay vì chỉ nối cuối).
+>      - **Chữ ký tay & Con dấu ngày (`SignatureStampOverlay`):** Bảng vẽ chữ ký bằng tay mượt (`Canvas` Path + lưu nhiều chữ ký tái sử dụng dạng PNG trong suốt ở `filesDir/signatures/`) hoặc con dấu ngày nhanh (`dd/MM/yyyy`), cho phép kéo/phóng to đặt lên đúng vị trí trên trang PDF rồi áp vĩnh viễn vào trang hiển thị & tái tạo PDF (vẫn giữ `originalImagePath` để khôi phục nếu cần!).
+>
+> 4. **Unit Tests, Build Tuần Tự, Commit, Push & Bàn Giao Đợt 19:**
+>    - Viết unit tests cho: `AppDatabaseMigrationTest` (`v1 → v2 → v3` + FTS tiếng Việt có dấu/không dấu + lọc thư mục SQL), `AiAdaptersTest`/`GeminiClientTest`/`AiServiceGatewayTest` (float `box_2d`, `finishReason`, `JsonNull`, HTTP `402`, `SerializationException` fallback, reasoning model không gửi `temperature`, `customEndpoint` không rò key), `DocumentLanguageDetector`/`TextNormalizer`/`SentenceSplitter`/`SmartTitleGenerator`/`ReadingOrderSorter` (các ca tiếng Việt mới), `BilingualPdfExporter` (đoạn dài >1 trang + dịch từng câu) & `VocabCsvExporter` (chống formula injection), và `DocumentRepository.splitDocument` / `insertPagesAt` / áp chữ ký.
+>    - Nâng `versionCode = 18`, `versionName = "2.3.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>      5. `.\gradlew.bat :app:assembleFullRelease`
+>    - Đánh dấu xong Đợt 18 trong `PROJECT_PLAN.md`, commit & `git push origin main`.
+>    - **Chỉ khi build + test + push thành công**, tự động khởi tạo **New Conversation cho Đợt 19 (`v2.4.0`)** bằng `ConversationService/CreateConversation` (truyền `projectId = $env:ANTIGRAVITY_PROJECT_ID`, `model = "pro"`, `tags = @("SmartScanReader", "phase-19")`) theo đúng prompt Đợt 19 trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 19 (v2.4.0) — StudyHub 2.0, TTS AudioFocus, Flashcard SM-2, ViewModel Tests & Phát Hành `v2.4.0`
+
+- **Title:** `Đợt 19 (v2.4.0): SmartScan Reader — StudyHub 2.0, TTS AudioFocus, Flashcard SM-2 & E2E v2.4.0`
+- **Tag:** `SmartScanReader`, `phase-19`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 19 (v2.4.0)** — chặng hoàn thiện chuỗi nâng cấp `v2.1.0` → `v2.4.0` của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md` (phần ĐỢT 19), và rà soát code từ Đợt 16–18 (`v2.1.0`–`v2.3.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường & quy chuẩn chung:**
+> - Tự chọn `$env:JAVA_HOME` (`C:\Program Files\Android\Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`. Khi `git push`, đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - Kiểm tra `git status` sạch trước khi commit (không commit `local.properties` hay `*.jks`). Keystore ký Release ở `keystore/smartscan-release.jks`.
+> - Chạy các lệnh Gradle Debug / Test / Lint / AndroidTest / StandardRelease / FullRelease **tuần tự** (Đợt này có Room Migration `v3 → v4`, đảm bảo commit schema `app/schemas/.../4.json`).
+> - Nếu máy có AVD (như `medium_phone`, Android 16 API 36), chạy trọn bộ Instrumented E2E bằng `adb install -r -t` + `adb shell am instrument`, kiểm tra `adb logcat` = `0 FATAL EXCEPTION / 0 ANR`, rồi tắt emulator gọn.
+>
+> **Phạm vi Đợt 19 (`v2.4.0`, `versionCode = 19`):**
+>
+> 1. **Hoàn Thiện TTS, Shadowing, AI Voice & AudioFocus:**
+>    - **`EnglishTtsManager.kt`:**
+>      - Sửa bug tắt lặp Shadowing (`setShadowingRepeat(RepeatCount.ONCE)`): lưu `wasPausing` *trước* `_state.update` rồi gọi `stop()` khi đang nghỉ.
+>      - Đánh dấu `@Volatile` và gán `lastUtteranceId` (trong khóa `utteranceMeta`) *trước* khi gọi `engine.speak(...)`; kiểm tra giá trị trả về `TextToSpeech.ERROR` để báo lỗi sạch thay vì treo `isSpeaking = true`.
+>      - Thêm `initGeneration` đơn điệu bảo vệ `OnInitListener` trước `shutdown()` / `reinitializeWithEngineSelection()`; hủy `shadowingJob`/`aiSynthesisJob` khi reinit và hủy `managerScope` trong `shutdown()`.
+>      - Tích hợp **Android `AudioFocus`** (`AudioFocusRequest` với `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`, API 26+) cho cả Device TTS và AI Voice playback, tự trả focus khi xong/dừng/lỗi.
+>    - **`AiVoiceTtsManager.kt` & `ReadAlongCaptionBar.kt`:**
+>      - Đồng bộ toàn bộ trạng thái `AndroidWavAudioPlayer.mediaPlayer` an toàn luồng (chống race giữa Main và `clearCache` trên IO).
+>      - Đưa `(providerId, providerType, effectiveAudioModel)` vào `computeCacheKey` (không phát nhầm cache giữa các hãng/model AI); dùng tên `.tmp` duy nhất có dọn lỗi; loại trừ `targetFile` khỏi `evictIfNeeded`; chỉ gọi `pcmToWav` khi bytes thực sự là raw PCM (kiểm tra `isWavFormat(rawBytes)` thay vì tin mù `mimeType.contains("wav")`, tránh tạo nhiễu với OGG/Opus/AAC).
+>      - Sửa `ReadAlongCaptionBar` hiển thị đúng tốc độ thực (`0.6x` / `0.75x` / `1.0x` / `1.25x`) thay vì cứng `"1.0x"`.
+>
+> 2. **Nâng Cấp Dịch Thuật, Sổ Tay Từ Vựng & StudyHub 2.0:**
+>    - **`TranslationRepository.kt` & `MlKitTranslator.kt`:**
+>      - Tự động nâng cấp bản dịch cache `MLKIT_OFFLINE` khi người dùng đã cấu hình AI Online; thêm `forceRefresh` cho `lookupWordInContext`; giữ đúng tên hãng AI trong `explainSentence` (không ghi cứng `GEMINI`); dùng `@Transaction` / partial update để `translateSentence` không bao giờ ghi đè `explanationJson = null`; thêm cơ chế cắt tỉa LRU (ví dụ giữ tối đa 5.000 dòng theo index `updatedAt`) trong `TranslationDao`.
+>      - Trong `MlKitTranslator.kt` (flavor `full`): đóng & xóa `translator` đang cache bên trong `deleteModel()`, bảo vệ vòng đời bằng `Mutex`, rethrow `CancellationException`.
+>    - **Room Migration `v3 → v4` (`VocabEntity` & `VocabDao` & `VocabRepository`):**
+>      - Thêm cột `normalizedWord` (Kotlin `word.trim().lowercase(Locale.ROOT)`) kèm chỉ mục **`UNIQUE`** (loại bỏ full-scan O(N²) trong `findByWordIgnoreCase` và chống race lưu trùng từ), đồng thời thêm cột **SM-2 Spaced Repetition**: `easeFactor: Float = 2.5f`, `intervalDays: Int = 0`, `lapses: Int = 0` (backfill `normalizedWord` an toàn khi migrate dữ liệu cũ, xử lý gọn trường hợp đã lỡ có từ trùng hoa/thường trong DB cũ).
+>      - Bổ sung `@Upsert` batch `upsertAll(entries: List<VocabEntity>)` trong `@Transaction` cho `VocabRepository.importVocabItems`; bọc `saveWord`/`recordReview` trong `runCatching`; giữ `reviewCount.coerceAtLeast(0)`.
+>      - Cải tiến `VocabCsvImporter.kt`: kiểm tra `looksLikeIpa(c2)` ở nhánh ≥4 cột không header, cho phép khoảng trắng trước ngoặc kép `"..."`, và hỗ trợ thêm dấu phân cách `;` (Excel khu vực châu Âu/VN).
+>    - **`EnglishTextLessonImporter.kt` & StudyHub Import từ URL / Share Text:**
+>      - Nâng cấp phân trang theo **chiều cao thực tế ước tính / số dòng & khoảng cách đoạn** (không bao giờ tràn cắt chữ hay sinh bbox `1.0f..1.0f` với thơ, hội thoại, danh sách ngắn).
+>      - Bọc lưu `document + pages + paragraphs + sentences` trong 1 `@Transaction` nguyên tử (không để lại ghost document khi lỗi) và luôn đóng `InputStream` an toàn ngay đầu `importFromStream`.
+>      - Bổ sung nguồn nhập mới trong `AddEnglishLessonSheet`: **Nhập bài đọc từ URL bài báo tiếng Anh** (`WebArticleLessonImporter` — tải HTML bằng `OkHttpClient` dùng chung, trích xuất tiêu đề + nội dung bài viết sạch, tạo bài học tức thì qua `EnglishTextLessonImporter` và mở thẳng Reader).
+>      - Thống nhất tùy chọn Smart Naming / Post-Scan cho PDF/ảnh nhập từ StudyHub.
+>
+> 3. **Flashcard SM-2, Lọc Theo Bài Học & Thống Kê Học Tập (`VocabScreen` & `VocabViewModel`):**
+>    - Nâng cấp `FlashcardReviewTab` lên **4 mức đánh giá SM-2** (**Quên** / **Khó** / **Tốt** / **Dễ**) hiển thị sẵn khoảng thời gian ôn kế tiếp trên từng nút (`10 phút` / `1 ngày` / `3 ngày` / `6 ngày`...), chặn nhấn đúp nhanh `answerFlashcard`, cập nhật động danh sách thẻ đến hạn (không đóng băng timestamp cũ).
+>    - Thêm bộ lọc từ vựng **theo tài liệu / bài học nguồn** và thẻ tóm tắt tiến độ học tập gọn đẹp (**Số từ đến hạn hôm nay**, **Đã thuộc**, **Chuỗi ngày ôn tập / Streak** lưu nhẹ trong `SettingsDataStore`).
+>
+> 4. **Mở Rộng Unit Tests (ViewModel Suite), E2E Verification & Phát Hành `v2.4.0`:**
+>    - Viết bộ JVM Unit Tests mới cho các ViewModel & điều phối trọng yếu (hiện đang 0%): `LibraryViewModelTest`, `DocumentDetailViewModelTest`, `VocabViewModelTest`, `SettingsViewModelTest`, `PostScanSaveCoordinatorTest`, cùng unit tests cho SM-2 scheduler, `AppDatabaseMigrationTest` (`v1 → v2 → v3 → v4`), `EnglishTtsManager` shadowing/guard logic, `AiVoiceTtsManager` provider cache key, `TranslationRepository` offline upgrade & `explanationJson` safety, `EnglishTextLessonImporter` nhiều đoạn ngắn, `WebArticleLessonImporter`.
+>    - Cập nhật `SmartScanE2EInstrumentedTest.kt` kiểm chứng tổng thể chuỗi `v2.1.0`–`v2.4.0`: Share Intent (ảnh & PDF), Zoom + Overlay, FTS5 tìm tiếng Việt không dấu, Split/Insert PDF, Flashcard SM-2, xoay màn hình, `0 FATAL EXCEPTION / 0 ANR`.
+>    - Nâng `versionCode = 19`, `versionName = "2.4.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>      5. `.\gradlew.bat :app:assembleFullRelease`
+>    - Xác minh chữ ký `apksigner verify --verbose --print-certs` cho đủ 6 Release APKs (`standard` & `full`), tính SHA-256 và đo dung lượng thực tế.
+>    - Viết `docs/TEST_REPORT_v2.4.0.md`, cập nhật `PROJECT_PLAN.md` (hoàn thành 100% Đợt 16–19) & `README.md` (cập nhật tính năng mới `v2.1.0`–`v2.4.0`).
+>    - Commit, `git push origin main`, tạo & đẩy tag `v2.4.0` (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`), và báo cáo tổng kết đầy đủ toàn bộ chuỗi nâng cấp `v2.1.0` → `v2.4.0` kèm link tạo GitHub Release `v2.4.0` cho người dùng.
