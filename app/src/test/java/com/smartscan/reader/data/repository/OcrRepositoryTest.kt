@@ -45,6 +45,7 @@ class OcrRepositoryTest {
         val pages = MutableStateFlow<List<PageEntity>>(emptyList())
 
         override fun observeAllDocuments(): Flow<List<DocumentEntity>> = docs
+        override suspend fun getAllDocuments(): List<DocumentEntity> = docs.value
         override fun observeDocument(documentId: String): Flow<DocumentEntity?> =
             docs.map { it.firstOrNull { d -> d.id == documentId } }
         override suspend fun getDocumentById(documentId: String): DocumentEntity? =

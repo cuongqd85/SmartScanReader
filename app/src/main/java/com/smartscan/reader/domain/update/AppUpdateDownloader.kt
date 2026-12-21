@@ -6,18 +6,29 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 sealed interface UpdateDownloadState {
     data object Idle : UpdateDownloadState
@@ -34,18 +45,24 @@ sealed interface UpdateDownloadState {
 }
 
 /**
- * Tải APK cập nhật về cacheDir/updates/, xác thực SHA-256 (nếu GitHub cung cấp) và mở trình cài đặt đè.
+ * Tải APK cập nhật về `cacheDir/updates/`, xác thực độ dài đầy đủ & SHA-256 (nếu GitHub cung cấp),
+ * bảo vệ thư mục bằng [updatesMutex], hỗ trợ hủy OkHttp Call gọn và mở trình cài đặt đè.
  */
 class AppUpdateDownloader(
     private val updatesDir: File,
     private val httpClient: OkHttpClient = defaultHttpClient()
 ) {
+    private val updatesMutex = Mutex()
 
     /**
      * Dọn các file `.apk` / `.part` cũ còn sót lại trong `cacheDir/updates/`.
      * @return số file đã xóa thành công.
      */
-    fun cleanupStaleUpdateApks(): Int {
+    suspend fun cleanupStaleUpdateApks(): Int = updatesMutex.withLock {
+        cleanupStaleUpdateApksInternal()
+    }
+
+    private fun cleanupStaleUpdateApksInternal(): Int {
         if (!updatesDir.exists() || !updatesDir.isDirectory) return 0
         var deleted = 0
         updatesDir.listFiles()?.forEach { file ->
@@ -66,103 +83,178 @@ class AppUpdateDownloader(
     ): Flow<UpdateDownloadState> = flow {
         emit(UpdateDownloadState.Downloading(0L, asset.sizeBytes, 0))
 
-        try {
-            if (!updatesDir.exists()) {
-                updatesDir.mkdirs()
-            }
-            // Dọn các file APK cũ để tiết kiệm bộ nhớ cache
-            updatesDir.listFiles()?.forEach { old ->
-                runCatching { old.delete() }
-            }
+        updatesMutex.withLock {
+            var activeCall: Call? = null
+            var partFile: File? = null
+            var committed = false
 
-            val safeName = sanitizeApkFileName(asset.name, versionTag)
-            val partFile = File(updatesDir, "$safeName.part")
-            val finalFile = File(updatesDir, safeName)
-
-            val request = Request.Builder()
-                .url(asset.downloadUrl)
-                .header("Accept", "application/octet-stream")
-                .header("User-Agent", "SmartScanReader-Updater")
-                .get()
-                .build()
-
-            val digest = MessageDigest.getInstance("SHA-256")
-            var downloaded = 0L
-
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    emit(UpdateDownloadState.Error("Tải bản cập nhật thất bại (HTTP ${response.code})."))
-                    return@flow
+            try {
+                if (!updatesDir.exists()) {
+                    updatesDir.mkdirs()
                 }
-                val body = response.body
-                    ?: run {
-                        emit(UpdateDownloadState.Error("Không nhận được dữ liệu APK từ máy chủ."))
-                        return@flow
+                cleanupStaleUpdateApksInternal()
+
+                val safeName = sanitizeApkFileName(asset.name, versionTag)
+                val localPartFile = File(updatesDir, "$safeName.part")
+                partFile = localPartFile
+                val finalFile = File(updatesDir, safeName)
+
+                val request = Request.Builder()
+                    .url(asset.downloadUrl)
+                    .header("Accept", "application/octet-stream")
+                    .header("User-Agent", "SmartScanReader-Updater")
+                    .get()
+                    .build()
+
+                val call = httpClient.newCall(request)
+                activeCall = call
+                val response = awaitCall(call)
+
+                val digest = MessageDigest.getInstance("SHA-256")
+                var downloaded = 0L
+                var totalBytes = asset.sizeBytes.coerceAtLeast(0L)
+                var responseContentLength: Long? = null
+
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        emit(UpdateDownloadState.Error("Tải bản cập nhật thất bại (HTTP ${resp.code})."))
+                        return@withLock
                     }
-                val totalBytes = body.contentLength().takeIf { it > 0L } ?: asset.sizeBytes
-                val buffer = ByteArray(16 * 1024)
-                var lastEmitPercent = -1
-                var lastEmitTimeMs = 0L
-
-                body.byteStream().use { input ->
-                    FileOutputStream(partFile).use { output ->
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            downloaded += read
-
-                            val now = System.currentTimeMillis()
-                            val percent = if (totalBytes > 0L) {
-                                ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                            } else {
-                                0
-                            }
-                            if (percent != lastEmitPercent && (now - lastEmitTimeMs >= 80L || percent == 99)) {
-                                lastEmitPercent = percent
-                                lastEmitTimeMs = now
-                                emit(UpdateDownloadState.Downloading(downloaded, totalBytes, percent))
-                            }
+                    val body = resp.body
+                        ?: run {
+                            emit(UpdateDownloadState.Error("Không nhận được dữ liệu APK từ máy chủ."))
+                            return@withLock
                         }
-                        output.flush()
+                    responseContentLength = body.contentLength().takeIf { it > 0L }
+                    totalBytes = when {
+                        asset.sizeBytes > 0L && responseContentLength != null ->
+                            maxOf(asset.sizeBytes, responseContentLength)
+                        responseContentLength != null -> responseContentLength
+                        else -> asset.sizeBytes.coerceAtLeast(0L)
+                    }
+                    val buffer = ByteArray(16 * 1024)
+                    var lastEmitPercent = -1
+                    var lastEmitTimeMs = 0L
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(localPartFile).use { output ->
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                                digest.update(buffer, 0, read)
+                                downloaded += read
+
+                                val now = System.currentTimeMillis()
+                                val percent = if (totalBytes > 0L) {
+                                    ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                } else {
+                                    -1
+                                }
+                                if (now - lastEmitTimeMs >= 80L ||
+                                    (percent != lastEmitPercent && percent == 99)
+                                ) {
+                                    lastEmitPercent = percent
+                                    lastEmitTimeMs = now
+                                    emit(
+                                        UpdateDownloadState.Downloading(
+                                            downloadedBytes = downloaded,
+                                            totalBytes = totalBytes,
+                                            progressPercent = percent.coerceAtLeast(0)
+                                        )
+                                    )
+                                }
+                            }
+                            output.flush()
+                            runCatching { output.fd.sync() }
+                        }
                     }
                 }
-            }
 
-            if (downloaded <= 0L || !partFile.exists()) {
-                partFile.delete()
-                emit(UpdateDownloadState.Error("File APK tải về bị trống."))
-                return@flow
-            }
+                currentCoroutineContext().ensureActive()
 
-            val expectedSha = asset.sha256Digest
-            if (!expectedSha.isNullOrBlank()) {
-                val actualSha = digest.digest().toHexString()
-                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                    partFile.delete()
+                if (downloaded <= 0L || !localPartFile.exists()) {
+                    emit(UpdateDownloadState.Error("File APK tải về bị trống."))
+                    return@withLock
+                }
+
+                val contentMismatch = responseContentLength != null && downloaded != responseContentLength
+                val assetSizeMismatch = asset.sizeBytes > 0L && downloaded != asset.sizeBytes
+                if (contentMismatch || assetSizeMismatch) {
+                    val expected = when {
+                        assetSizeMismatch -> asset.sizeBytes
+                        else -> responseContentLength ?: totalBytes
+                    }
                     emit(
                         UpdateDownloadState.Error(
-                            "Kiểm tra toàn vẹn SHA-256 không khớp. Vui lòng thử tải lại."
+                            "File APK tải về chưa đầy đủ ($downloaded / $expected byte). Vui lòng thử tải lại."
                         )
                     )
-                    return@flow
+                    return@withLock
+                }
+
+                val expectedSha = asset.sha256Digest
+                if (!expectedSha.isNullOrBlank()) {
+                    val actualSha = digest.digest().toHexString()
+                    if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                        emit(
+                            UpdateDownloadState.Error(
+                                "Kiểm tra toàn vẹn SHA-256 không khớp. Vui lòng thử tải lại."
+                            )
+                        )
+                        return@withLock
+                    }
+                }
+
+                if (finalFile.exists()) finalFile.delete()
+                if (!localPartFile.renameTo(finalFile)) {
+                    localPartFile.copyTo(finalFile, overwrite = true)
+                    localPartFile.delete()
+                }
+                committed = true
+
+                emit(UpdateDownloadState.ReadyToInstall(apkFile = finalFile, versionTag = versionTag))
+            } catch (ce: CancellationException) {
+                activeCall?.cancel()
+                throw ce
+            } catch (_: IOException) {
+                emit(UpdateDownloadState.Error("Mất kết nối mạng khi tải bản cập nhật."))
+            } catch (e: Exception) {
+                emit(UpdateDownloadState.Error("Lỗi tải bản cập nhật: ${e.message ?: "Không rõ"}"))
+            } finally {
+                if (!committed) {
+                    activeCall?.cancel()
+                    partFile?.let { file ->
+                        if (file.exists()) {
+                            runCatching { file.delete() }
+                        }
+                    }
+                }
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private suspend fun awaitCall(call: Call): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation {
+            runCatching { call.cancel() }
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
                 }
             }
 
-            if (finalFile.exists()) finalFile.delete()
-            if (!partFile.renameTo(finalFile)) {
-                partFile.copyTo(finalFile, overwrite = true)
-                partFile.delete()
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response)
+                } else {
+                    response.close()
+                }
             }
-
-            emit(UpdateDownloadState.ReadyToInstall(apkFile = finalFile, versionTag = versionTag))
-        } catch (_: IOException) {
-            emit(UpdateDownloadState.Error("Mất kết nối mạng khi tải bản cập nhật."))
-        } catch (e: Exception) {
-            emit(UpdateDownloadState.Error("Lỗi tải bản cập nhật: ${e.message ?: "Không rõ"}"))
-        }
-    }.flowOn(Dispatchers.IO)
+        })
+    }
 
     companion object {
         private val UNSAFE_FILE_CHARS = Regex("""[^A-Za-z0-9._\-]""")

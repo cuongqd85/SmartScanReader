@@ -44,6 +44,7 @@ sealed interface OAuthRedirectResult {
  */
 object OAuthPkceHelper {
     const val REDIRECT_SCHEME = "com.smartscan.reader"
+    const val REDIRECT_HOST = "oauth2redirect"
     const val REDIRECT_PATH_PREFIX = "/oauth2redirect/"
     private const val EXTRA_CUSTOM_TABS_SESSION = "android.support.customtabs.extra.SESSION"
     private const val EXTRA_CUSTOM_TABS_TITLE_VISIBILITY = "android.support.customtabs.extra.TITLE_VISIBILITY"
@@ -74,7 +75,11 @@ object OAuthPkceHelper {
     }
 
     fun buildRedirectUri(provider: CloudProviderType): String {
-        return "$REDIRECT_SCHEME:$REDIRECT_PATH_PREFIX${provider.redirectPath}"
+        return if (provider == CloudProviderType.ONEDRIVE) {
+            "$REDIRECT_SCHEME://$REDIRECT_HOST/${provider.redirectPath}"
+        } else {
+            "$REDIRECT_SCHEME:$REDIRECT_PATH_PREFIX${provider.redirectPath}"
+        }
     }
 
     fun isOAuthRedirectUri(rawUri: String?): Boolean {
@@ -233,11 +238,19 @@ object OAuthPkceHelper {
             )
         }
 
+        val matchedRedirectUri = when {
+            parsed.host.equals(REDIRECT_HOST, ignoreCase = true) ->
+                "$REDIRECT_SCHEME://$REDIRECT_HOST/${provider.redirectPath}"
+            parsed.path.orEmpty().startsWith(REDIRECT_PATH_PREFIX) ->
+                "$REDIRECT_SCHEME:$REDIRECT_PATH_PREFIX${provider.redirectPath}"
+            else -> buildRedirectUri(provider)
+        }
+
         return OAuthRedirectResult.Success(
             provider = provider,
             code = code,
             state = state,
-            redirectUri = buildRedirectUri(provider)
+            redirectUri = matchedRedirectUri
         )
     }
 

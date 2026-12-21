@@ -3,15 +3,19 @@ package com.smartscan.reader.domain.cloud
 import com.smartscan.reader.BuildConfig
 import com.smartscan.reader.data.local.SecretCipher
 import com.smartscan.reader.data.local.SettingsDataStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 /**
  * Trung tâm điều phối 3 connector Cloud (Google Drive, OneDrive, Dropbox),
  * tự động resolve Client ID (BYOK trong Cài đặt ưu tiên trước BuildConfig),
- * làm mới access token hết hạn và xử lý OAuth 2.0 PKCE callback.
+ * làm mới access token hết hạn an toàn bằng Mutex riêng cho từng hãng,
+ * kiểm tra TTL 15 phút cho phiên OAuth và chống trộn token giữa các tài khoản.
  */
 class CloudConnectorRegistry(
     private val googleDriveConnector: CloudConnector = GoogleDriveConnector(),
@@ -28,6 +32,9 @@ class CloudConnectorRegistry(
     },
     private val clock: () -> Long = System::currentTimeMillis
 ) {
+    private val providerMutexes: Map<CloudProviderType, Mutex> =
+        CloudProviderType.entries.associateWith { Mutex() }
+
     private val _authEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val authEvents: SharedFlow<String> = _authEvents.asSharedFlow()
 
@@ -50,11 +57,16 @@ class CloudConnectorRegistry(
     suspend fun beginOAuth(
         provider: CloudProviderType,
         byokClientIdOverride: String? = null
-    ): Result<OAuthPkceRequest> = runCatching {
+    ): Result<OAuthPkceRequest> = try {
         val settings = settingsDataStore.getSettings()
         val existing = settings.cloudAccounts.firstOrNull { it.provider == provider }
-        val resolvedClientId = byokClientIdOverride?.trim()?.takeIf { it.isNotEmpty() }
-            ?: resolveClientId(provider, existing)
+        val byokOverride = byokClientIdOverride?.trim().orEmpty()
+        val existingByok = existing?.clientId?.trim().orEmpty()
+        val isByok = byokOverride.isNotEmpty() || existingByok.isNotEmpty()
+        val resolvedClientId = byokOverride
+            .ifEmpty { existingByok }
+            .ifEmpty { buildConfigClientIdProvider(provider).trim() }
+
         require(resolvedClientId.isNotEmpty()) {
             "Chưa có OAuth Client ID cho ${provider.displayName}. Hãy nhập Client ID hoặc xem hướng dẫn thiết lập 1 lần."
         }
@@ -65,14 +77,21 @@ class CloudConnectorRegistry(
             redirectUri = pkce.redirectUri,
             state = pkce.state,
             encryptedCodeVerifier = secretCipher.encryptIfNeeded(pkce.codeVerifier),
-            createdAtMs = clock()
+            createdAtMs = clock(),
+            isByokClientId = isByok
         )
         settingsDataStore.setPendingOAuthSession(session)
-        if (byokClientIdOverride != null && byokClientIdOverride.isNotBlank()) {
-            val base = existing ?: CloudAccountConfig(provider = provider)
-            settingsDataStore.upsertCloudAccount(base.copy(clientId = byokClientIdOverride.trim()))
+        // Chỉ lưu Client ID vào CloudAccountConfig khi người dùng nhập BYOK (không đóng băng BuildConfig ID).
+        if (byokOverride.isNotEmpty()) {
+            settingsDataStore.mutateCloudAccount(provider) { current ->
+                current.copy(clientId = byokOverride)
+            }
         }
-        pkce
+        Result.success(pkce)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (err: Throwable) {
+        Result.failure(err)
     }
 
     suspend fun handleOAuthRedirect(rawRedirectUri: String): Result<CloudAccountConfig> {
@@ -85,97 +104,137 @@ class CloudConnectorRegistry(
         }
         parsed as OAuthRedirectResult.Success
 
-        val pending = settingsDataStore.getSettings().pendingOAuthSession
-            ?: run {
-                val msg = "Không tìm thấy phiên đăng nhập OAuth đang chờ cho ${parsed.provider.displayName}."
+        return providerMutexes.getValue(parsed.provider).withLock {
+            val pending = settingsDataStore.getSettings().pendingOAuthSession
+                ?: run {
+                    val msg = "Không tìm thấy phiên đăng nhập OAuth đang chờ cho ${parsed.provider.displayName}."
+                    _authEvents.tryEmit(msg)
+                    return@withLock Result.failure(IllegalStateException(msg))
+                }
+
+            val ageMs = clock() - pending.createdAtMs
+            if (pending.createdAtMs <= 0L || ageMs < 0L || ageMs > PENDING_OAUTH_TTL_MS) {
+                settingsDataStore.setPendingOAuthSession(null)
+                val msg = "Phiên đăng nhập OAuth cho ${parsed.provider.displayName} đã hết hạn (quá 15 phút). Vui lòng kết nối lại."
                 _authEvents.tryEmit(msg)
-                return Result.failure(IllegalStateException(msg))
+                return@withLock Result.failure(IllegalStateException(msg))
             }
 
-        if (pending.provider != parsed.provider ||
-            !OAuthPkceHelper.validateState(pending.state, parsed.state)
-        ) {
+            if (pending.provider != parsed.provider ||
+                !OAuthPkceHelper.validateState(pending.state, parsed.state)
+            ) {
+                settingsDataStore.setPendingOAuthSession(null)
+                val msg = "Xác thực bảo mật OAuth (state) không khớp. Vui lòng thử kết nối lại."
+                _authEvents.tryEmit(msg)
+                return@withLock Result.failure(SecurityException(msg))
+            }
+
+            val codeVerifier = secretCipher.decrypt(pending.encryptedCodeVerifier)
+            if (codeVerifier.isBlank()) {
+                settingsDataStore.setPendingOAuthSession(null)
+                val msg = "Không giải mã được code_verifier OAuth. Vui lòng thử kết nối lại."
+                _authEvents.tryEmit(msg)
+                return@withLock Result.failure(IllegalStateException(msg))
+            }
+
+            val connector = connectorFor(parsed.provider)
+            val tokenResult = connector.exchangeAuthCode(
+                clientId = pending.clientId,
+                code = parsed.code,
+                codeVerifier = codeVerifier,
+                redirectUri = pending.redirectUri
+            )
             settingsDataStore.setPendingOAuthSession(null)
-            val msg = "Xác thực bảo mật OAuth (state) không khớp. Vui lòng thử kết nối lại."
-            _authEvents.tryEmit(msg)
-            return Result.failure(SecurityException(msg))
-        }
 
-        val codeVerifier = secretCipher.decrypt(pending.encryptedCodeVerifier)
-        if (codeVerifier.isBlank()) {
-            settingsDataStore.setPendingOAuthSession(null)
-            val msg = "Không giải mã được code_verifier OAuth. Vui lòng thử kết nối lại."
-            _authEvents.tryEmit(msg)
-            return Result.failure(IllegalStateException(msg))
-        }
+            val bundle = tokenResult.getOrElse { err ->
+                val msg = err.message ?: "Đổi mã OAuth ${parsed.provider.displayName} thất bại."
+                _authEvents.tryEmit(msg)
+                return@withLock Result.failure(err)
+            }
 
-        val connector = connectorFor(parsed.provider)
-        val tokenResult = connector.exchangeAuthCode(
-            clientId = pending.clientId,
-            code = parsed.code,
-            codeVerifier = codeVerifier,
-            redirectUri = pending.redirectUri
-        )
-        settingsDataStore.setPendingOAuthSession(null)
+            val fetchedLabel = connector.fetchAccountLabel(bundle.accessToken)
+                .getOrNull()
+                ?.trim()
+                .orEmpty()
+            val label = fetchedLabel.ifBlank { parsed.provider.displayName }
 
-        val bundle = tokenResult.getOrElse { err ->
-            val msg = err.message ?: "Đổi mã OAuth ${parsed.provider.displayName} thất bại."
-            _authEvents.tryEmit(msg)
-            return Result.failure(err)
-        }
+            val defaultFolder = runCatching {
+                connector.ensureFolder(bundle.accessToken, parsed.provider.defaultFolderName).getOrNull()
+            }.getOrNull()
 
-        val label = connector.fetchAccountLabel(bundle.accessToken)
-            .getOrDefault(parsed.provider.displayName)
-        val defaultFolder = runCatching {
-            connector.ensureFolder(bundle.accessToken, parsed.provider.defaultFolderName).getOrNull()
-        }.getOrNull()
+            val existing = settingsDataStore.getSettings().cloudAccounts
+                .firstOrNull { it.provider == parsed.provider }
+            val existingLabel = existing?.accountLabel?.trim().orEmpty()
+            val isSameVerifiedAccount = existing != null &&
+                fetchedLabel.isNotEmpty() &&
+                existingLabel.isNotEmpty() &&
+                fetchedLabel.equals(existingLabel, ignoreCase = true)
 
-        val existing = settingsDataStore.getSettings().cloudAccounts
-            .firstOrNull { it.provider == parsed.provider }
-        val updated = CloudAccountConfig(
-            provider = parsed.provider,
-            clientId = existing?.clientId?.ifBlank { pending.clientId } ?: pending.clientId,
-            encryptedAccessToken = secretCipher.encryptIfNeeded(bundle.accessToken),
-            encryptedRefreshToken = if (bundle.refreshToken.isNotBlank()) {
-                secretCipher.encryptIfNeeded(bundle.refreshToken)
+            // Không giữ lại encryptedRefreshToken cũ khi người dùng đăng nhập sang tài khoản khác
+            // hoặc khi không xác minh được danh tính có trùng khớp tài khoản cũ hay không.
+            val nextRefreshToken = when {
+                bundle.refreshToken.isNotBlank() -> secretCipher.encryptIfNeeded(bundle.refreshToken)
+                isSameVerifiedAccount -> existing.encryptedRefreshToken
+                else -> ""
+            }
+
+            // Chỉ lưu clientId vào CloudAccountConfig nếu là BYOK.
+            val nextClientId = if (pending.isByokClientId) {
+                pending.clientId.ifBlank { existing?.clientId.orEmpty() }
             } else {
-                existing?.encryptedRefreshToken.orEmpty()
-            },
-            tokenExpiresAtMs = clock() + (bundle.expiresInSeconds.coerceAtLeast(60L) * 1000L),
-            accountLabel = label,
-            defaultFolderId = defaultFolder?.id ?: existing?.defaultFolderId.orEmpty(),
-            defaultFolderName = defaultFolder?.name ?: existing?.defaultFolderName.orEmpty().ifBlank {
-                parsed.provider.defaultFolderName
-            },
-            enabled = true,
-            lastSyncedAtMs = clock(),
-            lastError = ""
-        )
-        settingsDataStore.upsertCloudAccount(updated)
-        _authEvents.tryEmit("Đã liên kết ${parsed.provider.displayName} ($label)!")
-        return Result.success(updated)
+                existing?.clientId?.trim().orEmpty()
+            }
+
+            val nextFolderId = when {
+                defaultFolder != null -> defaultFolder.id
+                isSameVerifiedAccount -> existing.defaultFolderId
+                else -> ""
+            }
+            val nextFolderName = when {
+                defaultFolder != null -> defaultFolder.name
+                isSameVerifiedAccount -> existing.defaultFolderName.ifBlank {
+                    parsed.provider.defaultFolderName
+                }
+                else -> parsed.provider.defaultFolderName
+            }
+
+            val updated = CloudAccountConfig(
+                provider = parsed.provider,
+                clientId = nextClientId,
+                encryptedAccessToken = secretCipher.encryptIfNeeded(bundle.accessToken),
+                encryptedRefreshToken = nextRefreshToken,
+                tokenExpiresAtMs = clock() + (bundle.expiresInSeconds.coerceAtLeast(60L) * 1000L),
+                accountLabel = label,
+                defaultFolderId = nextFolderId,
+                defaultFolderName = nextFolderName,
+                enabled = true,
+                lastSyncedAtMs = clock(),
+                lastError = ""
+            )
+            settingsDataStore.upsertCloudAccount(updated)
+            _authEvents.tryEmit("Đã liên kết ${parsed.provider.displayName} ($label)!")
+            Result.success(updated)
+        }
     }
 
     suspend fun disconnect(provider: CloudProviderType) {
-        val existing = settingsDataStore.getSettings().cloudAccounts
-            .firstOrNull { it.provider == provider }
-        val cleared = CloudAccountConfig(
-            provider = provider,
-            clientId = existing?.clientId.orEmpty(),
-            enabled = false
-        )
-        settingsDataStore.upsertCloudAccount(cleared)
+        providerMutexes.getValue(provider).withLock {
+            settingsDataStore.mutateCloudAccount(provider) { existing ->
+                CloudAccountConfig(
+                    provider = provider,
+                    clientId = existing.clientId,
+                    enabled = false
+                )
+            }
+        }
     }
 
     suspend fun testConnection(provider: CloudProviderType): Result<String> {
         return withValidAccessToken(provider) { accessToken, connector ->
             val label = connector.fetchAccountLabel(accessToken).getOrThrow()
             val folders = connector.listFolders(accessToken).getOrThrow()
-            val existing = settingsDataStore.getSettings().cloudAccounts.firstOrNull { it.provider == provider }
-            if (existing != null) {
-                settingsDataStore.upsertCloudAccount(
-                    existing.copy(accountLabel = label, lastError = "", lastSyncedAtMs = clock())
-                )
+            settingsDataStore.mutateCloudAccount(provider) { current ->
+                current.copy(accountLabel = label, lastError = "", lastSyncedAtMs = clock())
             }
             "Kết nối ${provider.displayName} tốt ($label • ${folders.size} thư mục)"
         }
@@ -203,47 +262,98 @@ class CloudConnectorRegistry(
         targetFolder: CloudFolder?
     ): Result<CloudUploadResult> {
         return withValidAccessToken(provider) { accessToken, connector ->
-            connector.uploadPdf(
+            val result = connector.uploadPdf(
                 accessToken = accessToken,
                 pdfFile = pdfFile,
                 remoteFileName = remoteFileName,
                 targetFolder = targetFolder
             ).getOrThrow()
+            if (targetFolder != null &&
+                result.resolvedFolderId.isNotBlank() &&
+                result.resolvedFolderId != targetFolder.id
+            ) {
+                settingsDataStore.mutateCloudAccount(provider) { current ->
+                    if (current.defaultFolderId == targetFolder.id) {
+                        current.copy(
+                            defaultFolderId = result.resolvedFolderId,
+                            defaultFolderName = result.resolvedFolderName.ifBlank { current.defaultFolderName },
+                            lastError = ""
+                        )
+                    } else {
+                        current
+                    }
+                }
+            } else {
+                settingsDataStore.mutateCloudAccount(provider) { current ->
+                    if (current.lastError.isNotEmpty()) current.copy(lastError = "") else current
+                }
+            }
+            result
         }
     }
+
+    private data class RefreshOutcome(
+        val account: CloudAccountConfig,
+        val accessToken: String,
+        val refreshToken: String
+    )
 
     private suspend fun <T> withValidAccessToken(
         provider: CloudProviderType,
         block: suspend (accessToken: String, connector: CloudConnector) -> T
-    ): Result<T> = runCatching {
-        val account = settingsDataStore.getSettings().cloudAccounts
-            .firstOrNull { it.provider == provider && it.isConnected }
-            ?: error("Chưa liên kết tài khoản ${provider.displayName}.")
-
-        val connector = connectorFor(provider)
-        var accessToken = secretCipher.decrypt(account.encryptedAccessToken)
-        val refreshToken = secretCipher.decrypt(account.encryptedRefreshToken)
-        val clientId = resolveClientId(provider, account)
-
-        val now = clock()
-        val needsProactiveRefresh = accessToken.isBlank() ||
-            (account.tokenExpiresAtMs > 0L && now >= account.tokenExpiresAtMs - TOKEN_REFRESH_BUFFER_MS)
-
-        if (needsProactiveRefresh && refreshToken.isNotBlank() && clientId.isNotBlank()) {
-            val refreshed = refreshAndPersist(account, connector, clientId, refreshToken).getOrThrow()
-            accessToken = refreshed
-        }
-
+    ): Result<T> = providerMutexes.getValue(provider).withLock {
         try {
-            block(accessToken, connector)
-        } catch (e: CloudApiException) {
-            if (e.isAuthError && refreshToken.isNotBlank() && clientId.isNotBlank()) {
-                val refreshed = refreshAndPersist(account, connector, clientId, refreshToken).getOrThrow()
-                block(refreshed, connector)
-            } else {
-                settingsDataStore.upsertCloudAccount(account.copy(lastError = e.message.orEmpty()))
-                throw e
+            var account = settingsDataStore.getSettings().cloudAccounts
+                .firstOrNull { it.provider == provider && it.isConnected }
+                ?: error("Chưa liên kết tài khoản ${provider.displayName}.")
+
+            val connector = connectorFor(provider)
+            var accessToken = secretCipher.decrypt(account.encryptedAccessToken)
+            var refreshToken = secretCipher.decrypt(account.encryptedRefreshToken)
+            val clientId = resolveClientId(provider, account)
+
+            val now = clock()
+            val needsProactiveRefresh = accessToken.isBlank() ||
+                (account.tokenExpiresAtMs > 0L && now >= account.tokenExpiresAtMs - TOKEN_REFRESH_BUFFER_MS)
+
+            if (needsProactiveRefresh && refreshToken.isNotBlank() && clientId.isNotBlank()) {
+                val outcome = refreshAndPersist(account, connector, clientId, refreshToken).getOrThrow()
+                // Cập nhật ngay snapshot cục bộ để lỗi 403/429/5xx sau đó không ghi đè token cũ vào DataStore.
+                account = outcome.account
+                accessToken = outcome.accessToken
+                refreshToken = outcome.refreshToken
             }
+
+            val value = try {
+                block(accessToken, connector)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: CloudApiException) {
+                if (e.isAuthError && refreshToken.isNotBlank() && clientId.isNotBlank()) {
+                    val outcome = refreshAndPersist(account, connector, clientId, refreshToken).getOrThrow()
+                    account = outcome.account
+                    accessToken = outcome.accessToken
+                    refreshToken = outcome.refreshToken
+                    try {
+                        block(accessToken, connector)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (retryErr: CloudApiException) {
+                        settingsDataStore.upsertCloudAccount(
+                            account.copy(lastError = retryErr.message.orEmpty())
+                        )
+                        throw retryErr
+                    }
+                } else {
+                    settingsDataStore.upsertCloudAccount(account.copy(lastError = e.message.orEmpty()))
+                    throw e
+                }
+            }
+            Result.success(value)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 
@@ -252,30 +362,37 @@ class CloudConnectorRegistry(
         connector: CloudConnector,
         clientId: String,
         refreshToken: String
-    ): Result<String> {
-        return connector.refreshAccessToken(clientId = clientId, refreshToken = refreshToken)
-            .mapCatching { bundle ->
-                val updated = account.copy(
-                    encryptedAccessToken = secretCipher.encryptIfNeeded(bundle.accessToken),
-                    encryptedRefreshToken = if (bundle.refreshToken.isNotBlank()) {
-                        secretCipher.encryptIfNeeded(bundle.refreshToken)
-                    } else {
-                        account.encryptedRefreshToken
-                    },
-                    tokenExpiresAtMs = clock() + (bundle.expiresInSeconds.coerceAtLeast(60L) * 1000L),
-                    lastError = ""
+    ): Result<RefreshOutcome> {
+        return try {
+            val bundle = connector.refreshAccessToken(clientId = clientId, refreshToken = refreshToken)
+                .getOrThrow()
+            val effectiveRefreshToken = bundle.refreshToken.takeIf { it.isNotBlank() } ?: refreshToken
+            val updated = account.copy(
+                encryptedAccessToken = secretCipher.encryptIfNeeded(bundle.accessToken),
+                encryptedRefreshToken = secretCipher.encryptIfNeeded(effectiveRefreshToken),
+                tokenExpiresAtMs = clock() + (bundle.expiresInSeconds.coerceAtLeast(60L) * 1000L),
+                lastError = ""
+            )
+            settingsDataStore.upsertCloudAccount(updated)
+            Result.success(
+                RefreshOutcome(
+                    account = updated,
+                    accessToken = bundle.accessToken,
+                    refreshToken = effectiveRefreshToken
                 )
-                settingsDataStore.upsertCloudAccount(updated)
-                bundle.accessToken
-            }
-            .onFailure { err ->
-                settingsDataStore.upsertCloudAccount(
-                    account.copy(lastError = err.message ?: "Không thể làm mới token.")
-                )
-            }
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            settingsDataStore.upsertCloudAccount(
+                account.copy(lastError = err.message ?: "Không thể làm mới token.")
+            )
+            Result.failure(err)
+        }
     }
 
     companion object {
         private const val TOKEN_REFRESH_BUFFER_MS = 60_000L
+        const val PENDING_OAUTH_TTL_MS = 15L * 60L * 1000L
     }
 }

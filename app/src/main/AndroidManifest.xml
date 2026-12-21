@@ -113,17 +113,16 @@
                 <data android:mimeType="text/markdown" />
             </intent-filter>
 
-            <!-- Nhận callback OAuth 2.0 PKCE từ Google Drive / OneDrive / Dropbox (RFC 8252 single-slash URI không có host) -->
+            <!-- Nhận callback OAuth 2.0 PKCE từ Google Drive / Dropbox (RFC 8252 single-slash URI không có host) -->
             <intent-filter tools:ignore="AppLinkUrlError">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:scheme="com.smartscan.reader"
-                    android:pathPrefix="/oauth2redirect/" />
+                <data android:scheme="com.smartscan.reader" />
             </intent-filter>
 
-            <intent-filter>
+            <!-- Nhận callback OAuth 2.0 PKCE từ OneDrive (Microsoft Entra ID double-slash URI có host) -->
+            <intent-filter tools:ignore="AppLinkUrlError">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />

@@ -50,6 +50,7 @@ fun UpdateAvailableDialog(
     updateInfo: AppUpdateInfo,
     downloadState: UpdateDownloadState,
     onStartDownload: () -> Unit,
+    onCancelDownload: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSkipVersion: (() -> Unit)? = null,
     onShowMessage: (String) -> Unit
@@ -166,16 +167,18 @@ fun UpdateAvailableDialog(
                 when (downloadState) {
                     is UpdateDownloadState.Downloading -> {
                         Spacer(modifier = Modifier.height(4.dp))
-                        LinearProgressIndicator(
-                            progress = {
-                                if (downloadState.totalBytes > 0L) {
+                        if (downloadState.totalBytes > 0L) {
+                            LinearProgressIndicator(
+                                progress = {
                                     (downloadState.progressPercent / 100f).coerceIn(0f, 1f)
-                                } else {
-                                    0f
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                         val progressText = if (downloadState.totalBytes > 0L) {
                             "${downloadState.progressPercent}% (${FormatUtils.formatBytes(downloadState.downloadedBytes)} / ${FormatUtils.formatBytes(downloadState.totalBytes)})"
                         } else {
@@ -301,7 +304,13 @@ fun UpdateAvailableDialog(
             }
         },
         dismissButton = {
-            if (!isDownloading) {
+            if (isDownloading) {
+                if (onCancelDownload != null) {
+                    TextButton(onClick = onCancelDownload) {
+                        Text("Hủy tải", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            } else {
                 Row {
                     if (onSkipVersion != null && downloadState !is UpdateDownloadState.ReadyToInstall) {
                         TextButton(onClick = onSkipVersion) {

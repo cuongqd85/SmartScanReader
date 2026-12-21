@@ -1,16 +1,28 @@
 package com.smartscan.reader.domain.backup
 
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.ReaderTheme
+import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.data.local.SoftwareAesSecretCipher
 import com.smartscan.reader.data.local.ThemeMode
 import com.smartscan.reader.data.local.dao.TranslationDao
 import com.smartscan.reader.data.local.dao.VocabDao
+import com.smartscan.reader.data.local.entity.DocumentEntity
+import com.smartscan.reader.data.local.entity.PageEntity
+import com.smartscan.reader.data.local.entity.ParagraphEntity
+import com.smartscan.reader.data.local.entity.SentenceEntity
+import com.smartscan.reader.data.local.entity.SourceType
 import com.smartscan.reader.data.local.entity.TranslationCacheEntity
 import com.smartscan.reader.data.local.entity.VocabEntity
 import com.smartscan.reader.domain.ai.AiProviderConfig
 import com.smartscan.reader.domain.ai.AiProviderType
 import com.smartscan.reader.domain.ai.AiTaskRouting
+import com.smartscan.reader.domain.ai.InvalidPasswordException
+import com.smartscan.reader.domain.ai.PasswordRequiredException
 import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.cloud.CloudAccountConfig
 import com.smartscan.reader.domain.cloud.CloudProviderType
@@ -27,14 +39,59 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 class BackupRestoreManagerTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private class InMemoryPrefsStore : DataStore<Preferences> {
+        private val flow = MutableStateFlow(emptyPreferences())
+        override val data: Flow<Preferences> = flow
+        override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+            val next = transform(flow.value)
+            flow.value = next
+            return next
+        }
+    }
+
+    private class FakeLibraryPort(override val documentsRootDir: File) : LibraryBackupPort {
+        val docs = linkedMapOf<String, DocumentEntity>()
+        val pages = linkedMapOf<String, PageEntity>()
+        val paragraphs = linkedMapOf<String, ParagraphEntity>()
+        val sentences = linkedMapOf<String, SentenceEntity>()
+
+        override suspend fun getAllDocuments(): List<DocumentEntity> = docs.values.toList()
+        override suspend fun getPagesForDocument(documentId: String): List<PageEntity> =
+            pages.values.filter { it.documentId == documentId }.sortedBy { it.pageIndex }
+        override suspend fun getParagraphsForPage(pageId: String): List<ParagraphEntity> =
+            paragraphs.values.filter { it.pageId == pageId }.sortedBy { it.orderIndex }
+        override suspend fun getSentencesForPage(pageId: String): List<SentenceEntity> {
+            val pIds = paragraphs.values.filter { it.pageId == pageId }.map { it.id }.toSet()
+            return sentences.values.filter { it.paragraphId in pIds }.sortedBy { it.orderIndex }
+        }
+        override suspend fun documentExists(documentId: String): Boolean = documentId in docs
+        override suspend fun insertRestoredDocument(
+            document: DocumentEntity,
+            pages: List<PageEntity>,
+            paragraphs: List<ParagraphEntity>,
+            sentences: List<SentenceEntity>
+        ) {
+            docs[document.id] = document
+            pages.forEach { this.pages[it.id] = it }
+            paragraphs.forEach { this.paragraphs[it.id] = it }
+            sentences.forEach { this.sentences[it.id] = it }
+        }
+    }
 
     private class FakeVocabDao : VocabDao {
         val state = MutableStateFlow<Map<String, VocabEntity>>(emptyMap())
@@ -366,7 +423,7 @@ class BackupRestoreManagerTest {
 
     @Test
     fun schemaV2RoundTripsNewSettingsExcludesAllSecretsByDefaultAndSetsAuthor() = runTest {
-        assertEquals(2, BackupRestoreManager.CURRENT_SCHEMA_VERSION)
+        assertEquals(3, BackupRestoreManager.CURRENT_SCHEMA_VERSION)
         val srcVocab = FakeVocabDao()
         val srcCache = FakeTranslationDao()
         val sourceSettings = AppSettings(
@@ -422,7 +479,7 @@ class BackupRestoreManagerTest {
 
         val safeOut = ByteArrayOutputStream()
         val safeSummary = exporter.exportToStream(safeOut, includeApiKey = false).getOrThrow()
-        assertEquals(2, safeSummary.schemaVersion)
+        assertEquals(3, safeSummary.schemaVersion)
         assertEquals("Nguyen Hoang Cuong", safeSummary.author)
         assertEquals(1, safeSummary.aiProviderCount)
         assertEquals(1, safeSummary.cloudDestinationCount)
@@ -430,7 +487,7 @@ class BackupRestoreManagerTest {
 
         val safeEntries = readZipTextEntries(safeOut.toByteArray())
         val manifestJson = safeEntries.getValue(BackupRestoreManager.ENTRY_MANIFEST)
-        assertTrue(manifestJson.contains("\"version\": 2"))
+        assertTrue(manifestJson.contains("\"version\": 3"))
         assertTrue(manifestJson.contains("\"author\": \"Nguyen Hoang Cuong\""))
         safeEntries.values.forEach { content ->
             assertFalse(content.contains("AIza-LEGACY-SECRET"))
@@ -439,7 +496,7 @@ class BackupRestoreManagerTest {
             assertFalse(content.contains("oauth-refresh-token-xyz"))
         }
 
-        // Khôi phục bản không chứa secret -> vẫn khôi phục đầy đủ cấu hình v2 (icon, đặt tên, thư mục Cloud/SAF)
+        // Khôi phục bản không chứa secret -> vẫn khôi phục đầy đủ cấu hình v3 (icon, đặt tên, thư mục Cloud/SAF)
         var restoredSettings: SettingsBackup? = null
         var restoreSecretsFlag: Boolean? = null
         val restorer = BackupRestoreManager(
@@ -453,7 +510,7 @@ class BackupRestoreManagerTest {
             }
         )
         val safeRestore = restorer.restoreFromStream(ByteArrayInputStream(safeOut.toByteArray())).getOrThrow()
-        assertEquals(2, safeRestore.sourceSchemaVersion)
+        assertEquals(3, safeRestore.sourceSchemaVersion)
         assertEquals("Nguyen Hoang Cuong", safeRestore.author)
         assertFalse(safeRestore.apiKeyRestored)
         assertEquals(false, restoreSecretsFlag)
@@ -560,7 +617,7 @@ class BackupRestoreManagerTest {
             }
         )
         val enabledSummary = restorer.restoreFromStream(ByteArrayInputStream(enabledOut.toByteArray())).getOrThrow()
-        assertEquals(2, enabledSummary.sourceSchemaVersion)
+        assertEquals(3, enabledSummary.sourceSchemaVersion)
         assertEquals(true, restoredBackup?.englishStudyAddonEnabled)
 
         // 2. Round-trip khi tắt Add-on (false)
@@ -603,5 +660,248 @@ class BackupRestoreManagerTest {
             "Older v2 backup missing englishStudyAddonEnabled must decode as null so current preference is preserved",
             restoredBackup?.englishStudyAddonEnabled
         )
+    }
+
+    @Test
+    fun schemaV3EncryptsSecretsWithPasswordAndSupportsFullLibraryRoundTripWithoutOverwrite() = runTest {
+        val srcRoot = tempFolder.newFolder("src_docs")
+        val dstRoot = tempFolder.newFolder("dst_docs")
+        val srcPort = FakeLibraryPort(srcRoot)
+        val dstPort = FakeLibraryPort(dstRoot)
+
+        // Prepare source document (deduplicated ORIGINAL page!)
+        val docDir = File(srcRoot, "doc-full-1").apply { mkdirs() }
+        val origDir = File(docDir, "pages/originals").apply { mkdirs() }
+        val pdfFile = File(docDir, "document.pdf").apply { writeBytes("FULL-PDF-CONTENT".toByteArray()) }
+        val imgFile = File(origDir, "p1.jpg").apply { writeBytes("JPEG-BYTES-123".toByteArray()) }
+        srcPort.docs["doc-full-1"] = DocumentEntity(
+            id = "doc-full-1",
+            title = "English Story",
+            pdfPath = pdfFile.absolutePath,
+            coverImagePath = imgFile.absolutePath,
+            pageCount = 1,
+            sourceType = SourceType.SCAN,
+            folderName = "Study",
+            createdAt = 100L,
+            updatedAt = 200L
+        )
+        srcPort.pages["p-full-1"] = PageEntity(
+            id = "p-full-1",
+            documentId = "doc-full-1",
+            pageIndex = 0,
+            imagePath = imgFile.absolutePath,
+            originalImagePath = imgFile.absolutePath
+        )
+        srcPort.paragraphs["para-1"] = ParagraphEntity(
+            id = "para-1",
+            pageId = "p-full-1",
+            orderIndex = 0,
+            text = "Hello world."
+        )
+        srcPort.sentences["sent-1"] = SentenceEntity(
+            id = "sent-1",
+            paragraphId = "para-1",
+            orderIndex = 0,
+            text = "Hello world."
+        )
+
+        val srcVocab = FakeVocabDao().apply {
+            upsert(
+                VocabEntity(
+                    id = "v-linked",
+                    word = "perseverance",
+                    meaning = "sự kiên trì",
+                    documentId = "doc-full-1",
+                    createdAt = 123L
+                )
+            )
+        }
+        val sourceSettings = AppSettings(
+            geminiApiKey = "AIza-SECRET-LEGACY",
+            aiProviders = listOf(
+                AiProviderConfig(
+                    id = "p-openai",
+                    type = AiProviderType.OPENAI,
+                    displayName = "OpenAI",
+                    baseUrl = AiProviderType.OPENAI.defaultBaseUrl,
+                    encryptedApiKey = "ENC:sk-openai-ultra-secret",
+                    selectedModel = "gpt-4o-mini",
+                    enabled = true,
+                    priority = 0
+                )
+            ),
+            cloudAccounts = listOf(
+                CloudAccountConfig(
+                    provider = CloudProviderType.DROPBOX,
+                    clientId = "dbx-byok",
+                    encryptedAccessToken = "ENC:dbx-acc-secret",
+                    encryptedRefreshToken = "ENC:dbx-ref-secret",
+                    accountLabel = "cuong@dbx",
+                    enabled = true
+                )
+            ),
+            appIconOption = AppIconOption.PEARL_RUBY,
+            englishStudyAddonEnabled = true
+        )
+
+        val exporter = BackupRestoreManager(
+            vocabDao = srcVocab,
+            translationDao = FakeTranslationDao(),
+            settingsProvider = { sourceSettings },
+            settingsApplier = { _, _ -> false },
+            secretDecryptor = { it.removePrefix("ENC:") },
+            libraryBackupPort = srcPort,
+            clock = { 777L }
+        )
+        val out = ByteArrayOutputStream()
+        val summary = exporter.exportToStream(
+            outputStream = out,
+            includeApiKey = true,
+            secretsPassword = "StrongPassword#2026",
+            includeLibrary = true
+        ).getOrThrow()
+        val zipBytes = out.toByteArray()
+
+        assertEquals(3, summary.schemaVersion)
+        assertTrue(summary.secretsEncrypted)
+        assertTrue(summary.includesLibrary)
+        assertEquals(1, summary.documentCount)
+        assertEquals(1, summary.pageCount)
+
+        // Ensure NO plaintext secret anywhere in the zip!
+        val textEntries = readZipTextEntries(zipBytes)
+        assertTrue(textEntries.containsKey(BackupRestoreManager.ENTRY_SECRETS_ENCRYPTED))
+        assertTrue(textEntries.containsKey(BackupRestoreManager.ENTRY_LIBRARY))
+        textEntries.values.forEach { content ->
+            assertFalse(content.contains("AIza-SECRET-LEGACY"))
+            assertFalse(content.contains("sk-openai-ultra-secret"))
+            assertFalse(content.contains("dbx-acc-secret"))
+            assertFalse(content.contains("dbx-ref-secret"))
+        }
+
+        // Seed existing doc on target with same id to verify merge mode never overwrites existing docs!
+        val existingDoc = DocumentEntity(
+            id = "doc-existing",
+            title = "Keep Me",
+            pdfPath = "",
+            coverImagePath = "",
+            pageCount = 1,
+            sourceType = SourceType.IMPORT,
+            createdAt = 1L,
+            updatedAt = 2L
+        )
+        dstPort.docs["doc-existing"] = existingDoc
+
+        val dstVocab = FakeVocabDao()
+        var restoredSettings: SettingsBackup? = null
+        val restorer = BackupRestoreManager(
+            vocabDao = dstVocab,
+            translationDao = FakeTranslationDao(),
+            settingsProvider = { AppSettings() },
+            settingsApplier = { backup, allowSecrets ->
+                restoredSettings = backup
+                allowSecrets
+            },
+            libraryBackupPort = dstPort
+        )
+
+        // Inspect detects encrypted secrets & full library
+        val inspection = restorer.inspectBackupStream(ByteArrayInputStream(zipBytes)).getOrThrow()
+        assertTrue(inspection.secretsEncrypted)
+        assertTrue(inspection.includesLibrary)
+        assertEquals(1, inspection.documentCount)
+
+        // Missing password fails fast without modifying DB
+        val missingPw = restorer.restoreFromStream(ByteArrayInputStream(zipBytes))
+        assertTrue(missingPw.exceptionOrNull() is PasswordRequiredException)
+        assertFalse("Must not insert docs when password missing", dstPort.documentExists("doc-full-1"))
+
+        // Wrong password fails fast without modifying DB
+        val wrongPw = restorer.restoreFromStream(ByteArrayInputStream(zipBytes), secretsPassword = "wrong")
+        assertTrue(wrongPw.exceptionOrNull() is InvalidPasswordException)
+        assertFalse(dstPort.documentExists("doc-full-1"))
+
+        // Correct password restores library, OCR, linked vocab FK, and decrypted secrets
+        val okRestore = restorer.restoreFromStream(
+            ByteArrayInputStream(zipBytes),
+            secretsPassword = "StrongPassword#2026"
+        ).getOrThrow()
+        assertEquals(1, okRestore.documentsAdded)
+        assertEquals(1, okRestore.pagesAdded)
+        assertEquals(1, okRestore.vocabAdded)
+        assertTrue(okRestore.apiKeyRestored)
+        assertEquals("sk-openai-ultra-secret", restoredSettings?.aiProviders?.first()?.apiKey)
+        assertEquals("dbx-acc-secret", restoredSettings?.cloudDestinations?.first()?.accessToken)
+        assertEquals("dbx-ref-secret", restoredSettings?.cloudDestinations?.first()?.refreshToken)
+
+        val restoredDoc = dstPort.docs.getValue("doc-full-1")
+        assertTrue(File(restoredDoc.pdfPath).exists())
+        assertTrue(restoredDoc.pdfPath.startsWith(dstRoot.absolutePath))
+        assertEquals("FULL-PDF-CONTENT", File(restoredDoc.pdfPath).readText())
+        val restoredPage = dstPort.pages.getValue("p-full-1")
+        assertEquals(restoredPage.originalImagePath, restoredPage.imagePath)
+        assertEquals("JPEG-BYTES-123", File(restoredPage.imagePath).readText())
+        assertEquals("Hello world.", dstPort.paragraphs.getValue("para-1").text)
+        assertEquals("Hello world.", dstPort.sentences.getValue("sent-1").text)
+        assertEquals("doc-full-1", dstVocab.getById("v-linked")?.documentId)
+
+        // Second restore skips existing doc without overwriting
+        val secondRestore = restorer.restoreFromStream(
+            ByteArrayInputStream(zipBytes),
+            restoreSecrets = false
+        ).getOrThrow()
+        assertEquals(0, secondRestore.documentsAdded)
+        assertEquals(1, secondRestore.documentsSkipped)
+        assertEquals("Keep Me", dstPort.docs.getValue("doc-existing").title)
+    }
+
+    @Test
+    fun applySettingsBackupSyncsOnboardingValidatesSafInvokesIconAndSkipsLegacyGeminiOverwrite() = runTest {
+        val cipher = SoftwareAesSecretCipher()
+        val dataStore = SettingsDataStore(InMemoryPrefsStore(), secretCipher = cipher)
+        val warnings = mutableListOf<String>()
+        var appliedIcon: AppIconOption? = null
+
+        val backup = SettingsBackup(
+            geminiApiKey = "WRONG-LEGACY-KEY",
+            aiProviders = listOf(
+                AiProviderBackupItem(
+                    id = "g-real",
+                    type = AiProviderType.GEMINI.name,
+                    displayName = "Gemini Real",
+                    baseUrl = AiProviderType.GEMINI.defaultBaseUrl,
+                    selectedModel = "gemini-3-flash-preview",
+                    enabled = true,
+                    priority = 0,
+                    apiKey = "REAL-GEMINI-KEY"
+                )
+            ),
+            appIconOption = AppIconOption.SAPPHIRE_SCARLET.name,
+            safDefaultTreeUri = "content://stale/tree/uri",
+            safDefaultFolderLabel = "Old Folder",
+            englishStudyAddonEnabled = true
+        )
+
+        val restoredSecrets = BackupRestoreManager.applySettingsBackup(
+            dataStore = dataStore,
+            backup = backup,
+            restoreSecrets = true,
+            appIconApplier = { opt ->
+                appliedIcon = opt
+                Result.success(Unit)
+            },
+            safPermissionValidator = { false }, // Simulate new device without persistable URI permission
+            warningsOut = warnings
+        )
+
+        assertTrue(restoredSecrets)
+        val settings = dataStore.getSettings()
+        assertTrue("hasCompletedOnboarding must be true so OnboardingResolver won't override", settings.hasCompletedOnboarding)
+        assertTrue(settings.englishStudyAddonEnabled)
+        assertEquals(AppIconOption.SAPPHIRE_SCARLET, appliedIcon)
+        assertEquals("", settings.safDefaultTreeUri)
+        assertEquals("", settings.safDefaultFolderLabel)
+        assertTrue(warnings.any { it.contains("SAF") })
+        assertEquals("REAL-GEMINI-KEY", settings.geminiApiKey)
     }
 }

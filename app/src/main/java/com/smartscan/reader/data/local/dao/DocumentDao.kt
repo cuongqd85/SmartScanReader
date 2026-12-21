@@ -15,6 +15,9 @@ interface DocumentDao {
     @Query("SELECT * FROM documents ORDER BY updatedAt DESC")
     fun observeAllDocuments(): Flow<List<DocumentEntity>>
 
+    @Query("SELECT * FROM documents ORDER BY updatedAt DESC")
+    suspend fun getAllDocuments(): List<DocumentEntity>
+
     @Query("SELECT * FROM documents WHERE id = :documentId")
     fun observeDocument(documentId: String): Flow<DocumentEntity?>
 

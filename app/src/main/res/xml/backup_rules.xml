@@ -3,8 +3,9 @@
     <!-- Loại trừ DataStore chứa API Key và secret đã mã hóa khỏi Android Auto Backup -->
     <exclude domain="file" path="datastore/" />
     <exclude domain="file" path="datastore/smartscan_settings.preferences_pb" />
-    <!-- Loại trừ file tài liệu lớn & Room DB vì app có hệ thống Backup .zip riêng -->
+    <!-- Loại trừ file tài liệu lớn, pending uploads & Room DB vì app có hệ thống Backup .zip riêng -->
     <exclude domain="file" path="documents/" />
+    <exclude domain="file" path="pending_uploads/" />
     <exclude domain="database" path="smartscan_reader.db" />
     <exclude domain="database" path="smartscan_reader.db-wal" />
     <exclude domain="database" path="smartscan_reader.db-shm" />

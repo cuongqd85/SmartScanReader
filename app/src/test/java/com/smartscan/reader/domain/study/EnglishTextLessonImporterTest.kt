@@ -36,6 +36,7 @@ class EnglishTextLessonImporterTest {
         val pages = mutableListOf<PageEntity>()
 
         override fun observeAllDocuments(): Flow<List<DocumentEntity>> = flowOf(docs)
+        override suspend fun getAllDocuments(): List<DocumentEntity> = docs.toList()
         override fun observeDocument(documentId: String): Flow<DocumentEntity?> =
             flowOf(docs.firstOrNull { it.id == documentId })
         override suspend fun getDocumentById(documentId: String): DocumentEntity? =

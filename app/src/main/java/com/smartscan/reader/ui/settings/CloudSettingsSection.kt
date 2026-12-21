@@ -378,6 +378,13 @@ private fun CloudProviderAccountCard(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (account.isConnected) {
+                    Text(
+                        text = "Client ID mới sẽ được dùng cho lần làm mới token / kết nối lại tiếp theo.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
             FlowRow(
@@ -421,9 +428,17 @@ private fun CloudProviderAccountCard(
                     }
                     TextButton(onClick = { showClientIdEditor = !showClientIdEditor }) {
                         Text(
-                            if (showClientIdEditor) "Ẩn Client ID" else "Client ID",
+                            if (showClientIdEditor) "Ẩn Client ID" else "Sửa Client ID",
                             style = MaterialTheme.typography.labelSmall
                         )
+                    }
+                    if (showClientIdEditor && clientIdDraft.trim() != account.clientId.trim()) {
+                        OutlinedButton(
+                            onClick = { onSaveClientId(clientIdDraft.trim()) },
+                            enabled = !isBusy
+                        ) {
+                            Text("Lưu Client ID", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                     TextButton(onClick = onDisconnect, enabled = !isBusy) {
                         Icon(

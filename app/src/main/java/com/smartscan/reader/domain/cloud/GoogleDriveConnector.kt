@@ -107,24 +107,33 @@ class GoogleDriveConnector(
         parentId: String?
     ): Result<List<CloudFolder>> = withContext(Dispatchers.IO) {
         runCatching {
-            val queryClause = buildString {
-                append("mimeType='application/vnd.google-apps.folder' and trashed=false")
-                if (!parentId.isNullOrBlank()) {
-                    append(" and '${escapeDriveQuery(parentId)}' in parents")
+            val effectiveParent = parentId?.trim()?.takeIf { it.isNotEmpty() } ?: "root"
+            val queryClause = "mimeType='$FOLDER_MIME_TYPE' and trashed=false and '${escapeDriveQuery(effectiveParent)}' in parents"
+            val folders = mutableListOf<CloudFolder>()
+            val seenTokens = mutableSetOf<String>()
+            var pageToken: String? = null
+            var pageCount = 0
+
+            while (pageCount < MAX_PAGINATION_PAGES) {
+                pageCount++
+                val tokenParam = pageToken?.takeIf { it.isNotBlank() }?.let { "&pageToken=${urlEncode(it)}" }.orEmpty()
+                val url = "$apiBaseUrl/files?q=${urlEncode(queryClause)}" +
+                    "&fields=${urlEncode("nextPageToken,files(id,name)")}&orderBy=name&pageSize=100$tokenParam"
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $accessToken")
+                    .get()
+                    .build()
+                val body = executeForBody(req, "Không thể tải danh sách thư mục Google Drive")
+                val parsed = json.decodeFromString<GDriveFileListResponse>(body)
+                parsed.files.forEach { file ->
+                    folders += CloudFolder(id = file.id, name = file.name, path = file.name)
                 }
+                val next = parsed.nextPageToken?.takeIf { it.isNotBlank() } ?: break
+                if (!seenTokens.add(next)) break
+                pageToken = next
             }
-            val url = "$apiBaseUrl/files?q=${urlEncode(queryClause)}" +
-                "&fields=${urlEncode("files(id,name)")}&orderBy=name&pageSize=100"
-            val req = Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer $accessToken")
-                .get()
-                .build()
-            val body = executeForBody(req, "Không thể tải danh sách thư mục Google Drive")
-            val parsed = json.decodeFromString<GDriveFileListResponse>(body)
-            parsed.files.map { file ->
-                CloudFolder(id = file.id, name = file.name, path = file.name)
-            }
+            folders.distinctBy { it.id }
         }
     }
 
@@ -134,7 +143,7 @@ class GoogleDriveConnector(
     ): Result<CloudFolder> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanName = folderName.trim().ifBlank { provider.defaultFolderName }
-            val query = "mimeType='application/vnd.google-apps.folder' and trashed=false and name='${escapeDriveQuery(cleanName)}'"
+            val query = "mimeType='$FOLDER_MIME_TYPE' and trashed=false and 'root' in parents and name='${escapeDriveQuery(cleanName)}'"
             val searchUrl = "$apiBaseUrl/files?q=${urlEncode(query)}&fields=${urlEncode("files(id,name)")}&pageSize=5"
             val searchReq = Request.Builder()
                 .url(searchUrl)
@@ -149,7 +158,8 @@ class GoogleDriveConnector(
 
             val metadata = GDriveFileMetadata(
                 name = cleanName,
-                mimeType = FOLDER_MIME_TYPE
+                mimeType = FOLDER_MIME_TYPE,
+                parents = listOf("root")
             )
             val createReq = Request.Builder()
                 .url("$apiBaseUrl/files?fields=id,name")
@@ -173,32 +183,48 @@ class GoogleDriveConnector(
                 "Tệp PDF nguồn không tồn tại hoặc đang rỗng."
             }
             val safeName = CloudFileNameHelper.buildSafePdfFileName(remoteFileName)
-            val resolvedFolder = when {
+            var resolvedFolder = when {
                 targetFolder == null -> null
                 targetFolder.id.isNotBlank() -> targetFolder
                 targetFolder.name.isNotBlank() -> ensureFolder(accessToken, targetFolder.name).getOrThrow()
                 else -> null
             }
-            val parents = resolvedFolder?.id?.takeIf { it.isNotBlank() }?.let { listOf(it) }
-            val metadata = GDriveFileMetadata(
+
+            fun buildMeta(folder: CloudFolder?): GDriveFileMetadata = GDriveFileMetadata(
                 name = safeName,
                 mimeType = PDF_MIME_TYPE,
-                parents = parents
+                parents = folder?.id?.takeIf { it.isNotBlank() }?.let { listOf(it) }
             )
 
-            val uploaded = if (pdfFile.length() <= MULTIPART_THRESHOLD_BYTES) {
-                uploadMultipart(accessToken, metadata, pdfFile)
-            } else {
-                uploadResumable(accessToken, metadata, pdfFile)
+            fun performUpload(meta: GDriveFileMetadata): GDriveFileItem =
+                if (pdfFile.length() <= MULTIPART_THRESHOLD_BYTES) {
+                    uploadMultipart(accessToken, meta, pdfFile)
+                } else {
+                    uploadResumable(accessToken, meta, pdfFile)
+                }
+
+            val uploaded = try {
+                performUpload(buildMeta(resolvedFolder))
+            } catch (e: CloudApiException) {
+                if (e.statusCode == 404 && resolvedFolder != null && resolvedFolder.id.isNotBlank()) {
+                    val recreateName = resolvedFolder.name.ifBlank { provider.defaultFolderName }
+                    resolvedFolder = ensureFolder(accessToken, recreateName).getOrThrow()
+                    performUpload(buildMeta(resolvedFolder))
+                } else {
+                    throw e
+                }
             }
 
+            val actualFileName = uploaded.name.ifBlank { safeName }
             val folderDisplay = resolvedFolder?.name?.takeIf { it.isNotBlank() } ?: "Drive"
             CloudUploadResult(
                 provider = provider,
                 remoteId = uploaded.id,
-                remotePath = "$folderDisplay/$safeName",
-                fileName = uploaded.name.ifBlank { safeName },
-                sizeBytes = pdfFile.length()
+                remotePath = "$folderDisplay/$actualFileName",
+                fileName = actualFileName,
+                sizeBytes = pdfFile.length(),
+                resolvedFolderId = resolvedFolder?.id.orEmpty(),
+                resolvedFolderName = resolvedFolder?.name.orEmpty()
             )
         }
     }
@@ -300,7 +326,8 @@ class GoogleDriveConnector(
 
     @Serializable
     private data class GDriveFileListResponse(
-        val files: List<GDriveFileItem> = emptyList()
+        val files: List<GDriveFileItem> = emptyList(),
+        val nextPageToken: String? = null
     )
 
     @Serializable
@@ -321,6 +348,7 @@ class GoogleDriveConnector(
         const val DEFAULT_UPLOAD_BASE_URL = "https://www.googleapis.com/upload/drive/v3"
         const val DEFAULT_TOKEN_URL = "https://oauth2.googleapis.com/token"
         const val MULTIPART_THRESHOLD_BYTES = 5L * 1024L * 1024L
+        private const val MAX_PAGINATION_PAGES = 50
         private const val FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
         private const val PDF_MIME_TYPE = "application/pdf"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()

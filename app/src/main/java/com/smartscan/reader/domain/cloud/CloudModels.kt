@@ -108,7 +108,9 @@ data class CloudUploadResult(
     val remoteId: String,
     val remotePath: String,
     val fileName: String,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val resolvedFolderId: String = "",
+    val resolvedFolderName: String = ""
 )
 
 @Serializable
@@ -118,7 +120,8 @@ data class PendingOAuthSession(
     val redirectUri: String,
     val state: String,
     val encryptedCodeVerifier: String,
-    val createdAtMs: Long
+    val createdAtMs: Long,
+    val isByokClientId: Boolean = false
 )
 
 @Serializable
@@ -308,14 +311,34 @@ object CloudFileNameHelper {
         return "${base}_${System.currentTimeMillis()}$ext"
     }
 
+    fun buildSafeFileName(
+        rawName: String,
+        maxBaseLength: Int = 80,
+        fallback: String = "SmartScan_File"
+    ): String {
+        val cleaned = rawName.trim()
+            .replace(INVALID_FILE_CHARS, " ")
+            .replace(MULTI_SPACE, " ")
+            .trim(' ', '.', '_')
+        if (cleaned.isEmpty()) return fallback
+        val dotIdx = cleaned.lastIndexOf('.')
+        return if (dotIdx > 0 && dotIdx < cleaned.lastIndex) {
+            val base = cleaned.substring(0, dotIdx).trim(' ', '.', '_').take(maxBaseLength).ifBlank { fallback }
+            val ext = cleaned.substring(dotIdx)
+            "$base$ext"
+        } else {
+            cleaned.take(maxBaseLength).ifBlank { fallback }
+        }
+    }
+
     fun escapeDropboxHeaderJson(rawJson: String): String {
         val sb = StringBuilder(rawJson.length + 16)
         rawJson.forEach { ch ->
-            if (ch.code < 0x80) {
-                sb.append(ch)
-            } else {
+            if (ch.code < 0x20 || ch.code >= 0x7F) {
                 sb.append("\\u")
                 sb.append(ch.code.toString(16).padStart(4, '0'))
+            } else {
+                sb.append(ch)
             }
         }
         return sb.toString()

@@ -437,6 +437,7 @@ fun AppNavGraph(
             updateInfo = info,
             downloadState = sessionState.autoDownloadState,
             onStartDownload = sessionViewModel::startAutoUpdateDownload,
+            onCancelDownload = sessionViewModel::cancelAutoUpdateDownload,
             onDismiss = sessionViewModel::dismissAutoUpdate,
             onSkipVersion = sessionViewModel::skipAutoUpdateVersion,
             onShowMessage = sessionViewModel::postMessage

@@ -3,6 +3,7 @@ package com.smartscan.reader.domain.branding
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.annotation.DrawableRes
 import com.smartscan.reader.R
 
@@ -77,27 +78,44 @@ object AppIconManager {
         val pkg = context.packageName
         val targetComponent = ComponentName(pkg, target.componentName(pkg))
 
-        pm.setComponentEnabledSetting(
-            targetComponent,
-            PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
-            PackageManager.DONT_KILL_APP
-        )
-
-        AppIconOption.entries
-            .filter { it != target }
-            .forEach { other ->
-                val otherComponent = ComponentName(pkg, other.componentName(pkg))
-                val current = pm.getComponentEnabledSetting(otherComponent)
-                val shouldDisable = current != PackageManager.COMPONENT_ENABLED_STATE_DISABLED &&
-                    !(current == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && other != AppIconOption.DEFAULT_MRC_STUDY)
-                if (shouldDisable) {
-                    pm.setComponentEnabledSetting(
-                        otherComponent,
-                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                        PackageManager.DONT_KILL_APP
-                    )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val updates = AppIconOption.entries.map { option ->
+                val component = ComponentName(pkg, option.componentName(pkg))
+                val state = if (option == target) {
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                } else {
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED
                 }
+                PackageManager.ComponentEnabledSetting(
+                    component,
+                    state,
+                    PackageManager.DONT_KILL_APP
+                )
             }
+            pm.setComponentEnabledSettings(updates)
+        } else {
+            pm.setComponentEnabledSetting(
+                targetComponent,
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP
+            )
+
+            AppIconOption.entries
+                .filter { it != target }
+                .forEach { other ->
+                    val otherComponent = ComponentName(pkg, other.componentName(pkg))
+                    val current = pm.getComponentEnabledSetting(otherComponent)
+                    val shouldDisable = current != PackageManager.COMPONENT_ENABLED_STATE_DISABLED &&
+                        !(current == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && other != AppIconOption.DEFAULT_MRC_STUDY)
+                    if (shouldDisable) {
+                        pm.setComponentEnabledSetting(
+                            otherComponent,
+                            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                            PackageManager.DONT_KILL_APP
+                        )
+                    }
+                }
+        }
     }
 
     fun detectActiveIcon(context: Context): AppIconOption {

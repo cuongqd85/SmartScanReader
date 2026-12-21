@@ -6,6 +6,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.entity.CloudSyncStatus
+import com.smartscan.reader.domain.scanner.ImageFilterProcessor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,12 +22,28 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 
 fun interface NetworkChecker {
     fun isOnline(): Boolean
 }
+
+fun interface CloudUploadWorkScheduler {
+    fun schedule(replaceExisting: Boolean)
+}
+
+object NoOpCloudUploadWorkScheduler : CloudUploadWorkScheduler {
+    override fun schedule(replaceExisting: Boolean) = Unit
+}
+
+data class CloudQueueRunSummary(
+    val succeededCount: Int = 0,
+    val failedCount: Int = 0,
+    val pendingRetryCount: Int = 0,
+    val wentOffline: Boolean = false
+)
 
 class AndroidNetworkChecker(
     private val context: Context
@@ -75,11 +93,11 @@ fun interface CloudSyncStatusUpdater {
 }
 
 /**
- * Hàng đợi tải lên nền bền vững lưu trong `SettingsDataStore`:
- * - Tự động lưu tác vụ khi mất mạng và thử lại khi có mạng trở lại.
- * - Thử lại có giãn cách với lỗi mạng / HTTP 429 / 5xx (tối đa 3 lần).
- * - Cập nhật trực tiếp `documents.cloudSyncStatus` (`LOCAL_ONLY`, `UPLOADING`, `SYNCED`, `FAILED`)
- *   và `cloudRemotePath` trong Room.
+ * Hàng đợi tải lên nền bền vững lưu trong `SettingsDataStore` + file tạm bền vững `filesDir/pending_uploads/`:
+ * - Mọi thao tác read-modify-write hàng đợi đều được bảo vệ bằng [queueMutex] + `dataStore.edit` nguyên tử.
+ * - Tự động dọn file tạm cũ khi thay thế tác vụ trùng `(documentId, provider)`.
+ * - Tự đặt lại mọi tác vụ kẹt ở `STATUS_UPLOADING` về `STATUS_PENDING` khi mở lại app sau crash/kill.
+ * - Lập lịch [CloudUploadWorker] (WorkManager, `NetworkType.CONNECTED`, exponential backoff) để tải lên tin cậy khi thoát app.
  */
 class CloudUploadManager(
     private val settingsDataStore: SettingsDataStore,
@@ -88,17 +106,46 @@ class CloudUploadManager(
     private val networkChecker: NetworkChecker = NetworkChecker { true },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val retryDelayMsProvider: (attempt: Int) -> Long = { attempt -> attempt * 1500L },
-    private val clock: () -> Long = System::currentTimeMillis
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val pendingUploadsDir: File? = null,
+    private val workScheduler: CloudUploadWorkScheduler = NoOpCloudUploadWorkScheduler
 ) {
+    private val queueMutex = Mutex()
     private val processMutex = Mutex()
+
     private val _queue = MutableStateFlow<List<CloudUploadTask>>(emptyList())
     val queue: StateFlow<List<CloudUploadTask>> = _queue.asStateFlow()
 
     private val _events = MutableSharedFlow<CloudUploadEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<CloudUploadEvent> = _events.asSharedFlow()
 
-    suspend fun loadInitialQueue() {
-        _queue.value = settingsDataStore.getSettings().cloudUploadQueue
+    suspend fun loadInitialQueue(resetStuckUploading: Boolean = true) {
+        val loaded = queueMutex.withLock {
+            val shouldReset = resetStuckUploading && !processMutex.isLocked
+            if (shouldReset) {
+                var didReset = false
+                val updated = settingsDataStore.mutateCloudUploadQueue { current ->
+                    val next = current.map { task ->
+                        if (task.status == CloudUploadTask.STATUS_UPLOADING) {
+                            didReset = true
+                            task.copy(status = CloudUploadTask.STATUS_PENDING)
+                        } else {
+                            task
+                        }
+                    }
+                    if (didReset) next else current
+                }
+                _queue.value = updated
+                updated
+            } else {
+                val current = settingsDataStore.getSettings().cloudUploadQueue
+                _queue.value = current
+                current
+            }
+        }
+        if (loaded.any { it.status == CloudUploadTask.STATUS_PENDING }) {
+            workScheduler.schedule(replaceExisting = false)
+        }
     }
 
     suspend fun enqueueUpload(
@@ -110,34 +157,58 @@ class CloudUploadManager(
         deleteFileAfterUpload: Boolean = false,
         autoStartProcessing: Boolean = true
     ): CloudUploadTask {
-        val current = settingsDataStore.getSettings().cloudUploadQueue.toMutableList()
+        val taskId = UUID.randomUUID().toString()
         val safeFileName = CloudFileNameHelper.buildSafePdfFileName(documentTitle)
+        val sourceFile = File(filePath)
+        val (stagedPath, stagedDeleteAfter) = stageFileIfNeeded(
+            sourceFile = sourceFile,
+            taskId = taskId,
+            safeFileName = safeFileName,
+            deleteFileAfterUpload = deleteFileAfterUpload
+        )
+
         val task = CloudUploadTask(
-            id = UUID.randomUUID().toString(),
+            id = taskId,
             documentId = documentId,
             documentTitle = documentTitle,
-            filePath = filePath,
+            filePath = stagedPath,
             fileName = safeFileName,
             provider = provider,
             folderId = folder?.id.orEmpty(),
             folderName = folder?.name.orEmpty().ifBlank { provider.defaultFolderName },
-            deleteFileAfterUpload = deleteFileAfterUpload,
+            deleteFileAfterUpload = stagedDeleteAfter,
             attemptCount = 0,
             maxAttempts = 3,
             createdAtMs = clock(),
             lastError = "",
             status = CloudUploadTask.STATUS_PENDING
         )
-        // Thay thế tác vụ cũ đang chờ/lỗi của cùng cặp (documentId, provider) để tránh tải trùng
-        current.removeAll { it.documentId == documentId && it.provider == provider }
-        current.add(task)
-        persistQueue(current)
+
+        val replacedTasks = mutableListOf<CloudUploadTask>()
+        queueMutex.withLock {
+            val nextList = settingsDataStore.mutateCloudUploadQueue { current ->
+                val toRemove = current.filter { it.documentId == documentId && it.provider == provider }
+                replacedTasks += toRemove
+                val kept = current.filterNot { it.documentId == documentId && it.provider == provider }
+                kept + task
+            }
+            _queue.value = nextList
+        }
+
+        // Tự dọn file tạm của các task cũ bị thay thế để không rò rỉ dung lượng.
+        replacedTasks.forEach { oldTask ->
+            if (oldTask.deleteFileAfterUpload && oldTask.filePath != task.filePath) {
+                runCatching { File(oldTask.filePath).delete() }
+            }
+        }
 
         statusUpdater.update(
             documentId = documentId,
             syncStatus = CloudSyncStatus.UPLOADING,
             remotePath = "${provider.shortLabel}:${task.folderName}/$safeFileName"
         )
+
+        workScheduler.schedule(replaceExisting = false)
 
         if (!networkChecker.isOnline()) {
             _events.tryEmit(CloudUploadEvent.QueuedOffline(documentId, provider))
@@ -150,61 +221,95 @@ class CloudUploadManager(
     }
 
     suspend fun onNetworkAvailable() {
-        if (settingsDataStore.getSettings().cloudUploadQueue.any {
-                it.status == CloudUploadTask.STATUS_PENDING || it.status == CloudUploadTask.STATUS_FAILED
-            }
-        ) {
+        val hasPendingOrFailed = settingsDataStore.getSettings().cloudUploadQueue.any {
+            it.status == CloudUploadTask.STATUS_PENDING || it.status == CloudUploadTask.STATUS_FAILED
+        }
+        if (hasPendingOrFailed) {
             retryAllPendingAndFailed()
         }
     }
 
     suspend fun retryAllPendingAndFailed() {
-        val current = settingsDataStore.getSettings().cloudUploadQueue
-        if (current.isEmpty()) return
-        val reset = current.map { task ->
-            if (task.status == CloudUploadTask.STATUS_FAILED) {
-                task.copy(status = CloudUploadTask.STATUS_PENDING, attemptCount = 0, lastError = "")
-            } else {
-                task
+        val reset = queueMutex.withLock {
+            val next = settingsDataStore.mutateCloudUploadQueue { current ->
+                if (current.isEmpty()) return@mutateCloudUploadQueue current
+                current.map { task ->
+                    if (task.status == CloudUploadTask.STATUS_FAILED) {
+                        task.copy(status = CloudUploadTask.STATUS_PENDING, attemptCount = 0, lastError = "")
+                    } else {
+                        task
+                    }
+                }
             }
+            _queue.value = next
+            next
         }
-        persistQueue(reset)
+        if (reset.isEmpty()) return
+        workScheduler.schedule(replaceExisting = true)
         processQueue()
     }
 
     suspend fun retryDocument(documentId: String) {
-        val current = settingsDataStore.getSettings().cloudUploadQueue
-        val updated = current.map { task ->
-            if (task.documentId == documentId) {
-                task.copy(status = CloudUploadTask.STATUS_PENDING, attemptCount = 0, lastError = "")
-            } else {
-                task
+        val updated = queueMutex.withLock {
+            val next = settingsDataStore.mutateCloudUploadQueue { current ->
+                current.map { task ->
+                    if (task.documentId == documentId) {
+                        task.copy(status = CloudUploadTask.STATUS_PENDING, attemptCount = 0, lastError = "")
+                    } else {
+                        task
+                    }
+                }
             }
+            _queue.value = next
+            next
         }
-        persistQueue(updated)
         if (updated.any { it.documentId == documentId }) {
             statusUpdater.update(documentId, CloudSyncStatus.UPLOADING, "")
+            workScheduler.schedule(replaceExisting = true)
             processQueue()
         }
     }
 
     suspend fun clearFailedTasks() {
-        val current = settingsDataStore.getSettings().cloudUploadQueue
-        val remaining = current.filterNot { it.status == CloudUploadTask.STATUS_FAILED }
-        val removed = current.filter { it.status == CloudUploadTask.STATUS_FAILED }
+        val removed = mutableListOf<CloudUploadTask>()
+        queueMutex.withLock {
+            val remaining = settingsDataStore.mutateCloudUploadQueue { current ->
+                removed.clear()
+                removed.addAll(current.filter { it.status == CloudUploadTask.STATUS_FAILED })
+                current.filterNot { it.status == CloudUploadTask.STATUS_FAILED }
+            }
+            _queue.value = remaining
+        }
         removed.forEach { task ->
             if (task.deleteFileAfterUpload) {
                 runCatching { File(task.filePath).delete() }
             }
         }
-        persistQueue(remaining)
     }
 
-    suspend fun processQueue() = processMutex.withLock {
-        if (!networkChecker.isOnline()) return@withLock
+    suspend fun processQueue() {
+        processQueueWithSummary()
+    }
+
+    suspend fun processQueueWithSummary(): CloudQueueRunSummary = processMutex.withLock {
+        if (!networkChecker.isOnline()) {
+            val hasPending = settingsDataStore.getSettings().cloudUploadQueue.any {
+                it.status == CloudUploadTask.STATUS_PENDING
+            }
+            return@withLock CloudQueueRunSummary(
+                pendingRetryCount = if (hasPending) 1 else 0,
+                wentOffline = hasPending
+            )
+        }
+
+        var succeeded = 0
+        var failed = 0
+        var pendingRetry = 0
+        var wentOffline = false
+
         while (true) {
-            val currentList = settingsDataStore.getSettings().cloudUploadQueue
-            val nextTask = currentList.firstOrNull { it.status == CloudUploadTask.STATUS_PENDING }
+            val nextTask = settingsDataStore.getSettings().cloudUploadQueue
+                .firstOrNull { it.status == CloudUploadTask.STATUS_PENDING }
                 ?: break
 
             val sourceFile = File(nextTask.filePath)
@@ -215,6 +320,7 @@ class CloudUploadManager(
                     lastError = "Không tìm thấy tệp PDF nguồn để tải lên."
                 )
                 replaceTask(failedTask)
+                failed++
                 statusUpdater.update(
                     nextTask.documentId,
                     CloudSyncStatus.FAILED,
@@ -237,12 +343,18 @@ class CloudUploadManager(
                 "${nextTask.provider.shortLabel}:${nextTask.folderName}/${nextTask.fileName}"
             )
 
-            val uploadResult = uploader.upload(
-                provider = nextTask.provider,
-                pdfFile = sourceFile,
-                remoteFileName = nextTask.fileName,
-                targetFolder = nextTask.targetFolderOrNull()
-            )
+            val uploadResult = try {
+                uploader.upload(
+                    provider = nextTask.provider,
+                    pdfFile = sourceFile,
+                    remoteFileName = nextTask.fileName,
+                    targetFolder = nextTask.targetFolderOrNull()
+                )
+            } catch (ce: CancellationException) {
+                // Trả task về PENDING để lần chạy Worker kế tiếp không bị kẹt ở UPLOADING.
+                replaceTask(attempting.copy(status = CloudUploadTask.STATUS_PENDING))
+                throw ce
+            }
 
             if (uploadResult.isSuccess) {
                 val info = uploadResult.getOrThrow()
@@ -250,6 +362,7 @@ class CloudUploadManager(
                 if (nextTask.deleteFileAfterUpload) {
                     runCatching { sourceFile.delete() }
                 }
+                succeeded++
                 statusUpdater.update(
                     documentId = nextTask.documentId,
                     syncStatus = CloudSyncStatus.SYNCED,
@@ -267,11 +380,11 @@ class CloudUploadManager(
                     else -> false
                 }
                 if (isRetryable && attempting.attemptCount < attempting.maxAttempts && networkChecker.isOnline()) {
-                    val pendingRetry = attempting.copy(
+                    val pendingTask = attempting.copy(
                         status = CloudUploadTask.STATUS_PENDING,
                         lastError = errMsg
                     )
-                    replaceTask(pendingRetry)
+                    replaceTask(pendingTask)
                     val delayMs = retryDelayMsProvider(attempting.attemptCount)
                     if (delayMs > 0L) delay(delayMs)
                 } else {
@@ -292,32 +405,84 @@ class CloudUploadManager(
                         remotePath = "${nextTask.provider.shortLabel}:$errMsg"
                     )
                     if (failedStatus == CloudUploadTask.STATUS_FAILED) {
+                        failed++
                         _events.tryEmit(
                             CloudUploadEvent.Failed(nextTask.documentId, nextTask.provider, errMsg)
                         )
                     } else {
+                        pendingRetry++
+                        wentOffline = true
                         _events.tryEmit(CloudUploadEvent.QueuedOffline(nextTask.documentId, nextTask.provider))
                         break
                     }
                 }
             }
         }
+
+        if (pendingRetry > 0) {
+            workScheduler.schedule(replaceExisting = false)
+        }
+        CloudQueueRunSummary(
+            succeededCount = succeeded,
+            failedCount = failed,
+            pendingRetryCount = pendingRetry,
+            wentOffline = wentOffline
+        )
     }
 
     private suspend fun replaceTask(updated: CloudUploadTask) {
-        val list = settingsDataStore.getSettings().cloudUploadQueue.map {
-            if (it.id == updated.id) updated else it
+        queueMutex.withLock {
+            val next = settingsDataStore.mutateCloudUploadQueue { current ->
+                current.map { if (it.id == updated.id) updated else it }
+            }
+            _queue.value = next
         }
-        persistQueue(list)
     }
 
     private suspend fun removeTask(taskId: String) {
-        val list = settingsDataStore.getSettings().cloudUploadQueue.filterNot { it.id == taskId }
-        persistQueue(list)
+        queueMutex.withLock {
+            val next = settingsDataStore.mutateCloudUploadQueue { current ->
+                current.filterNot { it.id == taskId }
+            }
+            _queue.value = next
+        }
     }
 
-    private suspend fun persistQueue(list: List<CloudUploadTask>) {
-        _queue.value = list
-        settingsDataStore.setCloudUploadQueue(list)
+    private fun stageFileIfNeeded(
+        sourceFile: File,
+        taskId: String,
+        safeFileName: String,
+        deleteFileAfterUpload: Boolean
+    ): Pair<String, Boolean> {
+        val targetDir = pendingUploadsDir ?: return sourceFile.absolutePath to deleteFileAfterUpload
+        if (!deleteFileAfterUpload) return sourceFile.absolutePath to false
+        if (!sourceFile.exists() || !sourceFile.isFile) return sourceFile.absolutePath to true
+
+        return runCatching {
+            if (!targetDir.exists()) targetDir.mkdirs()
+            val srcCanonical = sourceFile.canonicalPath
+            val dirCanonical = targetDir.canonicalPath
+            if (srcCanonical.startsWith(dirCanonical + File.separator)) {
+                return@runCatching sourceFile.absolutePath to true
+            }
+            val destFile = File(targetDir, "${taskId}_$safeFileName")
+            val tempFile = File.createTempFile("${taskId}_", ".tmp", targetDir)
+            try {
+                sourceFile.inputStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        input.copyTo(output)
+                        output.flush()
+                        runCatching { output.fd.sync() }
+                    }
+                }
+                ImageFilterProcessor.replaceFileAtomically(tempFile, destFile)
+                runCatching { sourceFile.delete() }
+                destFile.absolutePath to true
+            } finally {
+                if (tempFile.exists()) tempFile.delete()
+            }
+        }.getOrElse {
+            sourceFile.absolutePath to deleteFileAfterUpload
+        }
     }
 }

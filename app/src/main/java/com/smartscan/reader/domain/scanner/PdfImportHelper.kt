@@ -92,18 +92,17 @@ class PdfImportHelper(
                                 val pageId = UUID.randomUUID().toString()
                                 val fileName = buildPageFileName(pageId)
                                 val originalFile = File(originalsDir, fileName)
-                                val displayFile = File(pagesDir, fileName)
                                 ImageFilterProcessor.writeBitmapAtomically(
                                     bitmap = bitmap,
                                     destinationFile = originalFile,
                                     jpegQuality = safeQuality
                                 )
-                                originalFile.copyTo(displayFile, overwrite = true)
 
+                                // Khử nhân đôi khi import bản gốc: trỏ imagePath & originalImagePath cùng 1 file duy nhất.
                                 renderedPages += RenderedPageData(
                                     pageId = pageId,
                                     pageIndex = index,
-                                    imagePath = displayFile.absolutePath,
+                                    imagePath = originalFile.absolutePath,
                                     originalImagePath = originalFile.absolutePath,
                                     width = targetW,
                                     height = targetH

@@ -23,6 +23,9 @@ import com.smartscan.reader.domain.ai.AiProviderConfig
 import com.smartscan.reader.domain.ai.AiServiceGateway
 import com.smartscan.reader.domain.ai.AiTaskRouting
 import com.smartscan.reader.domain.ai.ImportInspection
+import com.smartscan.reader.domain.ai.InvalidPasswordException
+import com.smartscan.reader.domain.ai.PasswordRequiredException
+import com.smartscan.reader.domain.backup.BackupInspection
 import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.cloud.CloudAccountConfig
@@ -102,6 +105,8 @@ data class SettingsUiState(
     val ttsState: TtsPlaybackState = TtsPlaybackState(),
     val isCreatingSample: Boolean = false,
     val backupStatus: BackupStatusMessage = BackupStatusMessage.Idle,
+    val pendingRestoreInspection: BackupInspection? = null,
+    val pendingRestorePasswordError: String? = null,
     val updateStatus: UpdateStatusMessage = UpdateStatusMessage.Idle,
     val availableUpdate: AppUpdateInfo? = null,
     val updateDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
@@ -144,6 +149,7 @@ class SettingsViewModel(
     private var downloadJob: Job? = null
     private var pendingAiExport: PendingAiExport? = null
     private var isPreparingAiExport: Boolean = false
+    private var pendingRestoreUri: Uri? = null
 
     init {
         viewModelScope.launch {
@@ -530,6 +536,40 @@ class SettingsViewModel(
         }
     }
 
+    fun syncDetectedAppIcon(detected: AppIconOption) {
+        if (_uiState.value.settings.appIconOption == detected) return
+        viewModelScope.launch {
+            settingsDataStore.setAppIconOption(detected)
+        }
+    }
+
+    fun changeAppIcon(
+        target: AppIconOption,
+        previous: AppIconOption,
+        applyAlias: () -> Result<Unit>
+    ) {
+        viewModelScope.launch {
+            // Lưu DataStore TRƯỚC khi đổi <activity-alias> để tránh lệch trạng thái nếu Android recreate/kill tiến trình.
+            settingsDataStore.setAppIconOption(target)
+            val result = applyAlias()
+            if (result.isSuccess) {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Đã đổi biểu tượng ứng dụng sang \"${target.displayName}\". Launcher có thể mất vài giây để cập nhật."
+                    )
+                }
+            } else {
+                settingsDataStore.setAppIconOption(previous)
+                _uiState.update {
+                    it.copy(
+                        statusMessage = result.exceptionOrNull()?.message
+                            ?: "Không thể đổi biểu tượng ứng dụng."
+                    )
+                }
+            }
+        }
+    }
+
     fun setAppIconOption(option: AppIconOption, appliedOk: Boolean, errorMessage: String? = null) {
         viewModelScope.launch {
             if (appliedOk) {
@@ -566,28 +606,44 @@ class SettingsViewModel(
         }
     }
 
-    fun exportBackup(outputStreamProvider: () -> OutputStream?, includeApiKey: Boolean) {
+    fun exportBackup(
+        outputStreamProvider: () -> OutputStream?,
+        includeApiKey: Boolean,
+        secretsPassword: String? = null,
+        includeLibrary: Boolean = false
+    ) {
         val manager = backupRestoreManager ?: return
         val current = _uiState.value.backupStatus
         if (current is BackupStatusMessage.Exporting || current is BackupStatusMessage.Restoring) return
         viewModelScope.launch {
             _uiState.update { it.copy(backupStatus = BackupStatusMessage.Exporting) }
             val result = withContext(Dispatchers.IO) {
-                runCatching {
+                try {
                     val stream = outputStreamProvider()
                         ?: error("Không thể mở file đích để ghi bản sao lưu.")
                     stream.use { output ->
-                        manager.exportToStream(output, includeApiKey = includeApiKey).getOrThrow()
+                        manager.exportToStream(
+                            outputStream = output,
+                            includeApiKey = includeApiKey,
+                            secretsPassword = secretsPassword?.takeIf { it.isNotEmpty() },
+                            includeLibrary = includeLibrary
+                        ).getOrThrow()
                     }
+                    .let { Result.success(it) }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Result.failure(err)
                 }
             }
             result.onSuccess { summary ->
-                val keyNote = if (summary.includesApiKey) {
-                    " (kèm API Key/OAuth Token)"
-                } else {
-                    " (không kèm API Key/Token)"
+                val keyNote = when {
+                    summary.includesApiKey && summary.secretsEncrypted -> " (kèm API Key/OAuth Token đã mã hóa AES-256-GCM)"
+                    summary.includesApiKey -> " (kèm API Key/OAuth Token)"
+                    else -> " (không kèm API Key/Token)"
                 }
                 val extras = buildList {
+                    if (summary.includesLibrary) add("${summary.documentCount} tài liệu (${summary.pageCount} trang)")
                     if (summary.aiProviderCount > 0) add("${summary.aiProviderCount} hãng AI")
                     if (summary.cloudDestinationCount > 0) add("${summary.cloudDestinationCount} cấu hình Cloud")
                 }.joinToString(", ")
@@ -611,37 +667,159 @@ class SettingsViewModel(
         }
     }
 
-    fun restoreBackup(inputStreamProvider: () -> InputStream?) {
+    fun inspectAndStartRestoreBackup(
+        uri: Uri,
+        inputStreamProvider: (Uri) -> InputStream?
+    ) {
         val manager = backupRestoreManager ?: return
         val current = _uiState.value.backupStatus
         if (current is BackupStatusMessage.Exporting || current is BackupStatusMessage.Restoring) return
         viewModelScope.launch {
-            _uiState.update { it.copy(backupStatus = BackupStatusMessage.Restoring) }
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val stream = inputStreamProvider()
+            _uiState.update {
+                it.copy(
+                    backupStatus = BackupStatusMessage.Restoring,
+                    pendingRestorePasswordError = null
+                )
+            }
+            val inspectionResult = withContext(Dispatchers.IO) {
+                try {
+                    val stream = inputStreamProvider(uri)
                         ?: error("Không thể mở file sao lưu đã chọn.")
                     stream.use { input ->
-                        manager.restoreFromStream(input, restoreSettings = true).getOrThrow()
+                        manager.inspectBackupStream(input)
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Result.failure(err)
                 }
             }
-            result.onSuccess { summary ->
-                refreshStorageStats()
-                val msg = summary.toDisplayMessage()
-                _uiState.update {
-                    it.copy(
-                        backupStatus = BackupStatusMessage.Success(msg),
-                        statusMessage = msg
+            inspectionResult.onSuccess { inspection ->
+                if (inspection.secretsEncrypted) {
+                    pendingRestoreUri = uri
+                    _uiState.update {
+                        it.copy(
+                            backupStatus = BackupStatusMessage.Idle,
+                            pendingRestoreInspection = inspection,
+                            pendingRestorePasswordError = null
+                        )
+                    }
+                } else {
+                    restoreBackup(
+                        inputStreamProvider = { inputStreamProvider(uri) },
+                        secretsPassword = null,
+                        restoreSecrets = true
                     )
                 }
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
                         backupStatus = BackupStatusMessage.Error(
-                            err.message ?: "Không thể khôi phục từ file sao lưu."
+                            err.message ?: "Không thể đọc thông tin file sao lưu."
                         )
                     )
+                }
+            }
+        }
+    }
+
+    fun confirmEncryptedRestore(
+        password: String?,
+        restoreSecrets: Boolean,
+        inputStreamProvider: (Uri) -> InputStream?
+    ) {
+        val uri = pendingRestoreUri ?: return
+        if (restoreSecrets && password.isNullOrEmpty()) {
+            _uiState.update {
+                it.copy(pendingRestorePasswordError = "Vui lòng nhập mật khẩu hoặc chọn bỏ qua API Key/Token.")
+            }
+            return
+        }
+        restoreBackup(
+            inputStreamProvider = { inputStreamProvider(uri) },
+            secretsPassword = password,
+            restoreSecrets = restoreSecrets,
+            keepPromptOnAuthError = restoreSecrets
+        )
+    }
+
+    fun cancelPendingEncryptedRestore() {
+        pendingRestoreUri = null
+        _uiState.update {
+            it.copy(
+                pendingRestoreInspection = null,
+                pendingRestorePasswordError = null
+            )
+        }
+    }
+
+    fun restoreBackup(
+        inputStreamProvider: () -> InputStream?,
+        secretsPassword: String? = null,
+        restoreSecrets: Boolean = true,
+        keepPromptOnAuthError: Boolean = false
+    ) {
+        val manager = backupRestoreManager ?: return
+        val current = _uiState.value.backupStatus
+        if (current is BackupStatusMessage.Exporting || current is BackupStatusMessage.Restoring) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    backupStatus = BackupStatusMessage.Restoring,
+                    pendingRestorePasswordError = null
+                )
+            }
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val stream = inputStreamProvider()
+                        ?: error("Không thể mở file sao lưu đã chọn.")
+                    stream.use { input ->
+                        manager.restoreFromStream(
+                            inputStream = input,
+                            restoreSettings = true,
+                            secretsPassword = secretsPassword,
+                            restoreSecrets = restoreSecrets
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Result.failure(err)
+                }
+            }
+            result.onSuccess { summary ->
+                pendingRestoreUri = null
+                refreshStorageStats()
+                val msg = summary.toDisplayMessage()
+                _uiState.update {
+                    it.copy(
+                        backupStatus = BackupStatusMessage.Success(msg),
+                        pendingRestoreInspection = null,
+                        pendingRestorePasswordError = null,
+                        statusMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                if (keepPromptOnAuthError &&
+                    (err is InvalidPasswordException || err is PasswordRequiredException)
+                ) {
+                    _uiState.update {
+                        it.copy(
+                            backupStatus = BackupStatusMessage.Idle,
+                            pendingRestorePasswordError = err.message ?: "Mật khẩu giải mã không đúng."
+                        )
+                    }
+                } else {
+                    pendingRestoreUri = null
+                    _uiState.update {
+                        it.copy(
+                            backupStatus = BackupStatusMessage.Error(
+                                err.message ?: "Không thể khôi phục từ file sao lưu."
+                            ),
+                            pendingRestoreInspection = null,
+                            pendingRestorePasswordError = null
+                        )
+                    }
                 }
             }
         }
@@ -1284,7 +1462,10 @@ class SettingsViewModel(
                 supportedAbis = Build.SUPPORTED_ABIS.toList(),
                 preferredEdition = BuildConfig.APP_EDITION
             )
-            settingsDataStore.setLastUpdateCheckMs(System.currentTimeMillis())
+            // Chỉ ghi nhận thời gian kiểm tra sau khi thành công.
+            if (result is UpdateCheckResult.UpdateAvailable || result is UpdateCheckResult.UpToDate) {
+                settingsDataStore.setLastUpdateCheckMs(System.currentTimeMillis())
+            }
             when (result) {
                 is UpdateCheckResult.UpdateAvailable -> {
                     _uiState.update {
@@ -1319,9 +1500,25 @@ class SettingsViewModel(
         val downloader = updateDownloader ?: return
         if (downloadJob?.isActive == true) return
         downloadJob = viewModelScope.launch {
-            downloader.downloadApk(info.asset, info.versionTag).collect { state ->
-                _uiState.update { it.copy(updateDownloadState = state) }
+            try {
+                downloader.downloadApk(info.asset, info.versionTag).collect { state ->
+                    _uiState.update { it.copy(updateDownloadState = state) }
+                }
+            } finally {
+                downloadJob = null
             }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        val job = downloadJob
+        downloadJob = null
+        job?.cancel()
+        _uiState.update {
+            it.copy(
+                updateDownloadState = UpdateDownloadState.Idle,
+                statusMessage = "Đã hủy tải bản cập nhật."
+            )
         }
     }
 

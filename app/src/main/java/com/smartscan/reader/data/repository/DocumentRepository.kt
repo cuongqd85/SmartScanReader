@@ -101,25 +101,39 @@ class DocumentRepository(
                     // Phân tích trên ảnh gốc để cảnh báo chính xác ảnh mờ quang học / thiếu sáng / nhỏ.
                     val quality = qualityAnalyzer.analyzeFile(originalFile)
 
-                    val displayFile = File(pagesDir, "${pageId}_v$now.jpg")
-                    val deskewAngle = if (autoDeskew) {
-                        imageProcessor.autoDeskewIfNeeded(originalFile, displayFile)
+                    // Khử nhân đôi file ảnh khi giữ bản gốc (ORIGINAL & không deskew):
+                    // trỏ imagePath và originalImagePath cùng về file ảnh duy nhất để giảm ~35–45% dung lượng đĩa.
+                    val displayFile: File
+                    val imageSize = if (!autoDeskew && initialFilter == PageFilter.ORIGINAL) {
+                        displayFile = originalFile
+                        imageProcessor.readImageSize(originalFile)
                     } else {
-                        0f
-                    }
-                    val imageSize = when {
-                        deskewAngle != 0f && initialFilter == PageFilter.ORIGINAL -> {
-                            imageProcessor.readImageSize(displayFile)
+                        val candidateDisplay = File(pagesDir, "${pageId}_v$now.jpg")
+                        val deskewAngle = if (autoDeskew) {
+                            imageProcessor.autoDeskewIfNeeded(originalFile, candidateDisplay)
+                        } else {
+                            0f
                         }
-                        deskewAngle != 0f -> {
-                            imageProcessor.renderFilteredPage(displayFile, displayFile, initialFilter)
-                        }
-                        initialFilter == PageFilter.ORIGINAL -> {
-                            originalFile.copyTo(displayFile, overwrite = true)
-                            imageProcessor.readImageSize(displayFile)
-                        }
-                        else -> {
-                            imageProcessor.renderFilteredPage(originalFile, displayFile, initialFilter)
+                        when {
+                            deskewAngle != 0f && initialFilter == PageFilter.ORIGINAL -> {
+                                displayFile = candidateDisplay
+                                imageProcessor.readImageSize(candidateDisplay)
+                            }
+                            deskewAngle != 0f -> {
+                                displayFile = candidateDisplay
+                                imageProcessor.renderFilteredPage(candidateDisplay, candidateDisplay, initialFilter)
+                            }
+                            initialFilter == PageFilter.ORIGINAL -> {
+                                if (candidateDisplay.exists() && candidateDisplay.absolutePath != originalFile.absolutePath) {
+                                    candidateDisplay.delete()
+                                }
+                                displayFile = originalFile
+                                imageProcessor.readImageSize(originalFile)
+                            }
+                            else -> {
+                                displayFile = candidateDisplay
+                                imageProcessor.renderFilteredPage(originalFile, candidateDisplay, initialFilter)
+                            }
                         }
                     }
                     onProgress(completedCount.incrementAndGet(), total)
@@ -264,25 +278,37 @@ class DocumentRepository(
                 ) { _, (idx, pageId, originalFile) ->
                     val quality = qualityAnalyzer.analyzeFile(originalFile)
 
-                    val displayFile = File(pagesDir, "${pageId}_v$now.jpg")
-                    val deskewAngle = if (autoDeskew) {
-                        imageProcessor.autoDeskewIfNeeded(originalFile, displayFile)
+                    val displayFile: File
+                    val size = if (!autoDeskew && initialFilter == PageFilter.ORIGINAL) {
+                        displayFile = originalFile
+                        imageProcessor.readImageSize(originalFile)
                     } else {
-                        0f
-                    }
-                    val size = when {
-                        deskewAngle != 0f && initialFilter == PageFilter.ORIGINAL -> {
-                            imageProcessor.readImageSize(displayFile)
+                        val candidateDisplay = File(pagesDir, "${pageId}_v$now.jpg")
+                        val deskewAngle = if (autoDeskew) {
+                            imageProcessor.autoDeskewIfNeeded(originalFile, candidateDisplay)
+                        } else {
+                            0f
                         }
-                        deskewAngle != 0f -> {
-                            imageProcessor.renderFilteredPage(displayFile, displayFile, initialFilter)
-                        }
-                        initialFilter == PageFilter.ORIGINAL -> {
-                            originalFile.copyTo(displayFile, overwrite = true)
-                            imageProcessor.readImageSize(displayFile)
-                        }
-                        else -> {
-                            imageProcessor.renderFilteredPage(originalFile, displayFile, initialFilter)
+                        when {
+                            deskewAngle != 0f && initialFilter == PageFilter.ORIGINAL -> {
+                                displayFile = candidateDisplay
+                                imageProcessor.readImageSize(candidateDisplay)
+                            }
+                            deskewAngle != 0f -> {
+                                displayFile = candidateDisplay
+                                imageProcessor.renderFilteredPage(candidateDisplay, candidateDisplay, initialFilter)
+                            }
+                            initialFilter == PageFilter.ORIGINAL -> {
+                                if (candidateDisplay.exists() && candidateDisplay.absolutePath != originalFile.absolutePath) {
+                                    candidateDisplay.delete()
+                                }
+                                displayFile = originalFile
+                                imageProcessor.readImageSize(originalFile)
+                            }
+                            else -> {
+                                displayFile = candidateDisplay
+                                imageProcessor.renderFilteredPage(originalFile, candidateDisplay, initialFilter)
+                            }
                         }
                     }
                     onProgress(completedCount.incrementAndGet(), totalNew)
@@ -316,7 +342,9 @@ class DocumentRepository(
             } catch (e: Throwable) {
                 newPages.forEach {
                     File(it.imagePath).delete()
-                    File(it.originalImagePath).delete()
+                    if (it.originalImagePath.isNotEmpty() && it.originalImagePath != it.imagePath) {
+                        File(it.originalImagePath).delete()
+                    }
                 }
                 throw e
             }
@@ -327,7 +355,8 @@ class DocumentRepository(
         pageId: String,
         filter: PageFilter,
         rebuildPdfNow: Boolean = true,
-        reanalyzeQuality: Boolean = false
+        reanalyzeQuality: Boolean = false,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
     ): Result<PageEntity> = withContext(ioDispatcher) {
         runCatching {
             val page = documentDao.getPageById(pageId) ?: error("Không tìm thấy trang tài liệu")
@@ -347,7 +376,7 @@ class DocumentRepository(
                 updatedPage
             }
             if (rebuildPdfNow) {
-                rebuildDocumentPdf(page.documentId).getOrThrow()
+                rebuildDocumentPdf(page.documentId, qualityPreset = qualityPreset).getOrThrow()
             }
             finalPage
         }
@@ -358,7 +387,8 @@ class DocumentRepository(
         pageId: String,
         newImageStreamProvider: () -> InputStream?,
         filterOverride: PageFilter? = null,
-        autoDeskew: Boolean = false
+        autoDeskew: Boolean = false,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
     ): Result<PageEntity> = withContext(ioDispatcher) {
         runCatching {
             val document = documentDao.getDocumentById(documentId)
@@ -374,7 +404,8 @@ class DocumentRepository(
             val stamp = clock()
             val newOriginalFile = File(originalsDir, "${pageId}_r$stamp.jpg")
             val targetFilter = filterOverride ?: PageFilter.fromName(existingPage.filterType)
-            val newDisplayFile = File(pagesDir, "${pageId}_${targetFilter.name.lowercase()}_$stamp.jpg")
+            val candidateDisplayFile = File(pagesDir, "${pageId}_${targetFilter.name.lowercase()}_$stamp.jpg")
+            var finalDisplayFile = newOriginalFile
 
             try {
                 newImageStreamProvider()?.use { input ->
@@ -388,29 +419,42 @@ class DocumentRepository(
                 val qualityScore = quality?.score ?: ImageQualityResult.UNANALYZED_SCORE
                 val qualityIssues = quality?.serializedIssues.orEmpty()
 
-                val deskewAngle = if (autoDeskew) {
-                    imageProcessor.autoDeskewIfNeeded(newOriginalFile, newDisplayFile)
+                val size = if (!autoDeskew && targetFilter == PageFilter.ORIGINAL) {
+                    finalDisplayFile = newOriginalFile
+                    imageProcessor.readImageSize(newOriginalFile)
                 } else {
-                    0f
-                }
-                val size = when {
-                    deskewAngle != 0f && targetFilter == PageFilter.ORIGINAL -> {
-                        imageProcessor.readImageSize(newDisplayFile)
+                    val deskewAngle = if (autoDeskew) {
+                        imageProcessor.autoDeskewIfNeeded(newOriginalFile, candidateDisplayFile)
+                    } else {
+                        0f
                     }
-                    deskewAngle != 0f -> {
-                        imageProcessor.renderFilteredPage(newDisplayFile, newDisplayFile, targetFilter)
-                    }
-                    targetFilter == PageFilter.ORIGINAL -> {
-                        newOriginalFile.copyTo(newDisplayFile, overwrite = true)
-                        imageProcessor.readImageSize(newDisplayFile)
-                    }
-                    else -> {
-                        imageProcessor.renderFilteredPage(newOriginalFile, newDisplayFile, targetFilter)
+                    when {
+                        deskewAngle != 0f && targetFilter == PageFilter.ORIGINAL -> {
+                            finalDisplayFile = candidateDisplayFile
+                            imageProcessor.readImageSize(candidateDisplayFile)
+                        }
+                        deskewAngle != 0f -> {
+                            finalDisplayFile = candidateDisplayFile
+                            imageProcessor.renderFilteredPage(candidateDisplayFile, candidateDisplayFile, targetFilter)
+                        }
+                        targetFilter == PageFilter.ORIGINAL -> {
+                            if (candidateDisplayFile.exists() &&
+                                candidateDisplayFile.absolutePath != newOriginalFile.absolutePath
+                            ) {
+                                candidateDisplayFile.delete()
+                            }
+                            finalDisplayFile = newOriginalFile
+                            imageProcessor.readImageSize(newOriginalFile)
+                        }
+                        else -> {
+                            finalDisplayFile = candidateDisplayFile
+                            imageProcessor.renderFilteredPage(newOriginalFile, candidateDisplayFile, targetFilter)
+                        }
                     }
                 }
 
                 val updatedPage = existingPage.copy(
-                    imagePath = newDisplayFile.absolutePath,
+                    imagePath = finalDisplayFile.absolutePath,
                     originalImagePath = newOriginalFile.absolutePath,
                     filterType = targetFilter.name,
                     rotationDegrees = 0,
@@ -428,7 +472,11 @@ class DocumentRepository(
                 val pdfFile = File(
                     document.pdfPath.ifEmpty { File(docDir, "document.pdf").absolutePath }
                 )
-                pdfBuilder.buildPdf(rebuiltPages.map { File(it.imagePath) }, pdfFile).getOrThrow()
+                pdfBuilder.buildPdf(
+                    imageFiles = rebuiltPages.map { File(it.imagePath) },
+                    outputFile = pdfFile,
+                    qualityPreset = qualityPreset
+                ).getOrThrow()
 
                 documentDao.replacePageImageAndQuality(
                     pageId = pageId,
@@ -452,7 +500,7 @@ class DocumentRepository(
                 )
 
                 val oldDisplayFile = File(existingPage.imagePath)
-                if (oldDisplayFile.absolutePath != newDisplayFile.absolutePath &&
+                if (oldDisplayFile.absolutePath != finalDisplayFile.absolutePath &&
                     oldDisplayFile.absolutePath != newOriginalFile.absolutePath
                 ) {
                     oldDisplayFile.delete()
@@ -460,14 +508,16 @@ class DocumentRepository(
                 if (existingPage.originalImagePath.isNotBlank()) {
                     val oldOriginalFile = File(existingPage.originalImagePath)
                     if (oldOriginalFile.absolutePath != newOriginalFile.absolutePath &&
-                        oldOriginalFile.absolutePath != newDisplayFile.absolutePath
+                        oldOriginalFile.absolutePath != finalDisplayFile.absolutePath
                     ) {
                         oldOriginalFile.delete()
                     }
                 }
                 updatedPage
             } catch (e: Throwable) {
-                newDisplayFile.delete()
+                if (candidateDisplayFile.absolutePath != newOriginalFile.absolutePath) {
+                    candidateDisplayFile.delete()
+                }
                 newOriginalFile.delete()
                 throw e
             }
@@ -477,6 +527,7 @@ class DocumentRepository(
     suspend fun applyFilterToAllPages(
         documentId: String,
         filter: PageFilter,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): Result<Unit> = withContext(ioDispatcher) {
         runCatching {
@@ -488,6 +539,7 @@ class DocumentRepository(
                 filter = filter,
                 reanalyzeQuality = false,
                 forceReapply = false,
+                qualityPreset = qualityPreset,
                 onProgress = onProgress
             )
             Unit
@@ -499,6 +551,7 @@ class DocumentRepository(
         pageIds: Set<String>,
         filter: PageFilter,
         reanalyzeQuality: Boolean = false,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): Result<Int> = withContext(ioDispatcher) {
         runCatching {
@@ -511,6 +564,7 @@ class DocumentRepository(
                 filter = filter,
                 reanalyzeQuality = reanalyzeQuality,
                 forceReapply = reanalyzeQuality,
+                qualityPreset = qualityPreset,
                 onProgress = onProgress
             )
         }
@@ -522,6 +576,7 @@ class DocumentRepository(
         filter: PageFilter,
         reanalyzeQuality: Boolean,
         forceReapply: Boolean,
+        qualityPreset: PdfQualityPreset,
         onProgress: (current: Int, total: Int) -> Unit
     ): Int {
         val total = targetPages.size
@@ -541,13 +596,12 @@ class DocumentRepository(
                 val originalPath = page.originalImagePath.ifEmpty { page.imagePath }
                 val originalFile = File(originalPath)
                 require(originalFile.exists()) { "Không tìm thấy ảnh gốc của trang ${page.pageIndex + 1}" }
-                val ext = if (filter == PageFilter.ORIGINAL && originalFile.extension.equals("png", true)) {
-                    "png"
+                val (newDisplayFile, size) = if (filter == PageFilter.ORIGINAL) {
+                    originalFile to imageProcessor.readImageSize(originalFile)
                 } else {
-                    "jpg"
+                    val out = File(pagesDir, "${page.id}_${filter.name.lowercase()}_$stamp.jpg")
+                    out to imageProcessor.renderFilteredPage(originalFile, out, filter)
                 }
-                val newDisplayFile = File(pagesDir, "${page.id}_${filter.name.lowercase()}_$stamp.$ext")
-                val size = imageProcessor.renderFilteredPage(originalFile, newDisplayFile, filter)
                 val quality = if (reanalyzeQuality) qualityAnalyzer.analyzeFile(newDisplayFile) else null
                 Triple(
                     page.copy(
@@ -592,7 +646,7 @@ class DocumentRepository(
             }
             updatedCount++
         }
-        rebuildDocumentPdf(documentId).getOrThrow()
+        rebuildDocumentPdf(documentId, qualityPreset = qualityPreset).getOrThrow()
         return updatedCount
     }
 
@@ -604,15 +658,14 @@ class DocumentRepository(
         val originalFile = File(originalPath)
         require(originalFile.exists()) { "Không tìm thấy ảnh gốc của trang ${page.pageIndex + 1}" }
 
-        val pagesDir = File(documentDirectory(page.documentId), "pages").apply { mkdirs() }
-        val ext = if (filter == PageFilter.ORIGINAL && originalFile.extension.equals("png", true)) {
-            "png"
-        } else {
-            "jpg"
-        }
         val stamp = clock()
-        val newDisplayFile = File(pagesDir, "${page.id}_${filter.name.lowercase()}_$stamp.$ext")
-        val size = imageProcessor.renderFilteredPage(originalFile, newDisplayFile, filter)
+        val (newDisplayFile, size) = if (filter == PageFilter.ORIGINAL) {
+            originalFile to imageProcessor.readImageSize(originalFile)
+        } else {
+            val pagesDir = File(documentDirectory(page.documentId), "pages").apply { mkdirs() }
+            val out = File(pagesDir, "${page.id}_${filter.name.lowercase()}_$stamp.jpg")
+            out to imageProcessor.renderFilteredPage(originalFile, out, filter)
+        }
 
         val oldDisplayFile = File(page.imagePath)
         documentDao.updatePageImageAndFilter(
@@ -653,7 +706,8 @@ class DocumentRepository(
     suspend fun rotatePage(
         pageId: String,
         clockwise: Boolean = true,
-        rebuildPdfNow: Boolean = true
+        rebuildPdfNow: Boolean = true,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
     ): Result<PageEntity> = withContext(ioDispatcher) {
         runCatching {
             val page = documentDao.getPageById(pageId) ?: error("Không tìm thấy trang tài liệu")
@@ -661,19 +715,18 @@ class DocumentRepository(
             val originalFile = File(originalPath)
             require(originalFile.exists()) { "Không tìm thấy ảnh gốc để xoay" }
 
-            // Xoay ảnh gốc trước, sau đó render lại đúng bộ lọc hiện tại để không giảm chất lượng.
-            imageProcessor.rotateImageFile(originalFile, originalFile, clockwise)
+            // Xoay ảnh gốc trước, sau đó render lại đúng bộ lọc hiện tại (hoặc dùng trực tiếp ảnh gốc nếu ORIGINAL).
+            val rotatedSize = imageProcessor.rotateImageFile(originalFile, originalFile, clockwise)
             val newRotation = ((page.rotationDegrees + if (clockwise) 90 else -90) % 360 + 360) % 360
             val currentFilter = PageFilter.fromName(page.filterType)
-            val pagesDir = File(documentDirectory(page.documentId), "pages").apply { mkdirs() }
-            val ext = if (currentFilter == PageFilter.ORIGINAL && originalFile.extension.equals("png", true)) {
-                "png"
-            } else {
-                "jpg"
-            }
             val stamp = clock()
-            val newDisplayFile = File(pagesDir, "${page.id}_r${newRotation}_$stamp.$ext")
-            val size = imageProcessor.renderFilteredPage(originalFile, newDisplayFile, currentFilter)
+            val (newDisplayFile, size) = if (currentFilter == PageFilter.ORIGINAL) {
+                originalFile to rotatedSize
+            } else {
+                val pagesDir = File(documentDirectory(page.documentId), "pages").apply { mkdirs() }
+                val out = File(pagesDir, "${page.id}_r${newRotation}_$stamp.jpg")
+                out to imageProcessor.renderFilteredPage(originalFile, out, currentFilter)
+            }
 
             val oldDisplayFile = File(page.imagePath)
             documentDao.updatePageImageAndFilter(
@@ -703,7 +756,7 @@ class DocumentRepository(
                 oldDisplayFile.delete()
             }
             if (rebuildPdfNow) {
-                rebuildDocumentPdf(page.documentId).getOrThrow()
+                rebuildDocumentPdf(page.documentId, qualityPreset = qualityPreset).getOrThrow()
             }
             page.copy(
                 imagePath = newDisplayFile.absolutePath,
@@ -715,7 +768,11 @@ class DocumentRepository(
         }
     }
 
-    suspend fun deletePage(documentId: String, pageId: String): Result<List<PageEntity>> =
+    suspend fun deletePage(
+        documentId: String,
+        pageId: String,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
+    ): Result<List<PageEntity>> =
         withContext(ioDispatcher) {
             runCatching {
                 val document = documentDao.getDocumentById(documentId)
@@ -730,7 +787,11 @@ class DocumentRepository(
                 val pdfFile = File(
                     document.pdfPath.ifEmpty { File(documentDirectory(documentId), "document.pdf").absolutePath }
                 )
-                pdfBuilder.buildPdf(remaining.map { File(it.imagePath) }, pdfFile).getOrThrow()
+                pdfBuilder.buildPdf(
+                    imageFiles = remaining.map { File(it.imagePath) },
+                    outputFile = pdfFile,
+                    qualityPreset = qualityPreset
+                ).getOrThrow()
 
                 val reindexed = documentDao.deletePageAndReindex(
                     documentId = documentId,
@@ -739,7 +800,7 @@ class DocumentRepository(
                     updatedAt = clock()
                 )
                 File(target.imagePath).delete()
-                if (target.originalImagePath.isNotEmpty()) {
+                if (target.originalImagePath.isNotEmpty() && target.originalImagePath != target.imagePath) {
                     File(target.originalImagePath).delete()
                 }
                 reindexed
@@ -748,7 +809,8 @@ class DocumentRepository(
 
     suspend fun reorderPages(
         documentId: String,
-        orderedPageIds: List<String>
+        orderedPageIds: List<String>,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
     ): Result<List<PageEntity>> = withContext(ioDispatcher) {
         runCatching {
             val document = documentDao.getDocumentById(documentId)
@@ -775,7 +837,11 @@ class DocumentRepository(
                 document.pdfPath.ifEmpty { File(documentDirectory(documentId), "document.pdf").absolutePath }
             )
             // Tái tạo PDF trước khi cập nhật Room để đảm bảo an toàn nếu ghi file thất bại.
-            pdfBuilder.buildPdf(reorderedPages.map { File(it.imagePath) }, pdfFile).getOrThrow()
+            pdfBuilder.buildPdf(
+                imageFiles = reorderedPages.map { File(it.imagePath) },
+                outputFile = pdfFile,
+                qualityPreset = qualityPreset
+            ).getOrThrow()
 
             documentDao.reorderPagesAndUpdateMeta(
                 documentId = documentId,
@@ -877,21 +943,33 @@ class DocumentRepository(
                     require(srcDisplayFile.exists() && srcDisplayFile.length() > 0L) {
                         "Không tìm thấy tệp ảnh của trang ${srcPage.pageIndex + 1}."
                     }
-                    val displayExt = srcDisplayFile.extension.lowercase().ifBlank { "jpg" }
-                    val dstDisplayFile = File(pagesDir, "${newPageId}_v$now.$displayExt")
-                    srcDisplayFile.copyTo(dstDisplayFile, overwrite = true)
-
                     val srcOriginalFile = srcPage.originalImagePath
                         .takeIf { it.isNotBlank() }
                         ?.let { File(it) }
                         ?.takeIf { it.exists() && it.length() > 0L }
-                    val dstOriginalPath = if (srcOriginalFile != null) {
+                    val isDeduplicatedOriginal = srcOriginalFile != null &&
+                        srcOriginalFile.absolutePath == srcDisplayFile.absolutePath
+
+                    val dstDisplayFile: File
+                    val dstOriginalPath: String
+                    if (isDeduplicatedOriginal) {
                         val origExt = srcOriginalFile.extension.lowercase().ifBlank { "jpg" }
                         val dstOriginalFile = File(originalsDir, "$newPageId.$origExt")
                         srcOriginalFile.copyTo(dstOriginalFile, overwrite = true)
-                        dstOriginalFile.absolutePath
+                        dstDisplayFile = dstOriginalFile
+                        dstOriginalPath = dstOriginalFile.absolutePath
                     } else {
-                        dstDisplayFile.absolutePath
+                        val displayExt = srcDisplayFile.extension.lowercase().ifBlank { "jpg" }
+                        dstDisplayFile = File(pagesDir, "${newPageId}_v$now.$displayExt")
+                        srcDisplayFile.copyTo(dstDisplayFile, overwrite = true)
+                        dstOriginalPath = if (srcOriginalFile != null) {
+                            val origExt = srcOriginalFile.extension.lowercase().ifBlank { "jpg" }
+                            val dstOriginalFile = File(originalsDir, "$newPageId.$origExt")
+                            srcOriginalFile.copyTo(dstOriginalFile, overwrite = true)
+                            dstOriginalFile.absolutePath
+                        } else {
+                            dstDisplayFile.absolutePath
+                        }
                     }
 
                     onProgress(completed.incrementAndGet(), total)

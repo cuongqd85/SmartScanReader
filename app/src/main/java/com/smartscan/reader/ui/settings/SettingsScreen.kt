@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -151,6 +152,9 @@ fun SettingsScreen(
     var aiVoiceModelDraft by remember { mutableStateOf(SettingsDataStore.DEFAULT_AI_VOICE_MODEL) }
     var aiVoiceEndpointDraft by remember { mutableStateOf("") }
     var includeApiKeyInBackup by remember { mutableStateOf(false) }
+    var backupSecretsPassword by remember { mutableStateOf("") }
+    var backupPasswordVisible by remember { mutableStateOf(false) }
+    var includeLibraryInBackup by remember { mutableStateOf(false) }
     var editingProvider by remember { mutableStateOf<AiProviderConfig?>(null) }
     var showAddProviderSheet by remember { mutableStateOf(false) }
     var keyGuideProviderType by remember { mutableStateOf<AiProviderType?>(null) }
@@ -211,7 +215,9 @@ fun SettingsScreen(
         if (uri != null) {
             viewModel.exportBackup(
                 outputStreamProvider = { context.contentResolver.openOutputStream(uri) },
-                includeApiKey = includeApiKeyInBackup
+                includeApiKey = includeApiKeyInBackup,
+                secretsPassword = backupSecretsPassword.takeIf { includeApiKeyInBackup && it.isNotEmpty() },
+                includeLibrary = includeLibraryInBackup
             )
         }
     }
@@ -220,8 +226,9 @@ fun SettingsScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            viewModel.restoreBackup(
-                inputStreamProvider = { context.contentResolver.openInputStream(uri) }
+            viewModel.inspectAndStartRestoreBackup(
+                uri = uri,
+                inputStreamProvider = { targetUri -> context.contentResolver.openInputStream(targetUri) }
             )
         }
     }
@@ -230,10 +237,12 @@ fun SettingsScreen(
         viewModel.refreshStorageStats()
         viewModel.refreshOfflineModelStatus()
         viewModel.refreshTtsStatus()
+        viewModel.syncDetectedAppIcon(AppIconManager.detectActiveIcon(context))
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshTtsStatus()
+        viewModel.syncDetectedAppIcon(AppIconManager.detectActiveIcon(context))
     }
 
     LaunchedEffect(
@@ -595,11 +604,11 @@ fun SettingsScreen(
                                 .clip(RoundedCornerShape(14.dp))
                                 .clickable {
                                     if (!isSelected) {
-                                        val res = AppIconManager.applyIcon(context, iconOption)
-                                        viewModel.setAppIconOption(
-                                            option = iconOption,
-                                            appliedOk = res.isSuccess,
-                                            errorMessage = res.exceptionOrNull()?.message
+                                        val previousIcon = state.settings.appIconOption
+                                        viewModel.changeAppIcon(
+                                            target = iconOption,
+                                            previous = previousIcon,
+                                            applyAlias = { AppIconManager.applyIcon(context, iconOption) }
                                         )
                                     }
                                 }
@@ -1570,14 +1579,43 @@ fun SettingsScreen(
                 }
             }
 
-            // 4b. Sao lưu & Khôi phục dữ liệu (.zip Schema v2)
+            // 4b. Sao lưu & Khôi phục dữ liệu (.zip Schema v3)
             SettingsCard(
                 icon = Icons.Rounded.Backup,
                 title = "Sao lưu & Khôi phục",
-                subtitle = "Schema v2 (tương thích ngược v1) • Gồm từ vựng, lịch ôn, cache dịch, App Icon, tự làm nét, quy tắc YYMMDD, danh sách AI Provider & thư mục đích Cloud/SAF"
+                subtitle = "Schema v3 (tương thích ngược v1 & v2) • Hỗ trợ mã hóa mật khẩu AES-256-GCM cho secrets & tùy chọn sao lưu đầy đủ Thư viện PDF/OCR"
             ) {
                 val backupBusy = state.backupStatus is BackupStatusMessage.Exporting ||
                     state.backupStatus is BackupStatusMessage.Restoring
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Sao lưu đầy đủ Thư viện (PDF, ảnh & OCR)",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = if (includeLibraryInBackup) {
+                                "Gồm toàn bộ tài liệu PDF, ảnh trang và kết quả OCR. File .zip có thể lớn."
+                            } else {
+                                "Sao lưu nhẹ: Cài đặt + Từ vựng + Cache dịch (tạo nhanh, rất gọn nhẹ)."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = includeLibraryInBackup,
+                        onCheckedChange = { includeLibraryInBackup = it },
+                        enabled = !backupBusy
+                    )
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1589,13 +1627,16 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Text(
-                            text = if (includeApiKeyInBackup) {
-                                "Cảnh báo bảo mật: file .zip sẽ chứa API Key của AI Providers và OAuth Token Cloud — tuyệt đối không chia sẻ công khai!"
-                            } else {
-                                "Mặc định tắt để bảo mật. Danh sách hãng AI & thư mục Cloud vẫn được sao lưu mà không lộ key/token."
+                            text = when {
+                                includeApiKeyInBackup && backupSecretsPassword.isNotEmpty() ->
+                                    "Khối secrets sẽ được mã hóa AES-256-GCM (PBKDF2WithHmacSHA256) bằng mật khẩu bên dưới."
+                                includeApiKeyInBackup ->
+                                    "Khuyến nghị đặt mật khẩu bên dưới để mã hóa AES-256-GCM; nếu để trống sẽ lưu dạng thường!"
+                                else ->
+                                    "Mặc định tắt để bảo mật. Danh sách hãng AI & thư mục Cloud vẫn được sao lưu mà không lộ key/token."
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (includeApiKeyInBackup) {
+                            color = if (includeApiKeyInBackup && backupSecretsPassword.isEmpty()) {
                                 MaterialTheme.colorScheme.error
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -1606,6 +1647,36 @@ fun SettingsScreen(
                         checked = includeApiKeyInBackup,
                         onCheckedChange = { includeApiKeyInBackup = it },
                         enabled = !backupBusy
+                    )
+                }
+
+                if (includeApiKeyInBackup) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = backupSecretsPassword,
+                        onValueChange = { backupSecretsPassword = it },
+                        label = { Text("Mật khẩu mã hóa secrets (khuyến nghị)") },
+                        placeholder = { Text("AES-256-GCM / PBKDF2") },
+                        singleLine = true,
+                        enabled = !backupBusy,
+                        visualTransformation = if (backupPasswordVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { backupPasswordVisible = !backupPasswordVisible }) {
+                                Icon(
+                                    imageVector = if (backupPasswordVisible) {
+                                        Icons.Rounded.VisibilityOff
+                                    } else {
+                                        Icons.Rounded.Visibility
+                                    },
+                                    contentDescription = if (backupPasswordVisible) "Ẩn mật khẩu" else "Hiện mật khẩu"
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
 
@@ -1623,7 +1694,9 @@ fun SettingsScreen(
                 ) {
                     Button(
                         onClick = {
-                            exportBackupLauncher.launch(BackupRestoreManager.buildBackupFileName())
+                            exportBackupLauncher.launch(
+                                BackupRestoreManager.buildBackupFileName(fullLibrary = includeLibraryInBackup)
+                            )
                         },
                         enabled = !backupBusy,
                         modifier = Modifier.weight(1f)
@@ -1847,8 +1920,96 @@ fun SettingsScreen(
             updateInfo = updateInfo,
             downloadState = state.updateDownloadState,
             onStartDownload = { viewModel.startUpdateDownload() },
+            onCancelDownload = { viewModel.cancelUpdateDownload() },
             onDismiss = { viewModel.dismissUpdateDialog() },
             onShowMessage = { viewModel.showStatusMessage(it) }
+        )
+    }
+
+    state.pendingRestoreInspection?.let { inspection ->
+        var restorePasswordDraft by remember(inspection) { mutableStateOf("") }
+        var showRestorePw by remember(inspection) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { viewModel.cancelPendingEncryptedRestore() },
+            title = { Text("Khôi phục bản sao lưu mã hóa") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = buildString {
+                            append("Schema v${inspection.schemaVersion}: ${inspection.vocabCount} từ vựng, ${inspection.translationCacheCount} cache dịch")
+                            if (inspection.includesLibrary) {
+                                append(", ${inspection.documentCount} tài liệu (${inspection.pageCount} trang)")
+                            }
+                            append(". Khối API Key/OAuth Token đã được mã hóa AES-256-GCM.")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = restorePasswordDraft,
+                        onValueChange = { restorePasswordDraft = it },
+                        label = { Text("Mật khẩu giải mã") },
+                        singleLine = true,
+                        visualTransformation = if (showRestorePw) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showRestorePw = !showRestorePw }) {
+                                Icon(
+                                    imageVector = if (showRestorePw) {
+                                        Icons.Rounded.VisibilityOff
+                                    } else {
+                                        Icons.Rounded.Visibility
+                                    },
+                                    contentDescription = if (showRestorePw) "Ẩn mật khẩu" else "Hiện mật khẩu"
+                                )
+                            }
+                        },
+                        isError = !state.pendingRestorePasswordError.isNullOrBlank(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    state.pendingRestorePasswordError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            viewModel.confirmEncryptedRestore(
+                                password = null,
+                                restoreSecrets = false,
+                                inputStreamProvider = { uri -> context.contentResolver.openInputStream(uri) }
+                            )
+                        }
+                    ) {
+                        Text("Bỏ qua Key")
+                    }
+                    TextButton(onClick = { viewModel.cancelPendingEncryptedRestore() }) {
+                        Text("Hủy")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.confirmEncryptedRestore(
+                            password = restorePasswordDraft,
+                            restoreSecrets = true,
+                            inputStreamProvider = { uri -> context.contentResolver.openInputStream(uri) }
+                        )
+                    }
+                ) {
+                    Text("Giải mã & Khôi phục")
+                }
+            }
         )
     }
 

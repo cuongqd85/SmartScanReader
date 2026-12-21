@@ -90,7 +90,11 @@ class SafStorageConnector(
             val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
             val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
             val existingNames = listChildDisplayNames(treeUri, treeDocId)
-            val safeDesired = CloudFileNameHelper.buildSafePdfFileName(desiredFileName)
+            val safeDesired = if (mimeType.equals("application/pdf", ignoreCase = true)) {
+                CloudFileNameHelper.buildSafePdfFileName(desiredFileName)
+            } else {
+                CloudFileNameHelper.buildSafeFileName(desiredFileName)
+            }
             val uniqueName = CloudFileNameHelper.resolveUniqueFileName(safeDesired, existingNames)
 
             val createdUri = DocumentsContract.createDocument(resolver, parentDocUri, mimeType, uniqueName)
@@ -125,12 +129,33 @@ class SafStorageConnector(
             require(sourceFile.exists() && sourceFile.length() > 0L) {
                 "Không tìm thấy tệp nguồn để lưu."
             }
-            context.contentResolver.openOutputStream(targetUri, "w")?.use { output ->
-                sourceFile.inputStream().use { input ->
-                    input.copyTo(output)
+            val resolver = context.contentResolver
+            val wroteWithRwt = try {
+                resolver.openOutputStream(targetUri, "rwt")?.use { output ->
+                    sourceFile.inputStream().use { input ->
+                        input.copyTo(output)
+                    }
+                    output.flush()
+                    true
+                } ?: false
+            } catch (_: IllegalArgumentException) {
+                false
+            } catch (_: UnsupportedOperationException) {
+                false
+            }
+            if (!wroteWithRwt) {
+                val pfd = resolver.openFileDescriptor(targetUri, "w")
+                    ?: error("Không thể ghi dữ liệu vào tệp đã chọn.")
+                pfd.use { descriptor ->
+                    java.io.FileOutputStream(descriptor.fileDescriptor).use { output ->
+                        runCatching { output.channel.truncate(0L) }
+                        sourceFile.inputStream().use { input ->
+                            input.copyTo(output)
+                        }
+                        output.flush()
+                    }
                 }
-                output.flush()
-            } ?: error("Không thể ghi dữ liệu vào tệp đã chọn.")
+            }
             sourceFile.length()
         }
     }

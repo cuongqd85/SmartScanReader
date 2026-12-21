@@ -520,7 +520,10 @@ class DocumentDetailViewModel(
         if (busyMessage.value != null || ocrProgress.value != null) return
         val doc = uiState.value.document ?: return
 
-        if (format == ExportFormat.ORIGINAL_PDF && qualityPreset == PdfQualityPreset.HIGH) {
+        if (format == ExportFormat.ORIGINAL_PDF &&
+            qualityPreset == PdfQualityPreset.HIGH &&
+            uiState.value.pages.isEmpty()
+        ) {
             _events.trySend(
                 DocumentDetailEvent.ShareExportedFile(
                     filePath = doc.pdfPath,
@@ -1179,11 +1182,13 @@ class DocumentDetailViewModel(
         if (!reanalyzeQuality && page.filterType == filter.name) return
         viewModelScope.launch {
             busyMessage.value = "Đang áp dụng bộ lọc ${filter.shortLabel}..."
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
             repository.applyPageFilter(
                 pageId = page.id,
                 filter = filter,
                 rebuildPdfNow = true,
-                reanalyzeQuality = reanalyzeQuality
+                reanalyzeQuality = reanalyzeQuality,
+                qualityPreset = preset
             ).onSuccess { updated ->
                 if (reanalyzeQuality && updated.qualityScore >= 0) {
                     _events.send(
@@ -1272,11 +1277,13 @@ class DocumentDetailViewModel(
         if (targets.isEmpty() || busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang tự làm nét ${targets.size} trang..."
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
             val res = repository.applyFilterToPages(
                 documentId = documentId,
                 pageIds = targets.map { it.id }.toSet(),
                 filter = PageFilter.SHARP_TEXT,
                 reanalyzeQuality = true,
+                qualityPreset = preset,
                 onProgress = { cur, total ->
                     busyMessage.value = "Đang làm nét trang $cur/$total..."
                 }
@@ -1312,7 +1319,8 @@ class DocumentDetailViewModel(
                 pageId = page.id,
                 newImageStreamProvider = { contentResolver.openInputStream(newUri) },
                 filterOverride = targetFilter,
-                autoDeskew = settings.autoEnhanceTextOnImport
+                autoDeskew = settings.autoEnhanceTextOnImport,
+                qualityPreset = settings.pdfQualityPreset
             ).onSuccess { updated ->
                 ocrRepository.clearPageOcr(page.id)
                 val autoOcrEnabled = settings.autoOcrAfterImport
@@ -1343,7 +1351,8 @@ class DocumentDetailViewModel(
         if (busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang áp dụng ${filter.shortLabel} cho các trang..."
-            repository.applyFilterToAllPages(documentId, filter) { current, total ->
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            repository.applyFilterToAllPages(documentId, filter, qualityPreset = preset) { current, total ->
                 busyMessage.value = "Đang xử lý trang $current/$total..."
             }.onSuccess {
                 _events.send(
@@ -1360,7 +1369,13 @@ class DocumentDetailViewModel(
         if (busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang xoay trang ${page.pageIndex + 1}..."
-            repository.rotatePage(page.id, clockwise = clockwise, rebuildPdfNow = true)
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            repository.rotatePage(
+                pageId = page.id,
+                clockwise = clockwise,
+                rebuildPdfNow = true,
+                qualityPreset = preset
+            )
                 .onSuccess {
                     // Xóa OCR cũ để tránh tọa độ bounding box & Overlay bị lệch sau khi xoay 90°.
                     val hadOcr = page.ocrStatus == OcrStatus.DONE ||
@@ -1397,7 +1412,8 @@ class DocumentDetailViewModel(
         if (busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang xóa trang..."
-            repository.deletePage(documentId, page.id)
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            repository.deletePage(documentId, page.id, qualityPreset = preset)
                 .onSuccess {
                     _events.send(DocumentDetailEvent.ShowMessage("Đã xóa trang và cập nhật PDF"))
                 }
@@ -1414,7 +1430,8 @@ class DocumentDetailViewModel(
         if (busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang sắp xếp trang và cập nhật PDF..."
-            repository.reorderPages(documentId, orderedPageIds)
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            repository.reorderPages(documentId, orderedPageIds, qualityPreset = preset)
                 .onSuccess {
                     _events.send(DocumentDetailEvent.ShowMessage("Đã sắp xếp lại thứ tự trang và cập nhật PDF"))
                 }
@@ -1474,7 +1491,8 @@ class DocumentDetailViewModel(
         if (busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang tái tạo file PDF..."
-            repository.rebuildDocumentPdf(documentId)
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            repository.rebuildDocumentPdf(documentId, qualityPreset = preset)
                 .onSuccess { _events.send(DocumentDetailEvent.ShowMessage("Đã tái tạo file PDF thành công")) }
                 .onFailure { err ->
                     _events.send(DocumentDetailEvent.ShowMessage("Lỗi tạo PDF: ${err.message ?: "Không rõ"}"))

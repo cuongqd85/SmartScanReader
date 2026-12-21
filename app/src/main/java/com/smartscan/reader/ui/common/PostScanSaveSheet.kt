@@ -89,7 +89,8 @@ data class PostScanSaveRequest(
     val outputFormat: PostScanOutputFormat,
     val qualityPreset: PdfQualityPreset,
     val destination: PostScanDestination,
-    val autoTitled: Boolean
+    val autoTitled: Boolean,
+    val initialQualityPreset: PdfQualityPreset = qualityPreset
 )
 
 /**
@@ -416,7 +417,8 @@ fun PostScanSaveSheet(
                                 outputFormat = outputFormat,
                                 qualityPreset = qualityPreset,
                                 destination = destination,
-                                autoTitled = draft.autoTitled
+                                autoTitled = draft.autoTitled,
+                                initialQualityPreset = draft.initialQualityPreset
                             )
                         )
                     },

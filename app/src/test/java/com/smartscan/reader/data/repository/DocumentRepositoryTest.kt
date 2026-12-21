@@ -45,6 +45,9 @@ class DocumentRepositoryTest {
         override fun observeAllDocuments(): Flow<List<DocumentEntity>> =
             documentsFlow.map { list -> list.sortedByDescending { it.updatedAt } }
 
+        override suspend fun getAllDocuments(): List<DocumentEntity> =
+            documentsFlow.value.sortedByDescending { it.updatedAt }
+
         override fun observeDocument(documentId: String): Flow<DocumentEntity?> =
             documentsFlow.map { list -> list.firstOrNull { it.id == documentId } }
 
@@ -350,23 +353,34 @@ class DocumentRepositoryTest {
         ).getOrThrow()
         val page = repo.getPages(doc.id).first()
         val initialDisplayPath = page.imagePath
+        assertEquals("ORIGINAL scan must deduplicate imagePath and originalImagePath", page.originalImagePath, initialDisplayPath)
 
         val filtered = repo.applyPageFilter(page.id, PageFilter.MAGIC_COLOR).getOrThrow()
         assertEquals(PageFilter.MAGIC_COLOR.name, filtered.filterType)
         assertEquals(PageFilter.MAGIC_COLOR, imgProc.lastFilter)
         assertNotEquals(initialDisplayPath, filtered.imagePath)
-        assertFalse("Old active display image should be cleaned up", File(initialDisplayPath).exists())
+        assertTrue("Original image file must NOT be deleted when applying a filter", File(initialDisplayPath).exists())
         assertTrue(File(filtered.imagePath).exists())
         assertEquals("raw-page", File(filtered.originalImagePath).readText())
         assertEquals("MAGIC_COLOR:raw-page", File(filtered.imagePath).readText())
         assertEquals(filtered.imagePath, repo.getDocumentById(doc.id)?.coverImagePath)
 
+        val bw = repo.applyPageFilter(page.id, PageFilter.BW_DOCUMENT).getOrThrow()
+        assertFalse("Previous non-original display file should be cleaned up", File(filtered.imagePath).exists())
+        assertTrue("Original image must remain intact across filter changes", File(bw.originalImagePath).exists())
+
         val rotated = repo.rotatePage(page.id, clockwise = true).getOrThrow()
         assertEquals(90, rotated.rotationDegrees)
         assertEquals(1, imgProc.rotateCalls)
         assertEquals("raw-page:ROT90CW", File(rotated.originalImagePath).readText())
-        assertEquals("MAGIC_COLOR:raw-page:ROT90CW", File(rotated.imagePath).readText())
-        assertEquals(3, pdfBuilds[0]) // initial + filter + rotate
+        assertEquals("BW_DOCUMENT:raw-page:ROT90CW", File(rotated.imagePath).readText())
+        assertEquals(4, pdfBuilds[0]) // initial + magic + bw + rotate
+
+        // Switching back to ORIGINAL points directly back to originalFile and deletes BW display file
+        val backToOriginal = repo.applyPageFilter(page.id, PageFilter.ORIGINAL).getOrThrow()
+        assertEquals(backToOriginal.originalImagePath, backToOriginal.imagePath)
+        assertFalse(File(rotated.imagePath).exists())
+        assertTrue(File(backToOriginal.originalImagePath).exists())
     }
 
     @Test
@@ -750,5 +764,38 @@ class DocumentRepositoryTest {
 
         assertEquals(items.mapIndexed { idx, v -> "$idx:$v" }, result)
         assertTrue("Max concurrent workers must not exceed 2, was ${maxActive.get()}", maxActive.get() <= 2)
+    }
+
+    @Test
+    fun saveScannedDocumentOriginalDeduplicatesDiskUsageByHalf() = runTest {
+        val dao = FakeDocumentDao()
+        val repo = createRepo(dao = dao)
+        val largePayload = ByteArray(1024) { (it % 127).toByte() }
+
+        val doc = repo.saveScannedDocument(
+            title = "Dedup Disk Test",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream(largePayload) },
+                { ByteArrayInputStream(largePayload) },
+                { ByteArrayInputStream(largePayload) }
+            ),
+            initialFilter = PageFilter.ORIGINAL,
+            autoDeskew = false
+        ).getOrThrow()
+
+        val pages = repo.getPages(doc.id)
+        assertEquals(3, pages.size)
+        pages.forEach { p ->
+            assertEquals(p.originalImagePath, p.imagePath)
+        }
+        val docDir = repo.documentDirectory(doc.id)
+        val imageFiles = docDir.walkTopDown().filter { it.isFile && it.extension == "jpg" }.toList()
+        assertEquals("Must only store 1 image file per ORIGINAL page", 3, imageFiles.size)
+        assertEquals(3L * largePayload.size, imageFiles.sumOf { it.length() })
+
+        // Verify deletePage removes the single shared file without error
+        repo.deletePage(doc.id, pages.first().id).getOrThrow()
+        assertFalse(File(pages.first().originalImagePath).exists())
+        assertEquals(2, docDir.walkTopDown().filter { it.isFile && it.extension == "jpg" }.count())
     }
 }

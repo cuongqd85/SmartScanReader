@@ -1,6 +1,8 @@
 package com.smartscan.reader.domain.backup
 
+import androidx.room.withTransaction
 import com.smartscan.reader.BuildConfig
+import com.smartscan.reader.data.local.AppDatabase
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.ReaderTheme
@@ -8,11 +10,17 @@ import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.ThemeMode
 import com.smartscan.reader.data.local.dao.TranslationDao
 import com.smartscan.reader.data.local.dao.VocabDao
+import com.smartscan.reader.data.local.entity.DocumentEntity
+import com.smartscan.reader.data.local.entity.PageEntity
+import com.smartscan.reader.data.local.entity.ParagraphEntity
+import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.data.local.entity.TranslationCacheEntity
 import com.smartscan.reader.data.local.entity.VocabEntity
 import com.smartscan.reader.domain.ai.AiProviderConfig
 import com.smartscan.reader.domain.ai.AiProviderType
 import com.smartscan.reader.domain.ai.AiTaskRouting
+import com.smartscan.reader.domain.ai.InvalidPasswordException
+import com.smartscan.reader.domain.ai.PasswordRequiredException
 import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.cloud.CloudAccountConfig
 import com.smartscan.reader.domain.cloud.CloudProviderType
@@ -20,20 +28,32 @@ import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.VoiceProviderMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
+import java.util.Base64
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 @Serializable
 data class BackupManifest(
@@ -44,10 +64,14 @@ data class BackupManifest(
     val exportedAt: Long = 0L,
     val includesApiKey: Boolean = false,
     val includesSecrets: Boolean = false,
+    val secretsEncrypted: Boolean = false,
     val includesAiProviders: Boolean = false,
     val includesCloudDestinations: Boolean = false,
+    val includesLibrary: Boolean = false,
     val vocabCount: Int = 0,
-    val translationCacheCount: Int = 0
+    val translationCacheCount: Int = 0,
+    val documentCount: Int = 0,
+    val pageCount: Int = 0
 )
 
 @Serializable
@@ -85,7 +109,7 @@ data class AiProviderBackupItem(
     val enabled: Boolean = true,
     val priority: Int = 0,
     val customHeaders: Map<String, String> = emptyMap(),
-    /** Mặc định null — chỉ xuất API Key dạng plaintext khi người dùng bật tùy chọn rõ ràng. */
+    /** Mặc định null — chỉ xuất API Key dạng plaintext khi không đặt mật khẩu mã hóa. */
     val apiKey: String? = null
 )
 
@@ -106,7 +130,7 @@ data class CloudDestinationBackupItem(
     val defaultFolderId: String = "",
     val defaultFolderName: String = "",
     val enabled: Boolean = false,
-    /** Mặc định null — chỉ xuất OAuth Token khi người dùng bật tùy chọn rõ ràng. */
+    /** Mặc định null — chỉ xuất OAuth Token dạng plaintext khi không đặt mật khẩu mã hóa. */
     val accessToken: String? = null,
     val refreshToken: String? = null,
     val tokenExpiresAtMs: Long = 0L
@@ -147,6 +171,159 @@ data class SettingsBackup(
     val englishStudyAddonEnabled: Boolean? = null
 )
 
+@Serializable
+data class CloudTokenSecretPair(
+    val accessToken: String? = null,
+    val refreshToken: String? = null,
+    val tokenExpiresAtMs: Long = 0L,
+    val enabled: Boolean = false
+)
+
+@Serializable
+data class SecretsBackupPayload(
+    val geminiApiKey: String? = null,
+    val aiProviderApiKeys: Map<String, String> = emptyMap(),
+    val cloudTokens: Map<String, CloudTokenSecretPair> = emptyMap()
+)
+
+@Serializable
+data class EncryptedSecretsEnvelope(
+    val version: Int = 1,
+    val kdf: String = BackupRestoreManager.KDF_ALGORITHM,
+    val iterations: Int = BackupRestoreManager.PBKDF2_ITERATIONS,
+    val cipher: String = BackupRestoreManager.CIPHER_ALGORITHM,
+    val saltBase64: String,
+    val ivBase64: String,
+    val ciphertextBase64: String
+)
+
+@Serializable
+data class DocumentBackupItem(
+    val id: String,
+    val title: String,
+    val pdfEntryName: String = "",
+    val coverImageEntryName: String = "",
+    val pageCount: Int = 0,
+    val sourceType: String = "SCAN",
+    val folderName: String = "",
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val docCategory: String = "",
+    val aiSummary: String = "",
+    val cloudSyncStatus: String = "LOCAL_ONLY",
+    val cloudRemotePath: String = ""
+)
+
+@Serializable
+data class PageBackupItem(
+    val id: String,
+    val documentId: String,
+    val pageIndex: Int,
+    val imageEntryName: String = "",
+    val originalImageEntryName: String = "",
+    val ocrStatus: String = "NONE",
+    val ocrSource: String = "NONE",
+    val imageWidth: Int = 0,
+    val imageHeight: Int = 0,
+    val filterType: String = "ORIGINAL",
+    val rotationDegrees: Int = 0,
+    val qualityScore: Int = -1,
+    val qualityIssues: String = ""
+)
+
+@Serializable
+data class ParagraphBackupItem(
+    val id: String,
+    val pageId: String,
+    val orderIndex: Int,
+    val text: String,
+    val translatedText: String? = null,
+    val bboxLeft: Float = 0f,
+    val bboxTop: Float = 0f,
+    val bboxRight: Float = 0f,
+    val bboxBottom: Float = 0f
+)
+
+@Serializable
+data class SentenceBackupItem(
+    val id: String,
+    val paragraphId: String,
+    val orderIndex: Int,
+    val text: String,
+    val translatedText: String? = null,
+    val explanationJson: String? = null
+)
+
+@Serializable
+data class LibraryBackupBundle(
+    val documents: List<DocumentBackupItem> = emptyList(),
+    val pages: List<PageBackupItem> = emptyList(),
+    val paragraphs: List<ParagraphBackupItem> = emptyList(),
+    val sentences: List<SentenceBackupItem> = emptyList()
+)
+
+interface LibraryBackupPort {
+    val documentsRootDir: File
+    suspend fun getAllDocuments(): List<DocumentEntity>
+    suspend fun getPagesForDocument(documentId: String): List<PageEntity>
+    suspend fun getParagraphsForPage(pageId: String): List<ParagraphEntity>
+    suspend fun getSentencesForPage(pageId: String): List<SentenceEntity>
+    suspend fun documentExists(documentId: String): Boolean
+    suspend fun insertRestoredDocument(
+        document: DocumentEntity,
+        pages: List<PageEntity>,
+        paragraphs: List<ParagraphEntity>,
+        sentences: List<SentenceEntity>
+    )
+}
+
+class RoomLibraryBackupPort(
+    private val database: AppDatabase,
+    override val documentsRootDir: File
+) : LibraryBackupPort {
+    override suspend fun getAllDocuments(): List<DocumentEntity> =
+        database.documentDao().getAllDocuments()
+
+    override suspend fun getPagesForDocument(documentId: String): List<PageEntity> =
+        database.documentDao().getPagesByDocument(documentId)
+
+    override suspend fun getParagraphsForPage(pageId: String): List<ParagraphEntity> =
+        database.ocrDao().getParagraphsForPage(pageId)
+
+    override suspend fun getSentencesForPage(pageId: String): List<SentenceEntity> =
+        database.ocrDao().getSentencesForPage(pageId)
+
+    override suspend fun documentExists(documentId: String): Boolean =
+        database.documentDao().getDocumentById(documentId) != null
+
+    override suspend fun insertRestoredDocument(
+        document: DocumentEntity,
+        pages: List<PageEntity>,
+        paragraphs: List<ParagraphEntity>,
+        sentences: List<SentenceEntity>
+    ) {
+        database.withTransaction {
+            database.documentDao().upsertDocument(document)
+            if (pages.isNotEmpty()) database.documentDao().upsertPages(pages)
+            if (paragraphs.isNotEmpty()) database.ocrDao().upsertParagraphs(paragraphs)
+            if (sentences.isNotEmpty()) database.ocrDao().upsertSentences(sentences)
+        }
+    }
+}
+
+data class BackupInspection(
+    val schemaVersion: Int,
+    val author: String,
+    val includesSecrets: Boolean,
+    val secretsEncrypted: Boolean,
+    val includesLibrary: Boolean,
+    val vocabCount: Int,
+    val translationCacheCount: Int,
+    val documentCount: Int,
+    val pageCount: Int,
+    val exportedAt: Long
+)
+
 data class BackupSummary(
     val schemaVersion: Int,
     val vocabCount: Int,
@@ -154,6 +331,10 @@ data class BackupSummary(
     val aiProviderCount: Int,
     val cloudDestinationCount: Int,
     val includesApiKey: Boolean,
+    val secretsEncrypted: Boolean = false,
+    val includesLibrary: Boolean = false,
+    val documentCount: Int = 0,
+    val pageCount: Int = 0,
     val exportedAt: Long,
     val author: String = BackupRestoreManager.DEFAULT_AUTHOR
 )
@@ -166,11 +347,22 @@ data class RestoreSummary(
     val translationCacheSkipped: Int,
     val settingsRestored: Boolean,
     val apiKeyRestored: Boolean,
+    val documentsAdded: Int = 0,
+    val documentsSkipped: Int = 0,
+    val pagesAdded: Int = 0,
+    val warnings: List<String> = emptyList(),
     val exportedAt: Long,
     val author: String = ""
 ) {
     fun toDisplayMessage(): String {
         val parts = mutableListOf<String>()
+        if (documentsAdded > 0 || documentsSkipped > 0) {
+            parts += if (documentsSkipped > 0) {
+                "$documentsAdded tài liệu mới ($pagesAdded trang, giữ nguyên $documentsSkipped tài liệu hiện có)"
+            } else {
+                "$documentsAdded tài liệu mới ($pagesAdded trang)"
+            }
+        }
         if (vocabSkipped > 0) {
             parts += "$vocabAdded từ vựng mới (giữ nguyên $vocabSkipped từ hiện có)"
         } else {
@@ -188,7 +380,8 @@ data class RestoreSummary(
                 "cài đặt v$sourceSchemaVersion"
             }
         }
-        return "Đã khôi phục: ${parts.joinToString(", ")}."
+        val base = "Đã khôi phục: ${parts.joinToString(", ")}."
+        return if (warnings.isEmpty()) base else "$base Lưu ý: ${warnings.joinToString(" ")}"
     }
 }
 
@@ -202,29 +395,223 @@ class BackupRestoreManager(
     private val appVersionName: String = BuildConfig.VERSION_NAME,
     private val appVersionCode: Int = BuildConfig.VERSION_CODE,
     private val clock: () -> Long = System::currentTimeMillis,
-    private val json: Json = defaultJson()
+    private val json: Json = defaultJson(),
+    private val libraryBackupPort: LibraryBackupPort? = null,
+    private val settingsWarningsApplier: (suspend (SettingsBackup, Boolean) -> Pair<Boolean, List<String>>)? = null
 ) {
+    suspend fun inspectBackupStream(inputStream: InputStream): Result<BackupInspection> = withContext(Dispatchers.IO) {
+        try {
+            var manifestRaw: String? = null
+            var hasEncryptedSecretsEntry = false
+            var sawAnyEntry = false
+            ZipInputStream(inputStream.buffered()).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    sawAnyEntry = true
+                    if (!entry.isDirectory) {
+                        when (entry.name) {
+                            ENTRY_MANIFEST -> manifestRaw = readBoundedUtf8(zis, MAX_ENTRY_BYTES, ENTRY_MANIFEST)
+                            ENTRY_SECRETS_ENCRYPTED -> hasEncryptedSecretsEntry = true
+                        }
+                    }
+                    zis.closeEntry()
+                }
+            }
+            if (!sawAnyEntry) error("File đã chọn không phải file nén .zip hợp lệ hoặc đang rỗng.")
+            val raw = manifestRaw ?: error("File sao lưu không hợp lệ: thiếu manifest.json.")
+            val manifest = parseJsonOrFail<BackupManifest>(raw, ENTRY_MANIFEST)
+            require(manifest.version in 1..CURRENT_SCHEMA_VERSION) {
+                "Phiên bản file sao lưu (${manifest.version}) chưa được ứng dụng hỗ trợ."
+            }
+            Result.success(
+                BackupInspection(
+                    schemaVersion = manifest.version,
+                    author = manifest.author,
+                    includesSecrets = manifest.includesSecrets || manifest.includesApiKey || hasEncryptedSecretsEntry,
+                    secretsEncrypted = manifest.secretsEncrypted || hasEncryptedSecretsEntry,
+                    includesLibrary = manifest.includesLibrary,
+                    vocabCount = manifest.vocabCount,
+                    translationCacheCount = manifest.translationCacheCount,
+                    documentCount = manifest.documentCount,
+                    pageCount = manifest.pageCount,
+                    exportedAt = manifest.exportedAt
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        }
+    }
+
     suspend fun exportToStream(
         outputStream: OutputStream,
-        includeApiKey: Boolean = false
+        includeApiKey: Boolean = false,
+        secretsPassword: String? = null,
+        includeLibrary: Boolean = false
     ): Result<BackupSummary> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val now = clock()
             val vocabItems = vocabDao.getAll().map { it.toBackupItem() }
             val cacheItems = translationDao.getAll().map { it.toBackupItem() }
             val currentSettings = settingsProvider()
 
-            val settingsBackup = currentSettings.toBackup(
+            val fullSettingsBackup = currentSettings.toBackup(
                 includeSecrets = includeApiKey,
                 secretDecryptor = secretDecryptor
             )
-            val hasExportedSecret = includeApiKey && (
-                !settingsBackup.geminiApiKey.isNullOrBlank() ||
-                    settingsBackup.aiProviders.any { !it.apiKey.isNullOrBlank() } ||
-                    settingsBackup.cloudDestinations.any {
-                        !it.accessToken.isNullOrBlank() || !it.refreshToken.isNullOrBlank()
+            val hasExportedSecret = includeApiKey && hasAnyPlainSecret(fullSettingsBackup)
+            val cleanPassword = secretsPassword?.takeIf { it.isNotEmpty() }
+            val shouldEncryptSecrets = hasExportedSecret && cleanPassword != null
+
+            val settingsForJson = if (shouldEncryptSecrets) {
+                stripSecretsFromSettings(fullSettingsBackup)
+            } else {
+                fullSettingsBackup
+            }
+            val encryptedSecretsJson = if (shouldEncryptSecrets) {
+                encryptSecretsPayload(extractSecretsPayload(fullSettingsBackup), cleanPassword)
+            } else {
+                null
+            }
+
+            // Chuẩn bị dữ liệu thư viện đầy đủ nếu được bật
+            val port = if (includeLibrary) libraryBackupPort else null
+            val libraryBundle: LibraryBackupBundle?
+            val filesToWrite = linkedMapOf<String, File>()
+            var totalLibraryBytes = 0L
+
+            if (port != null) {
+                val docsOut = mutableListOf<DocumentBackupItem>()
+                val pagesOut = mutableListOf<PageBackupItem>()
+                val paragraphsOut = mutableListOf<ParagraphBackupItem>()
+                val sentencesOut = mutableListOf<SentenceBackupItem>()
+                val seenPaths = mutableMapOf<String, String>()
+
+                fun registerFile(file: File, entryName: String): String {
+                    if (!file.exists() || !file.isFile) return ""
+                    val canonical = file.canonicalPath
+                    seenPaths[canonical]?.let { return it }
+                    val size = file.length()
+                    require(size <= MAX_LIBRARY_ENTRY_BYTES) {
+                        "Tệp \"${file.name}\" vượt giới hạn ${MAX_LIBRARY_ENTRY_BYTES / (1024 * 1024)} MB khi sao lưu."
                     }
+                    totalLibraryBytes += size
+                    require(totalLibraryBytes <= MAX_TOTAL_LIBRARY_BYTES) {
+                        "Tổng dung lượng thư viện vượt giới hạn an toàn (${MAX_TOTAL_LIBRARY_BYTES / (1024 * 1024)} MB)."
+                    }
+                    require(filesToWrite.size < MAX_LIBRARY_FILES) {
+                        "Số lượng tệp trong thư viện vượt giới hạn an toàn ($MAX_LIBRARY_FILES)."
+                    }
+                    filesToWrite[entryName] = file
+                    seenPaths[canonical] = entryName
+                    return entryName
+                }
+
+                val docs = port.getAllDocuments()
+                docs.forEach { doc ->
+                    val safeDocId = sanitizeEntrySegment(doc.id)
+                    val pdfEntry = doc.pdfPath.takeIf { it.isNotBlank() }?.let { path ->
+                        val pdfFile = File(path)
+                        if (pdfFile.exists()) registerFile(pdfFile, "library/$safeDocId/document.pdf") else ""
+                    }.orEmpty()
+
+                    val docPages = port.getPagesForDocument(doc.id).sortedBy { it.pageIndex }
+                    var coverEntry = ""
+                    docPages.forEach { page ->
+                        val origFile = page.originalImagePath.takeIf { it.isNotBlank() }?.let { File(it) }
+                        val origEntry = if (origFile != null && origFile.exists()) {
+                            val name = sanitizeEntrySegment(origFile.name)
+                            registerFile(origFile, "library/$safeDocId/pages/originals/$name")
+                        } else {
+                            ""
+                        }
+                        val dispFile = page.imagePath.takeIf { it.isNotBlank() }?.let { File(it) }
+                        val dispEntry = if (dispFile != null && dispFile.exists()) {
+                            val name = sanitizeEntrySegment(dispFile.name)
+                            registerFile(dispFile, "library/$safeDocId/pages/$name")
+                        } else {
+                            origEntry
+                        }
+                        if (doc.coverImagePath.isNotBlank() && page.imagePath == doc.coverImagePath) {
+                            coverEntry = dispEntry
+                        }
+                        pagesOut += PageBackupItem(
+                            id = page.id,
+                            documentId = page.documentId,
+                            pageIndex = page.pageIndex,
+                            imageEntryName = dispEntry,
+                            originalImageEntryName = origEntry,
+                            ocrStatus = page.ocrStatus,
+                            ocrSource = page.ocrSource,
+                            imageWidth = page.imageWidth,
+                            imageHeight = page.imageHeight,
+                            filterType = page.filterType,
+                            rotationDegrees = page.rotationDegrees,
+                            qualityScore = page.qualityScore,
+                            qualityIssues = page.qualityIssues
+                        )
+                        port.getParagraphsForPage(page.id).forEach { para ->
+                            paragraphsOut += ParagraphBackupItem(
+                                id = para.id,
+                                pageId = para.pageId,
+                                orderIndex = para.orderIndex,
+                                text = para.text,
+                                translatedText = para.translatedText,
+                                bboxLeft = para.bboxLeft,
+                                bboxTop = para.bboxTop,
+                                bboxRight = para.bboxRight,
+                                bboxBottom = para.bboxBottom
+                            )
+                        }
+                        port.getSentencesForPage(page.id).forEach { sent ->
+                            sentencesOut += SentenceBackupItem(
+                                id = sent.id,
+                                paragraphId = sent.paragraphId,
+                                orderIndex = sent.orderIndex,
+                                text = sent.text,
+                                translatedText = sent.translatedText,
+                                explanationJson = sent.explanationJson
+                            )
+                        }
+                    }
+
+                    if (coverEntry.isBlank() && doc.coverImagePath.isNotBlank()) {
+                        val coverFile = File(doc.coverImagePath)
+                        if (coverFile.exists()) {
+                            coverEntry = registerFile(
+                                coverFile,
+                                "library/$safeDocId/pages/${sanitizeEntrySegment(coverFile.name)}"
+                            )
+                        }
+                    }
+
+                    docsOut += DocumentBackupItem(
+                        id = doc.id,
+                        title = doc.title,
+                        pdfEntryName = pdfEntry,
+                        coverImageEntryName = coverEntry,
+                        pageCount = docPages.size.takeIf { it > 0 } ?: doc.pageCount,
+                        sourceType = doc.sourceType,
+                        folderName = doc.folderName,
+                        createdAt = doc.createdAt,
+                        updatedAt = doc.updatedAt,
+                        docCategory = doc.docCategory,
+                        aiSummary = doc.aiSummary,
+                        cloudSyncStatus = doc.cloudSyncStatus,
+                        cloudRemotePath = doc.cloudRemotePath
+                    )
+                }
+
+                libraryBundle = LibraryBackupBundle(
+                    documents = docsOut,
+                    pages = pagesOut,
+                    paragraphs = paragraphsOut,
+                    sentences = sentencesOut
                 )
+            } else {
+                libraryBundle = null
+            }
 
             val manifest = BackupManifest(
                 version = CURRENT_SCHEMA_VERSION,
@@ -234,41 +621,70 @@ class BackupRestoreManager(
                 exportedAt = now,
                 includesApiKey = hasExportedSecret,
                 includesSecrets = hasExportedSecret,
-                includesAiProviders = settingsBackup.aiProviders.isNotEmpty(),
-                includesCloudDestinations = settingsBackup.cloudDestinations.isNotEmpty() ||
-                    settingsBackup.safDefaultTreeUri.isNotBlank(),
+                secretsEncrypted = shouldEncryptSecrets,
+                includesAiProviders = settingsForJson.aiProviders.isNotEmpty(),
+                includesCloudDestinations = settingsForJson.cloudDestinations.isNotEmpty() ||
+                    settingsForJson.safDefaultTreeUri.isNotBlank(),
+                includesLibrary = libraryBundle != null,
                 vocabCount = vocabItems.size,
-                translationCacheCount = cacheItems.size
+                translationCacheCount = cacheItems.size,
+                documentCount = libraryBundle?.documents?.size ?: 0,
+                pageCount = libraryBundle?.pages?.size ?: 0
             )
 
             ZipOutputStream(outputStream.buffered()).use { zip ->
                 writeZipEntry(zip, ENTRY_MANIFEST, json.encodeToString(manifest))
                 writeZipEntry(zip, ENTRY_VOCAB, json.encodeToString(vocabItems))
                 writeZipEntry(zip, ENTRY_TRANSLATION_CACHE, json.encodeToString(cacheItems))
-                writeZipEntry(zip, ENTRY_SETTINGS, json.encodeToString(settingsBackup))
+                writeZipEntry(zip, ENTRY_SETTINGS, json.encodeToString(settingsForJson))
+                if (encryptedSecretsJson != null) {
+                    writeZipEntry(zip, ENTRY_SECRETS_ENCRYPTED, encryptedSecretsJson)
+                }
+                if (libraryBundle != null) {
+                    writeZipEntry(zip, ENTRY_LIBRARY, json.encodeToString(libraryBundle))
+                    filesToWrite.forEach { (entryName, file) ->
+                        writeZipBinaryFile(zip, entryName, file)
+                    }
+                }
                 zip.finish()
             }
 
-            BackupSummary(
-                schemaVersion = CURRENT_SCHEMA_VERSION,
-                vocabCount = vocabItems.size,
-                translationCacheCount = cacheItems.size,
-                aiProviderCount = settingsBackup.aiProviders.size,
-                cloudDestinationCount = settingsBackup.cloudDestinations.size,
-                includesApiKey = hasExportedSecret,
-                exportedAt = now,
-                author = DEFAULT_AUTHOR
+            Result.success(
+                BackupSummary(
+                    schemaVersion = CURRENT_SCHEMA_VERSION,
+                    vocabCount = vocabItems.size,
+                    translationCacheCount = cacheItems.size,
+                    aiProviderCount = settingsForJson.aiProviders.size,
+                    cloudDestinationCount = settingsForJson.cloudDestinations.size,
+                    includesApiKey = hasExportedSecret,
+                    secretsEncrypted = shouldEncryptSecrets,
+                    includesLibrary = libraryBundle != null,
+                    documentCount = libraryBundle?.documents?.size ?: 0,
+                    pageCount = libraryBundle?.pages?.size ?: 0,
+                    exportedAt = now,
+                    author = DEFAULT_AUTHOR
+                )
             )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 
     suspend fun restoreFromStream(
         inputStream: InputStream,
-        restoreSettings: Boolean = true
+        restoreSettings: Boolean = true,
+        secretsPassword: String? = null,
+        restoreSecrets: Boolean = true
     ): Result<RestoreSummary> = withContext(Dispatchers.IO) {
-        runCatching {
-            val entries = readZipEntries(inputStream)
-            val manifestRaw = entries[ENTRY_MANIFEST]
+        val stagingRoot = libraryBackupPort?.let { port ->
+            val parent = port.documentsRootDir.parentFile ?: port.documentsRootDir
+            File(parent, "restore_staging_${UUID.randomUUID()}")
+        }
+        try {
+            val entries = readZipEntries(inputStream, stagingRoot)
+            val manifestRaw = entries.jsonEntries[ENTRY_MANIFEST]
                 ?: error("File sao lưu không hợp lệ: thiếu manifest.json.")
 
             val manifest = parseJsonOrFail<BackupManifest>(manifestRaw, ENTRY_MANIFEST)
@@ -276,19 +692,179 @@ class BackupRestoreManager(
                 "Phiên bản file sao lưu (${manifest.version}) chưa được ứng dụng hỗ trợ."
             }
 
-            val vocabItems = entries[ENTRY_VOCAB]?.let {
+            val vocabItems = entries.jsonEntries[ENTRY_VOCAB]?.let {
                 parseJsonOrFail<List<VocabBackupItem>>(it, ENTRY_VOCAB)
             }.orEmpty()
 
-            val cacheItems = entries[ENTRY_TRANSLATION_CACHE]?.let {
+            val cacheItems = entries.jsonEntries[ENTRY_TRANSLATION_CACHE]?.let {
                 parseJsonOrFail<List<TranslationCacheBackupItem>>(it, ENTRY_TRANSLATION_CACHE)
             }.orEmpty()
 
-            val settingsBackup = entries[ENTRY_SETTINGS]?.let {
+            var settingsBackup = entries.jsonEntries[ENTRY_SETTINGS]?.let {
                 parseJsonOrFail<SettingsBackup>(it, ENTRY_SETTINGS)
             }
 
-            // Gộp thông minh sổ tay từ vựng: không ghi đè mất từ vựng hiện có.
+            val encryptedSecretsRaw = entries.jsonEntries[ENTRY_SECRETS_ENCRYPTED]
+            val hasEncryptedSecrets = manifest.secretsEncrypted || !encryptedSecretsRaw.isNullOrBlank()
+            var decryptedSecretsApplied = false
+
+            // Giải mã khối secrets trước khi ghi bất kỳ dữ liệu nào vào DB (fail-fast khi sai mật khẩu).
+            if (restoreSettings && restoreSecrets && hasEncryptedSecrets) {
+                val encRaw = encryptedSecretsRaw
+                    ?: error("File sao lưu báo có mã hóa secrets nhưng thiếu $ENTRY_SECRETS_ENCRYPTED.")
+                if (secretsPassword.isNullOrEmpty()) {
+                    throw PasswordRequiredException(
+                        "File sao lưu này có mã hóa API Key/OAuth Token. Vui lòng nhập mật khẩu để khôi phục."
+                    )
+                }
+                val secretsPayload = decryptSecretsPayload(encRaw, secretsPassword)
+                if (settingsBackup != null) {
+                    settingsBackup = mergeSecretsIntoSettings(settingsBackup, secretsPayload)
+                    decryptedSecretsApplied = true
+                }
+            }
+
+            val libraryBundle = entries.jsonEntries[ENTRY_LIBRARY]?.let {
+                parseJsonOrFail<LibraryBackupBundle>(it, ENTRY_LIBRARY)
+            }
+
+            // 1. Khôi phục thư viện trước (gộp thông minh: không ghi đè tài liệu hiện có)
+            //    để kiểm tra FK documentId cho sổ tay từ vựng có thể nhận cả tài liệu vừa khôi phục.
+            var documentsAdded = 0
+            var documentsSkipped = 0
+            var pagesAdded = 0
+            val restoredDocIds = mutableSetOf<String>()
+            val warnings = mutableListOf<String>()
+            val port = libraryBackupPort
+
+            if (libraryBundle != null && port != null) {
+                val pagesByDoc = libraryBundle.pages.groupBy { it.documentId }
+                val paragraphsByPage = libraryBundle.paragraphs.groupBy { it.pageId }
+                val sentencesByParagraph = libraryBundle.sentences.groupBy { it.paragraphId }
+
+                libraryBundle.documents.forEach { docItem ->
+                    if (docItem.id.isBlank()) {
+                        documentsSkipped++
+                        return@forEach
+                    }
+                    if (port.documentExists(docItem.id)) {
+                        documentsSkipped++
+                        return@forEach
+                    }
+
+                    val docDir = File(port.documentsRootDir, sanitizeEntrySegment(docItem.id))
+                    val targetPdf = File(docDir, "document.pdf")
+                    try {
+                        val docPages = pagesByDoc[docItem.id].orEmpty().sortedBy { it.pageIndex }
+                        val mappedPaths = mutableMapOf<String, String>()
+
+                        fun materializeEntry(entryName: String): String {
+                            if (entryName.isBlank()) return ""
+                            mappedPaths[entryName]?.let { return it }
+                            val staged = entries.stagedFiles[entryName] ?: return ""
+                            if (!staged.exists()) return ""
+                            val relAfterPrefix = entryName.removePrefix("library/").substringAfter('/', missingDelimiterValue = "")
+                            if (relAfterPrefix.isBlank()) return ""
+                            val dst = File(docDir, relAfterPrefix)
+                            dst.parentFile?.mkdirs()
+                            val canonicalDst = dst.canonicalPath
+                            val canonicalDocDir = docDir.canonicalPath
+                            require(canonicalDst.startsWith(canonicalDocDir + File.separator)) {
+                                "Đường dẫn tệp khôi phục không an toàn: $entryName"
+                            }
+                            if (!staged.renameTo(dst)) {
+                                staged.copyTo(dst, overwrite = true)
+                                staged.delete()
+                            }
+                            mappedPaths[entryName] = dst.absolutePath
+                            return dst.absolutePath
+                        }
+
+                        val pdfPath = if (docItem.pdfEntryName.isNotBlank()) {
+                            materializeEntry(docItem.pdfEntryName).ifBlank { targetPdf.absolutePath }
+                        } else {
+                            targetPdf.absolutePath
+                        }
+
+                        val pageEntities = mutableListOf<PageEntity>()
+                        val paragraphEntities = mutableListOf<ParagraphEntity>()
+                        val sentenceEntities = mutableListOf<SentenceEntity>()
+                        var coverPath = materializeEntry(docItem.coverImageEntryName)
+
+                        docPages.forEach { pageItem ->
+                            val origPath = materializeEntry(pageItem.originalImageEntryName)
+                            val dispPath = materializeEntry(pageItem.imageEntryName).ifBlank { origPath }
+                            if (coverPath.isBlank()) coverPath = dispPath
+
+                            pageEntities += PageEntity(
+                                id = pageItem.id,
+                                documentId = docItem.id,
+                                pageIndex = pageItem.pageIndex,
+                                imagePath = dispPath,
+                                ocrStatus = pageItem.ocrStatus,
+                                ocrSource = pageItem.ocrSource,
+                                imageWidth = pageItem.imageWidth,
+                                imageHeight = pageItem.imageHeight,
+                                originalImagePath = origPath.ifBlank { dispPath },
+                                filterType = pageItem.filterType,
+                                rotationDegrees = pageItem.rotationDegrees,
+                                qualityScore = pageItem.qualityScore,
+                                qualityIssues = pageItem.qualityIssues
+                            )
+                            paragraphsByPage[pageItem.id].orEmpty().sortedBy { it.orderIndex }.forEach { paraItem ->
+                                paragraphEntities += ParagraphEntity(
+                                    id = paraItem.id,
+                                    pageId = paraItem.pageId,
+                                    orderIndex = paraItem.orderIndex,
+                                    text = paraItem.text,
+                                    translatedText = paraItem.translatedText,
+                                    bboxLeft = paraItem.bboxLeft,
+                                    bboxTop = paraItem.bboxTop,
+                                    bboxRight = paraItem.bboxRight,
+                                    bboxBottom = paraItem.bboxBottom
+                                )
+                                sentencesByParagraph[paraItem.id].orEmpty().sortedBy { it.orderIndex }.forEach { sentItem ->
+                                    sentenceEntities += SentenceEntity(
+                                        id = sentItem.id,
+                                        paragraphId = sentItem.paragraphId,
+                                        orderIndex = sentItem.orderIndex,
+                                        text = sentItem.text,
+                                        translatedText = sentItem.translatedText,
+                                        explanationJson = sentItem.explanationJson
+                                    )
+                                }
+                            }
+                        }
+
+                        val docEntity = DocumentEntity(
+                            id = docItem.id,
+                            title = docItem.title.trim().ifEmpty { "Tài liệu khôi phục" },
+                            pdfPath = pdfPath,
+                            coverImagePath = coverPath,
+                            pageCount = pageEntities.size.takeIf { it > 0 } ?: docItem.pageCount,
+                            sourceType = docItem.sourceType,
+                            folderName = docItem.folderName,
+                            createdAt = if (docItem.createdAt > 0L) docItem.createdAt else clock(),
+                            updatedAt = if (docItem.updatedAt > 0L) docItem.updatedAt else clock(),
+                            docCategory = docItem.docCategory,
+                            aiSummary = docItem.aiSummary,
+                            cloudSyncStatus = docItem.cloudSyncStatus,
+                            cloudRemotePath = docItem.cloudRemotePath
+                        )
+                        port.insertRestoredDocument(docEntity, pageEntities, paragraphEntities, sentenceEntities)
+                        restoredDocIds += docEntity.id
+                        documentsAdded++
+                        pagesAdded += pageEntities.size
+                    } catch (err: Throwable) {
+                        docDir.deleteRecursively()
+                        throw err
+                    }
+                }
+            } else if (libraryBundle != null && libraryBundle.documents.isNotEmpty()) {
+                warnings += "Bản sao lưu có kèm Thư viện PDF nhưng bộ khôi phục thư viện chưa sẵn sàng."
+            }
+
+            // 2. Gộp thông minh sổ tay từ vựng: không ghi đè mất từ vựng hiện có.
             var vocabAdded = 0
             var vocabSkipped = 0
             vocabItems.forEach { item ->
@@ -303,11 +879,12 @@ class BackupRestoreManager(
                 if (existsById || existsByWord) {
                     vocabSkipped++
                 } else {
-                    val safeDocumentId = item.documentId
-                        ?.takeIf { it.isNotBlank() && documentExists(it) }
+                    val safeDocumentId = item.documentId?.takeIf { docId ->
+                        docId.isNotBlank() && (docId in restoredDocIds || documentExists(docId) || port?.documentExists(docId) == true)
+                    }
                     vocabDao.upsert(
                         VocabEntity(
-                            id = item.id.ifBlank { java.util.UUID.randomUUID().toString() },
+                            id = item.id.ifBlank { UUID.randomUUID().toString() },
                             word = cleanWord,
                             meaning = cleanMeaning,
                             ipa = item.ipa.trim(),
@@ -322,7 +899,7 @@ class BackupRestoreManager(
                 }
             }
 
-            // Gộp thông minh cache bản dịch: giữ bản hiện có, bổ sung mục mới hoặc explanationJson còn thiếu.
+            // 3. Gộp thông minh cache bản dịch: giữ bản hiện có, bổ sung mục mới hoặc explanationJson còn thiếu.
             var cacheAdded = 0
             var cacheSkipped = 0
             cacheItems.forEach { item ->
@@ -359,33 +936,54 @@ class BackupRestoreManager(
                 }
             }
 
+            // 4. Khôi phục cài đặt (cùng secrets nếu được phép và có dữ liệu)
             var settingsRestored = false
             var apiKeyRestored = false
-            if (restoreSettings && settingsBackup != null) {
+            val finalSettings = settingsBackup
+            if (restoreSettings && finalSettings != null) {
                 val manifestAllowsSecrets = manifest.includesSecrets || manifest.includesApiKey
-                val backupHasAnySecret = !settingsBackup.geminiApiKey.isNullOrBlank() ||
-                    settingsBackup.aiProviders.any { !it.apiKey.isNullOrBlank() } ||
-                    settingsBackup.cloudDestinations.any {
-                        !it.accessToken.isNullOrBlank() || !it.refreshToken.isNullOrBlank()
-                    }
-                val canRestoreSecrets = manifestAllowsSecrets && backupHasAnySecret
-                apiKeyRestored = settingsApplier(settingsBackup, canRestoreSecrets)
+                val backupHasAnySecret = hasAnyPlainSecret(finalSettings)
+                val canRestoreSecrets = restoreSecrets && (decryptedSecretsApplied || (manifestAllowsSecrets && backupHasAnySecret))
+                if (settingsWarningsApplier != null) {
+                    val (restoredSecretFlag, applierWarnings) = settingsWarningsApplier.invoke(finalSettings, canRestoreSecrets)
+                    apiKeyRestored = restoredSecretFlag
+                    warnings.addAll(applierWarnings)
+                } else {
+                    apiKeyRestored = settingsApplier(finalSettings, canRestoreSecrets)
+                }
                 settingsRestored = true
             }
 
-            RestoreSummary(
-                sourceSchemaVersion = manifest.version,
-                vocabAdded = vocabAdded,
-                vocabSkipped = vocabSkipped,
-                translationCacheAdded = cacheAdded,
-                translationCacheSkipped = cacheSkipped,
-                settingsRestored = settingsRestored,
-                apiKeyRestored = apiKeyRestored,
-                exportedAt = manifest.exportedAt,
-                author = manifest.author
+            Result.success(
+                RestoreSummary(
+                    sourceSchemaVersion = manifest.version,
+                    vocabAdded = vocabAdded,
+                    vocabSkipped = vocabSkipped,
+                    translationCacheAdded = cacheAdded,
+                    translationCacheSkipped = cacheSkipped,
+                    settingsRestored = settingsRestored,
+                    apiKeyRestored = apiKeyRestored,
+                    documentsAdded = documentsAdded,
+                    documentsSkipped = documentsSkipped,
+                    pagesAdded = pagesAdded,
+                    warnings = warnings,
+                    exportedAt = manifest.exportedAt,
+                    author = manifest.author
+                )
             )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        } finally {
+            stagingRoot?.let { runCatching { it.deleteRecursively() } }
         }
     }
+
+    private data class ReadBackupArchive(
+        val jsonEntries: Map<String, String>,
+        val stagedFiles: Map<String, File>
+    )
 
     private fun writeZipEntry(zip: ZipOutputStream, name: String, content: String) {
         val entry = ZipEntry(name)
@@ -394,16 +992,68 @@ class BackupRestoreManager(
         zip.closeEntry()
     }
 
-    private fun readZipEntries(inputStream: InputStream): Map<String, String> {
-        val result = linkedMapOf<String, String>()
-        val allowed = setOf(ENTRY_MANIFEST, ENTRY_VOCAB, ENTRY_TRANSLATION_CACHE, ENTRY_SETTINGS)
+    private fun writeZipBinaryFile(zip: ZipOutputStream, name: String, file: File) {
+        val entry = ZipEntry(name)
+        zip.putNextEntry(entry)
+        file.inputStream().buffered().use { input ->
+            input.copyTo(zip)
+        }
+        zip.closeEntry()
+    }
+
+    private fun readZipEntries(
+        inputStream: InputStream,
+        stagingRoot: File?
+    ): ReadBackupArchive {
+        val jsonEntries = linkedMapOf<String, String>()
+        val stagedFiles = linkedMapOf<String, File>()
+        val allowedJson = setOf(
+            ENTRY_MANIFEST,
+            ENTRY_VOCAB,
+            ENTRY_TRANSLATION_CACHE,
+            ENTRY_SETTINGS,
+            ENTRY_SECRETS_ENCRYPTED,
+            ENTRY_LIBRARY
+        )
         var sawAnyEntry = false
+        var totalBinaryBytes = 0L
+
         ZipInputStream(inputStream.buffered()).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
                 sawAnyEntry = true
-                if (!entry.isDirectory && entry.name in allowed) {
-                    result[entry.name] = readBoundedUtf8(zis, MAX_ENTRY_BYTES, entry.name)
+                val name = entry.name
+                if (!entry.isDirectory) {
+                    require(isSafeZipEntryName(name)) {
+                        "File sao lưu chứa đường dẫn không hợp lệ: $name"
+                    }
+                    when {
+                        name in allowedJson -> {
+                            jsonEntries[name] = readBoundedUtf8(zis, MAX_ENTRY_BYTES, name)
+                        }
+                        name.startsWith("library/") && stagingRoot != null -> {
+                            require(stagedFiles.size < MAX_LIBRARY_FILES) {
+                                "File sao lưu chứa quá nhiều tệp (giới hạn $MAX_LIBRARY_FILES)."
+                            }
+                            val dst = File(stagingRoot, name)
+                            val canonicalRoot = stagingRoot.canonicalPath
+                            val canonicalDst = dst.canonicalPath
+                            require(canonicalDst.startsWith(canonicalRoot + File.separator)) {
+                                "Đường dẫn giải nén vượt khỏi thư mục đích: $name"
+                            }
+                            dst.parentFile?.mkdirs()
+                            val written = copyBoundedToFile(
+                                input = zis,
+                                dst = dst,
+                                maxEntryBytes = MAX_LIBRARY_ENTRY_BYTES,
+                                currentTotalBytes = totalBinaryBytes,
+                                maxTotalBytes = MAX_TOTAL_LIBRARY_BYTES,
+                                entryName = name
+                            )
+                            totalBinaryBytes += written
+                            stagedFiles[name] = dst
+                        }
+                    }
                 }
                 zis.closeEntry()
             }
@@ -411,7 +1061,19 @@ class BackupRestoreManager(
         if (!sawAnyEntry) {
             error("File đã chọn không phải file nén .zip hợp lệ hoặc đang rỗng.")
         }
-        return result
+        return ReadBackupArchive(jsonEntries = jsonEntries, stagedFiles = stagedFiles)
+    }
+
+    private fun isSafeZipEntryName(name: String): Boolean {
+        if (name.isBlank() || name.startsWith("/") || name.contains('\\') || name.contains('\u0000')) {
+            return false
+        }
+        return name.split('/').none { it == ".." || it.isEmpty() }
+    }
+
+    private fun sanitizeEntrySegment(raw: String): String {
+        val cleaned = UNSAFE_ENTRY_SEGMENT.replace(raw.trim(), "_")
+        return cleaned.ifBlank { "item" }
     }
 
     private fun readBoundedUtf8(input: InputStream, maxBytes: Int, entryName: String): String {
@@ -430,6 +1092,98 @@ class BackupRestoreManager(
         return out.toString(Charsets.UTF_8.name())
     }
 
+    private fun copyBoundedToFile(
+        input: InputStream,
+        dst: File,
+        maxEntryBytes: Long,
+        currentTotalBytes: Long,
+        maxTotalBytes: Long,
+        entryName: String
+    ): Long {
+        val buffer = ByteArray(16 * 1024)
+        var entryBytes = 0L
+        FileOutputStream(dst).use { out ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                entryBytes += read
+                if (entryBytes > maxEntryBytes) {
+                    error("Tệp $entryName vượt quá giới hạn dung lượng đơn lẻ an toàn.")
+                }
+                if (currentTotalBytes + entryBytes > maxTotalBytes) {
+                    error("Tổng dung lượng tệp thư viện vượt quá giới hạn an toàn.")
+                }
+                out.write(buffer, 0, read)
+            }
+            out.flush()
+        }
+        return entryBytes
+    }
+
+    private fun encryptSecretsPayload(payload: SecretsBackupPayload, password: String): String {
+        val random = SecureRandom()
+        val salt = ByteArray(SALT_BYTES).also { random.nextBytes(it) }
+        val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
+        val plainBytes = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+        val secretKey = deriveAesKey(password, salt, PBKDF2_ITERATIONS)
+        val ciphertext = try {
+            val cipher = Cipher.getInstance(CIPHER_ALGORITHM)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.doFinal(plainBytes)
+        } finally {
+            plainBytes.fill(0)
+        }
+        val encoder = Base64.getEncoder().withoutPadding()
+        val envelope = EncryptedSecretsEnvelope(
+            version = 1,
+            kdf = KDF_ALGORITHM,
+            iterations = PBKDF2_ITERATIONS,
+            cipher = CIPHER_ALGORITHM,
+            saltBase64 = encoder.encodeToString(salt),
+            ivBase64 = encoder.encodeToString(iv),
+            ciphertextBase64 = encoder.encodeToString(ciphertext)
+        )
+        return json.encodeToString(envelope)
+    }
+
+    private fun decryptSecretsPayload(rawEnvelope: String, password: String): SecretsBackupPayload {
+        val envelope = parseJsonOrFail<EncryptedSecretsEnvelope>(rawEnvelope, ENTRY_SECRETS_ENCRYPTED)
+        require(envelope.kdf == KDF_ALGORITHM) { "Thuật toán dẫn xuất khóa không được hỗ trợ." }
+        require(envelope.cipher == CIPHER_ALGORITHM) { "Thuật toán mã hóa không được hỗ trợ." }
+        require(envelope.iterations in 10_000..1_000_000) { "Số vòng lặp PBKDF2 không hợp lệ." }
+        val decoder = Base64.getDecoder()
+        val salt = decoder.decode(envelope.saltBase64)
+        val iv = decoder.decode(envelope.ivBase64)
+        val ciphertext = decoder.decode(envelope.ciphertextBase64)
+        val secretKey = deriveAesKey(password, salt, envelope.iterations)
+        val plainJson = try {
+            val cipher = Cipher.getInstance(CIPHER_ALGORITHM)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        } catch (_: AEADBadTagException) {
+            throw InvalidPasswordException("Mật khẩu giải mã sao lưu không đúng hoặc dữ liệu đã bị thay đổi.")
+        } catch (_: Exception) {
+            throw InvalidPasswordException("Không thể giải mã khối secrets sao lưu. Vui lòng kiểm tra lại mật khẩu.")
+        }
+        return parseJsonOrFail(plainJson, ENTRY_SECRETS_ENCRYPTED)
+    }
+
+    private fun deriveAesKey(password: String, salt: ByteArray, iterations: Int): SecretKeySpec {
+        val chars = password.toCharArray()
+        val spec = PBEKeySpec(chars, salt, iterations, KEY_BITS)
+        val keyBytes = try {
+            SecretKeyFactory.getInstance(KDF_ALGORITHM).generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            chars.fill('\u0000')
+        }
+        return try {
+            SecretKeySpec(keyBytes, "AES")
+        } finally {
+            keyBytes.fill(0)
+        }
+    }
+
     private inline fun <reified T> parseJsonOrFail(raw: String, entryName: String): T {
         return runCatching { json.decodeFromString<T>(raw) }
             .getOrElse { err ->
@@ -440,13 +1194,28 @@ class BackupRestoreManager(
     }
 
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 2
+        const val CURRENT_SCHEMA_VERSION = 3
         const val DEFAULT_AUTHOR = "Nguyen Hoang Cuong"
         const val ENTRY_MANIFEST = "manifest.json"
         const val ENTRY_VOCAB = "vocab.json"
         const val ENTRY_TRANSLATION_CACHE = "translation_cache.json"
         const val ENTRY_SETTINGS = "settings.json"
+        const val ENTRY_SECRETS_ENCRYPTED = "secrets.enc.json"
+        const val ENTRY_LIBRARY = "library.json"
+
+        const val KDF_ALGORITHM = "PBKDF2WithHmacSHA256"
+        const val CIPHER_ALGORITHM = "AES/GCM/NoPadding"
+        const val PBKDF2_ITERATIONS = 120_000
+        private const val KEY_BITS = 256
+        private const val SALT_BYTES = 16
+        private const val IV_BYTES = 12
+        private const val GCM_TAG_BITS = 128
+
         private const val MAX_ENTRY_BYTES = 20 * 1024 * 1024
+        private const val MAX_LIBRARY_ENTRY_BYTES = 100L * 1024L * 1024L
+        private const val MAX_TOTAL_LIBRARY_BYTES = 1024L * 1024L * 1024L
+        private const val MAX_LIBRARY_FILES = 10_000
+        private val UNSAFE_ENTRY_SEGMENT = Regex("""[^A-Za-z0-9._\-]""")
 
         fun defaultJson(): Json = Json {
             ignoreUnknownKeys = true
@@ -454,9 +1223,90 @@ class BackupRestoreManager(
             encodeDefaults = true
         }
 
-        fun buildBackupFileName(timestampMillis: Long = System.currentTimeMillis()): String {
+        fun buildBackupFileName(
+            timestampMillis: Long = System.currentTimeMillis(),
+            fullLibrary: Boolean = false
+        ): String {
             val formatter = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-            return "SmartScanReader_Backup_${formatter.format(Date(timestampMillis))}.zip"
+            val suffix = if (fullLibrary) "_Full" else ""
+            return "SmartScanReader_Backup${suffix}_${formatter.format(Date(timestampMillis))}.zip"
+        }
+
+        private fun hasAnyPlainSecret(settings: SettingsBackup): Boolean {
+            return !settings.geminiApiKey.isNullOrBlank() ||
+                settings.aiProviders.any { !it.apiKey.isNullOrBlank() } ||
+                settings.cloudDestinations.any {
+                    !it.accessToken.isNullOrBlank() || !it.refreshToken.isNullOrBlank()
+                }
+        }
+
+        private fun extractSecretsPayload(settings: SettingsBackup): SecretsBackupPayload {
+            val providerKeys = linkedMapOf<String, String>()
+            settings.aiProviders.forEach { p ->
+                val key = p.apiKey?.trim().orEmpty()
+                if (p.id.isNotBlank() && key.isNotEmpty()) {
+                    providerKeys[p.id] = key
+                }
+            }
+            val cloudTokens = linkedMapOf<String, CloudTokenSecretPair>()
+            settings.cloudDestinations.forEach { c ->
+                val access = c.accessToken?.trim()?.takeIf { it.isNotEmpty() }
+                val refresh = c.refreshToken?.trim()?.takeIf { it.isNotEmpty() }
+                if (access != null || refresh != null) {
+                    cloudTokens[c.provider] = CloudTokenSecretPair(
+                        accessToken = access,
+                        refreshToken = refresh,
+                        tokenExpiresAtMs = c.tokenExpiresAtMs,
+                        enabled = c.enabled
+                    )
+                }
+            }
+            return SecretsBackupPayload(
+                geminiApiKey = settings.geminiApiKey?.trim()?.takeIf { it.isNotEmpty() },
+                aiProviderApiKeys = providerKeys,
+                cloudTokens = cloudTokens
+            )
+        }
+
+        private fun stripSecretsFromSettings(settings: SettingsBackup): SettingsBackup {
+            return settings.copy(
+                geminiApiKey = null,
+                aiProviders = settings.aiProviders.map { it.copy(apiKey = null) },
+                cloudDestinations = settings.cloudDestinations.map {
+                    it.copy(
+                        accessToken = null,
+                        refreshToken = null,
+                        tokenExpiresAtMs = 0L,
+                        enabled = false
+                    )
+                }
+            )
+        }
+
+        private fun mergeSecretsIntoSettings(
+            settings: SettingsBackup,
+            secrets: SecretsBackupPayload
+        ): SettingsBackup {
+            return settings.copy(
+                geminiApiKey = secrets.geminiApiKey ?: settings.geminiApiKey,
+                aiProviders = settings.aiProviders.map { p ->
+                    val decrypted = secrets.aiProviderApiKeys[p.id]
+                    if (!decrypted.isNullOrBlank()) p.copy(apiKey = decrypted) else p
+                },
+                cloudDestinations = settings.cloudDestinations.map { c ->
+                    val pair = secrets.cloudTokens[c.provider]
+                    if (pair != null) {
+                        c.copy(
+                            accessToken = pair.accessToken,
+                            refreshToken = pair.refreshToken,
+                            tokenExpiresAtMs = pair.tokenExpiresAtMs,
+                            enabled = pair.enabled
+                        )
+                    } else {
+                        c
+                    }
+                }
+            )
         }
 
         fun VocabEntity.toBackupItem(): VocabBackupItem = VocabBackupItem(
@@ -571,7 +1421,10 @@ class BackupRestoreManager(
         suspend fun applySettingsBackup(
             dataStore: SettingsDataStore,
             backup: SettingsBackup,
-            restoreSecrets: Boolean
+            restoreSecrets: Boolean,
+            appIconApplier: ((AppIconOption) -> Result<Unit>)? = null,
+            safPermissionValidator: ((String) -> Boolean)? = null,
+            warningsOut: MutableList<String>? = null
         ): Boolean {
             val current = dataStore.getSettings()
             dataStore.setGeminiModel(backup.geminiModel)
@@ -589,19 +1442,38 @@ class BackupRestoreManager(
             dataStore.setAutoOcrAfterImport(backup.autoOcrAfterImport)
             dataStore.setAutoCheckUpdates(backup.autoCheckUpdates)
 
-            // Schema v2 fields (with safe defaults when restoring a v1 backup)
-            dataStore.setAppIconOption(AppIconOption.fromName(backup.appIconOption))
+            // Schema v2/v3 fields (safe defaults when restoring v1 backup)
+            val restoredIcon = AppIconOption.fromName(backup.appIconOption)
+            dataStore.setAppIconOption(restoredIcon)
+            appIconApplier?.invoke(restoredIcon)?.onFailure { err ->
+                warningsOut?.add(
+                    "Không thể đổi biểu tượng ứng dụng sang ${restoredIcon.displayName}: ${err.message ?: "Lỗi"}."
+                )
+            }
             dataStore.setAutoEnhanceTextOnImport(backup.autoEnhanceTextOnImport)
             dataStore.setNamingStripAccents(backup.namingStripAccents)
             dataStore.setNamingPreferDocumentDate(backup.namingPreferDocumentDate)
             dataStore.setNamingUseAiWhenAvailable(backup.namingUseAiWhenAvailable)
             dataStore.setPdfQualityPreset(PdfQualityPreset.fromName(backup.pdfQualityPreset))
             dataStore.setPromptSaveDestinationAfterScan(backup.promptSaveDestinationAfterScan)
-            if (backup.safDefaultTreeUri.isNotBlank() || backup.safDefaultFolderLabel.isNotBlank()) {
-                dataStore.setSafDefaultFolder(backup.safDefaultTreeUri, backup.safDefaultFolderLabel)
+
+            if (backup.safDefaultTreeUri.isNotBlank()) {
+                val hasPermission = safPermissionValidator?.invoke(backup.safDefaultTreeUri) ?: true
+                if (hasPermission) {
+                    dataStore.setSafDefaultFolder(backup.safDefaultTreeUri, backup.safDefaultFolderLabel)
+                } else {
+                    dataStore.setSafDefaultFolder("", "")
+                    warningsOut?.add(
+                        "Thư mục SAF mặc định cũ chưa được cấp quyền trên thiết bị này — vui lòng chọn lại trong Cài đặt."
+                    )
+                }
+            } else if (backup.safDefaultFolderLabel.isNotBlank()) {
+                dataStore.setSafDefaultFolder("", "")
             }
+
+            // Đánh dấu hasCompletedOnboarding = true đúng theo englishStudyAddonEnabled để OnboardingResolver không ghi đè.
             backup.englishStudyAddonEnabled?.let { enabled ->
-                dataStore.setEnglishStudyAddonEnabled(enabled)
+                dataStore.completeOnboarding(enabled)
             }
 
             var restoredAnySecret = false
@@ -631,7 +1503,6 @@ class BackupRestoreManager(
                         customHeaders = item.customHeaders
                     )
                 }.toMutableList()
-                // Giữ lại các provider cục bộ chưa có trong bản backup (gộp thông minh)
                 val restoredIds = merged.map { it.id }.toSet()
                 current.aiProviders
                     .filterNot { it.id in restoredIds }
@@ -687,8 +1558,9 @@ class BackupRestoreManager(
                 dataStore.setCloudAccounts(existingByProvider.values.toList())
             }
 
+            // Tránh setGeminiApiKey ghi đè sai key khi backup đã có danh sách aiProviders (setAiProviders đã tự đồng bộ).
             val legacyKey = backup.geminiApiKey?.trim().orEmpty()
-            if (restoreSecrets && legacyKey.isNotEmpty()) {
+            if (restoreSecrets && legacyKey.isNotEmpty() && backup.aiProviders.isEmpty()) {
                 dataStore.setGeminiApiKey(legacyKey)
                 restoredAnySecret = true
             }

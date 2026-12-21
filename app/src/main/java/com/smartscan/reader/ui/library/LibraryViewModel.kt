@@ -437,10 +437,13 @@ class LibraryViewModel(
                 ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
                 .orEmpty()
             try {
+                val settings = settingsDataStore?.getSettings()
+                val qualityPreset = settings?.pdfQualityPreset ?: PdfQualityPreset.STANDARD
                 val imported = pdfImportHelper.importPdf(
                     sourceUri = uri,
                     documentId = docId,
                     documentDir = repository.documentDirectory(docId),
+                    maxRenderDimension = qualityPreset.maxBitmapDimension,
                     onProgress = { current, total ->
                         busyMessage.value = "Đang chuyển trang PDF $current/$total..."
                     }
@@ -448,7 +451,6 @@ class LibraryViewModel(
                 val saved = repository.saveImportedPdf(imported, folderName = targetFolder)
                 busyMessage.value = null
                 saved.onSuccess { doc ->
-                    val settings = settingsDataStore?.getSettings()
                     val autoOcrEnabled = settings?.autoOcrAfterImport ?: true
                     val startedAutoOcr = if (autoOcrEnabled) {
                         ocrRepository?.enqueueBackgroundOcr(doc.id, OcrMode.MLKIT_OFFLINE) == true
@@ -459,7 +461,7 @@ class LibraryViewModel(
                     if (promptSave && postScanSaveCoordinator != null) {
                         postScanDraft.value = PostScanSaveDraft(
                             document = doc,
-                            initialQualityPreset = settings?.pdfQualityPreset ?: PdfQualityPreset.STANDARD
+                            initialQualityPreset = qualityPreset
                         )
                     } else {
                         val message = if (startedAutoOcr) {

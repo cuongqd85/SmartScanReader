@@ -366,11 +366,13 @@ class VocabViewModel(
         viewModelScope.launch {
             busyMessage.value = "Đang nhập PDF bài học..."
             val docId = docRepo.newDocumentId()
+            val settings = settingsDataStore.getSettings()
             val result = try {
                 val imported = helper.importPdf(
                     sourceUri = uri,
                     documentId = docId,
                     documentDir = docRepo.documentDirectory(docId),
+                    maxRenderDimension = settings.pdfQualityPreset.maxBitmapDimension,
                     onProgress = { cur, tot ->
                         busyMessage.value = "Đang chuyển trang PDF $cur/$tot..."
                     }
@@ -387,7 +389,6 @@ class VocabViewModel(
             }
             busyMessage.value = null
             result.onSuccess { doc ->
-                val settings = settingsDataStore.getSettings()
                 val startedOcr = if (settings.autoOcrAfterImport) {
                     ocrRepository?.enqueueBackgroundOcr(doc.id, OcrMode.MLKIT_OFFLINE) == true
                 } else {

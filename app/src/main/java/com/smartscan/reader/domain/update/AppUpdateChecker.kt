@@ -157,25 +157,42 @@ class AppUpdateChecker(
             return UpdateCheckResult.UpdateAvailable(info)
         }
 
+        private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+        private val KNOWN_EDITIONS = listOf("standard", "full")
+        private val KNOWN_ABI_TOKENS = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+
         internal fun parseSha256Digest(rawDigest: String?): String? {
             if (rawDigest.isNullOrBlank()) return null
             val cleaned = rawDigest.trim()
-            return when {
-                cleaned.startsWith("sha256:", ignoreCase = true) ->
-                    cleaned.substringAfter(':').trim().lowercase().takeIf { it.length == 64 }
-                cleaned.length == 64 && cleaned.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' } ->
-                    cleaned.lowercase()
-                else -> null
+            val candidate = if (cleaned.startsWith("sha256:", ignoreCase = true)) {
+                cleaned.substringAfter(':').trim()
+            } else {
+                cleaned
             }
+            return candidate.lowercase().takeIf { SHA256_HEX_REGEX.matches(it) }
         }
 
-        private val KNOWN_EDITIONS = listOf("standard", "full")
-
-        internal fun matchesEdition(assetName: String, edition: String): Boolean {
-            val normalized = edition.trim().lowercase()
+        internal fun matchesToken(assetName: String, token: String): Boolean {
+            val normalized = token.trim().lowercase()
             if (normalized.isEmpty()) return false
             val pattern = Regex("(^|[^a-z0-9])${Regex.escape(normalized)}([^a-z0-9]|$)")
             return pattern.containsMatchIn(assetName.lowercase())
+        }
+
+        internal fun matchesEdition(assetName: String, edition: String): Boolean {
+            return matchesToken(assetName, edition)
+        }
+
+        internal fun matchesAbi(assetName: String, abi: String): Boolean {
+            val normalized = abi.trim().lowercase()
+            if (normalized.isEmpty()) return false
+            val candidate = if (normalized == "x86") {
+                assetName.lowercase().replace(Regex("""x86[_-]?64"""), "")
+            } else {
+                assetName.lowercase()
+            }
+            val pattern = Regex("(^|[^a-z0-9])${Regex.escape(normalized)}([^a-z0-9]|$)")
+            return pattern.containsMatchIn(candidate)
         }
 
         internal fun selectBestApkAsset(
@@ -188,37 +205,31 @@ class AppUpdateChecker(
             }
             if (apkAssets.isEmpty()) return null
 
-            val releaseFirstPool = apkAssets
-                .filterNot { it.name.contains("debug", ignoreCase = true) }
-                .ifEmpty { apkAssets }
+            // Không bao giờ chọn APK debug.
+            val releaseOnlyPool = apkAssets.filterNot { it.name.contains("debug", ignoreCase = true) }
+            if (releaseOnlyPool.isEmpty()) return null
 
-            val candidatePool = selectEditionPool(releaseFirstPool, preferredEdition)
+            // Không tự chuyển đổi giữa full <-> standard.
+            val candidatePool = selectEditionPool(releaseOnlyPool, preferredEdition)
+            if (candidatePool.isEmpty()) return null
 
-            // 1. Ưu tiên APK khớp đúng ABI thiết bị theo thứ tự ưu tiên hệ thống
+            // 1. Ưu tiên APK khớp đúng ABI thiết bị theo ranh giới token regex (tránh "x86" khớp "x86_64").
             for (abi in supportedAbis) {
                 val normalizedAbi = abi.trim().lowercase()
                 if (normalizedAbi.isEmpty()) continue
-                val abiMatch = candidatePool.firstOrNull {
-                    it.name.lowercase().contains(normalizedAbi)
-                }
+                val abiMatch = candidatePool.firstOrNull { matchesAbi(it.name, normalizedAbi) }
                 if (abiMatch != null) return abiMatch.toUpdateAssetInfo()
             }
 
             // 2. Fallback sang universal APK
-            val universalMatch = candidatePool.firstOrNull {
-                it.name.contains("universal", ignoreCase = true)
-            }
+            val universalMatch = candidatePool.firstOrNull { matchesToken(it.name, "universal") }
             if (universalMatch != null) return universalMatch.toUpdateAssetInfo()
 
-            // 3. Fallback cuối: APK đầu tiên không chứa ABI khác (hoặc bất kỳ APK nào nếu chỉ có 1)
+            // 3. Fallback cuối: APK không gắn bất kỳ nhãn ABI cụ thể nào; KHÔNG fallback bừa sang ABI khác.
             val genericMatch = candidatePool.firstOrNull { asset ->
-                val lower = asset.name.lowercase()
-                !lower.contains("arm64-v8a") &&
-                    !lower.contains("armeabi-v7a") &&
-                    !lower.contains("x86_64") &&
-                    !lower.contains("x86")
+                KNOWN_ABI_TOKENS.none { abiToken -> matchesAbi(asset.name, abiToken) }
             }
-            return (genericMatch ?: candidatePool.first()).toUpdateAssetInfo()
+            return genericMatch?.toUpdateAssetInfo()
         }
 
         private fun selectEditionPool(
@@ -232,10 +243,9 @@ class AppUpdateChecker(
             if (exactMatches.isNotEmpty()) return exactMatches
 
             val otherEditions = KNOWN_EDITIONS.filterNot { it == edition }
-            val untaggedMatches = pool.filter { asset ->
+            return pool.filter { asset ->
                 otherEditions.none { other -> matchesEdition(asset.name, other) }
             }
-            return untaggedMatches.ifEmpty { pool }
         }
 
         private fun GitHubAssetDto.toUpdateAssetInfo(): UpdateAssetInfo = UpdateAssetInfo(

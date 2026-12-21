@@ -11,9 +11,12 @@ import com.smartscan.reader.data.repository.VocabRepository
 import com.smartscan.reader.domain.ai.AiDocumentNamingService
 import com.smartscan.reader.domain.ai.AiServiceGateway
 import com.smartscan.reader.domain.backup.BackupRestoreManager
+import com.smartscan.reader.domain.backup.RoomLibraryBackupPort
+import com.smartscan.reader.domain.branding.AppIconManager
 import com.smartscan.reader.domain.cloud.AndroidNetworkChecker
 import com.smartscan.reader.domain.cloud.CloudConnectorRegistry
 import com.smartscan.reader.domain.cloud.CloudUploadManager
+import com.smartscan.reader.domain.cloud.CloudUploadWorker
 import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.export.BilingualPdfExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
@@ -52,6 +55,10 @@ class AppContainer(application: Application) {
 
     val documentsRootDir: File by lazy {
         File(application.filesDir, "documents").apply { mkdirs() }
+    }
+
+    val pendingUploadsDir: File by lazy {
+        File(application.filesDir, "pending_uploads").apply { mkdirs() }
     }
 
     val exportsCacheDir: File by lazy {
@@ -199,21 +206,47 @@ class AppContainer(application: Application) {
         VocabRepository(vocabDao = database.vocabDao())
     }
 
+    val safStorageConnector: SafStorageConnector by lazy {
+        SafStorageConnector(context = application)
+    }
+
+    val libraryBackupPort: RoomLibraryBackupPort by lazy {
+        RoomLibraryBackupPort(
+            database = database,
+            documentsRootDir = documentsRootDir
+        )
+    }
+
     val backupRestoreManager: BackupRestoreManager by lazy {
         BackupRestoreManager(
             vocabDao = database.vocabDao(),
             translationDao = database.translationDao(),
             settingsProvider = { settingsDataStore.getSettings() },
             settingsApplier = { backup, restoreSecrets ->
-                BackupRestoreManager.applySettingsBackup(settingsDataStore, backup, restoreSecrets)
+                BackupRestoreManager.applySettingsBackup(
+                    dataStore = settingsDataStore,
+                    backup = backup,
+                    restoreSecrets = restoreSecrets,
+                    appIconApplier = { option -> AppIconManager.applyIcon(application, option) },
+                    safPermissionValidator = { uri -> safStorageConnector.hasValidTreePermission(uri) }
+                )
             },
             documentExists = { docId -> database.documentDao().getDocumentById(docId) != null },
-            secretDecryptor = { encrypted -> settingsDataStore.decryptApiKey(encrypted) }
+            secretDecryptor = { encrypted -> settingsDataStore.decryptApiKey(encrypted) },
+            libraryBackupPort = libraryBackupPort,
+            settingsWarningsApplier = { backup, restoreSecrets ->
+                val warnings = mutableListOf<String>()
+                val restoredSecret = BackupRestoreManager.applySettingsBackup(
+                    dataStore = settingsDataStore,
+                    backup = backup,
+                    restoreSecrets = restoreSecrets,
+                    appIconApplier = { option -> AppIconManager.applyIcon(application, option) },
+                    safPermissionValidator = { uri -> safStorageConnector.hasValidTreePermission(uri) },
+                    warningsOut = warnings
+                )
+                restoredSecret to warnings
+            }
         )
-    }
-
-    val safStorageConnector: SafStorageConnector by lazy {
-        SafStorageConnector(context = application)
     }
 
     val cloudConnectorRegistry: CloudConnectorRegistry by lazy {
@@ -242,7 +275,9 @@ class AppContainer(application: Application) {
                 documentRepository.updateDocumentCloudSync(docId, syncStatus, remotePath)
             },
             networkChecker = androidNetworkChecker,
-            scope = applicationScope
+            scope = applicationScope,
+            pendingUploadsDir = pendingUploadsDir,
+            workScheduler = CloudUploadWorker.scheduler(application)
         )
     }
 
@@ -271,7 +306,7 @@ class SmartScanApp : Application() {
             runCatching { container.appUpdateDownloader.cleanupStaleUpdateApks() }
             runCatching { container.settingsDataStore.migratePlaintextSecretsIfNeeded() }
             runCatching {
-                container.cloudUploadManager.loadInitialQueue()
+                container.cloudUploadManager.loadInitialQueue(resetStuckUploading = true)
                 container.cloudUploadManager.processQueue()
             }
         }

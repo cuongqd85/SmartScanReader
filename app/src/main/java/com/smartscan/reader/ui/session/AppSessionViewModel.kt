@@ -172,12 +172,15 @@ class AppSessionViewModel(
             if (now - settings.lastUpdateCheckMs < SettingsDataStore.AUTO_UPDATE_CHECK_INTERVAL_MS) {
                 return@launch
             }
-            settingsDataStore.setLastUpdateCheckMs(now)
             val result = appUpdateChecker.checkLatestRelease(
                 currentVersion = BuildConfig.VERSION_NAME,
                 supportedAbis = Build.SUPPORTED_ABIS.toList(),
                 preferredEdition = BuildConfig.APP_EDITION
             )
+            // Chỉ ghi nhận thời gian kiểm tra khi thành công (UpdateAvailable hoặc UpToDate).
+            if (result is UpdateCheckResult.UpdateAvailable || result is UpdateCheckResult.UpToDate) {
+                settingsDataStore.setLastUpdateCheckMs(System.currentTimeMillis())
+            }
             if (result is UpdateCheckResult.UpdateAvailable &&
                 result.info.versionTag != settings.skippedUpdateVersion
             ) {
@@ -838,10 +841,22 @@ class AppSessionViewModel(
         val info = _uiState.value.autoUpdateInfo ?: return
         if (autoDownloadJob?.isActive == true) return
         autoDownloadJob = viewModelScope.launch {
-            appUpdateDownloader.downloadApk(info.asset, info.versionTag).collect { st ->
-                _uiState.update { it.copy(autoDownloadState = st) }
+            try {
+                appUpdateDownloader.downloadApk(info.asset, info.versionTag).collect { st ->
+                    _uiState.update { it.copy(autoDownloadState = st) }
+                }
+            } finally {
+                autoDownloadJob = null
             }
         }
+    }
+
+    fun cancelAutoUpdateDownload() {
+        val job = autoDownloadJob
+        autoDownloadJob = null
+        job?.cancel()
+        _uiState.update { it.copy(autoDownloadState = UpdateDownloadState.Idle) }
+        _events.trySend(AppSessionEvent.ShowMessage("Đã hủy tải bản cập nhật."))
     }
 
     fun dismissAutoUpdate() {

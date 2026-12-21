@@ -10,6 +10,7 @@ import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.cloud.CloudUploadManager
 import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.export.SearchablePdfExporter
+import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -76,17 +77,33 @@ class PostScanSaveCoordinator(
                 if (request.outputFormat == PostScanOutputFormat.SEARCHABLE_PDF) {
                     onProgress("Đang tạo bản Searchable PDF...")
                     val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
-                    if (prepared.isTemporary && prepared.file.exists()) {
-                        // Thay thế không làm mất file gốc — chỉ thông báo sẵn sàng.
+                    try {
+                        val targetPdf = File(
+                            doc.pdfPath.ifBlank {
+                                File(documentRepository.documentDirectory(doc.id), "document.pdf").absolutePath
+                            }
+                        )
+                        if (prepared.file.exists() && prepared.file.absolutePath != targetPdf.absolutePath) {
+                            withContext(Dispatchers.IO) {
+                                ImageFilterProcessor.replaceFileAtomically(prepared.file, targetPdf)
+                            }
+                            doc = doc.copy(pdfPath = targetPdf.absolutePath)
+                        }
                         PostScanExecutionOutcome(
                             document = doc,
-                            message = "Đã lưu \"${doc.title}\" và tạo sẵn Searchable PDF",
-                            pendingShare = null
+                            message = "Đã lưu \"${doc.title}\" dưới dạng Searchable PDF"
                         )
-                    } else {
-                        PostScanExecutionOutcome(doc, "Đã lưu \"${doc.title}\" trong thư viện")
+                    } finally {
+                        if (prepared.isTemporary) {
+                            runCatching { prepared.file.delete() }
+                        }
                     }
                 } else {
+                    if (request.qualityPreset != request.initialQualityPreset) {
+                        onProgress("Đang nén lại PDF (${request.qualityPreset.shortLabel})...")
+                        val rebuilt = documentRepository.rebuildDocumentPdf(doc.id, request.qualityPreset).getOrThrow()
+                        doc = doc.copy(pdfPath = rebuilt.absolutePath)
+                    }
                     PostScanExecutionOutcome(
                         document = doc,
                         message = "Đã lưu \"${doc.title}\" (${doc.pageCount} trang)"

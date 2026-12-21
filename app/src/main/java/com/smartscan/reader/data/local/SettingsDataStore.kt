@@ -622,20 +622,52 @@ class SettingsDataStore(
     }
 
     suspend fun upsertCloudAccount(account: CloudAccountConfig) {
-        val current = getSettings().cloudAccounts.toMutableList()
         val secured = account.copy(
             encryptedAccessToken = secretCipher.encryptIfNeeded(account.encryptedAccessToken),
             encryptedRefreshToken = secretCipher.encryptIfNeeded(account.encryptedRefreshToken)
         )
-        val idx = current.indexOfFirst { it.provider == secured.provider }
-        if (idx >= 0) {
-            current[idx] = secured
-        } else {
-            current.add(secured)
-        }
         dataStore.edit { prefs ->
+            val current = decodeCloudAccounts(prefs[KEY_CLOUD_ACCOUNTS]).toMutableList()
+            val idx = current.indexOfFirst { it.provider == secured.provider }
+            if (idx >= 0) {
+                current[idx] = secured
+            } else {
+                current.add(secured)
+            }
             prefs[KEY_CLOUD_ACCOUNTS] = settingsJson.encodeToString(current)
         }
+    }
+
+    suspend fun mutateCloudAccount(
+        provider: CloudProviderType,
+        transform: (CloudAccountConfig) -> CloudAccountConfig
+    ): CloudAccountConfig {
+        lateinit var updatedSecured: CloudAccountConfig
+        dataStore.edit { prefs ->
+            val current = decodeCloudAccounts(prefs[KEY_CLOUD_ACCOUNTS]).toMutableList()
+            val idx = current.indexOfFirst { it.provider == provider }
+            val existing = if (idx >= 0) current[idx] else CloudAccountConfig(provider = provider)
+            val next = transform(existing)
+            updatedSecured = next.copy(
+                provider = provider,
+                encryptedAccessToken = secretCipher.encryptIfNeeded(next.encryptedAccessToken),
+                encryptedRefreshToken = secretCipher.encryptIfNeeded(next.encryptedRefreshToken)
+            )
+            if (idx >= 0) {
+                current[idx] = updatedSecured
+            } else {
+                current.add(updatedSecured)
+            }
+            prefs[KEY_CLOUD_ACCOUNTS] = settingsJson.encodeToString(current)
+        }
+        return updatedSecured
+    }
+
+    private fun decodeCloudAccounts(raw: String?): List<CloudAccountConfig> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            settingsJson.decodeFromString<List<CloudAccountConfig>>(raw)
+        }.getOrDefault(emptyList())
     }
 
     suspend fun setPendingOAuthSession(session: PendingOAuthSession?) {
@@ -652,6 +684,25 @@ class SettingsDataStore(
         dataStore.edit { prefs ->
             prefs[KEY_CLOUD_UPLOAD_QUEUE] = settingsJson.encodeToString(tasks)
         }
+    }
+
+    suspend fun mutateCloudUploadQueue(
+        transform: (List<CloudUploadTask>) -> List<CloudUploadTask>
+    ): List<CloudUploadTask> {
+        var result: List<CloudUploadTask> = emptyList()
+        dataStore.edit { prefs ->
+            val raw = prefs[KEY_CLOUD_UPLOAD_QUEUE].orEmpty()
+            val current = if (raw.isNotBlank()) {
+                runCatching {
+                    settingsJson.decodeFromString<List<CloudUploadTask>>(raw)
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            result = transform(current)
+            prefs[KEY_CLOUD_UPLOAD_QUEUE] = settingsJson.encodeToString(result)
+        }
+        return result
     }
 
     suspend fun setAutoCheckUpdates(enabled: Boolean) {

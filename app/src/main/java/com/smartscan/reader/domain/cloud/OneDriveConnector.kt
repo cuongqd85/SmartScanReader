@@ -17,22 +17,22 @@ import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.RandomAccessFile
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
 /**
  * Lớp 2 — Microsoft Graph API v1.0 OneDrive Connector (`Files.ReadWrite`, `offline_access`).
- * Hỗ trợ đổi/làm mới token, liệt kê/tạo thư mục đích, upload simple (≤ 4 MB)
- * và upload session theo chunk (> 4 MB).
+ * Hỗ trợ đổi/làm mới token, tra cứu thư mục trực tiếp theo path, phân trang `@odata.nextLink`
+ * kèm `$filter=folder ne null`, và luôn dùng Upload Session (`Content-Type: application/octet-stream`)
+ * để tương thích cả OneDrive cá nhân lẫn OneDrive Business.
  */
 class OneDriveConnector(
     private val httpClient: OkHttpClient = GoogleDriveConnector.defaultHttpClient(),
     private val graphBaseUrl: String = DEFAULT_GRAPH_BASE_URL,
-    private val tokenUrl: String = DEFAULT_TOKEN_URL
+    private val tokenUrl: String = DEFAULT_TOKEN_URL,
+    private val chunkSizeBytes: Int = DEFAULT_CHUNK_SIZE_BYTES
 ) : CloudConnector {
 
     override val provider: CloudProviderType = CloudProviderType.ONEDRIVE
@@ -116,26 +116,39 @@ class OneDriveConnector(
         parentId: String?
     ): Result<List<CloudFolder>> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = if (parentId.isNullOrBlank()) {
-                "$graphBaseUrl/me/drive/root/children?\$select=id,name,folder,parentReference"
+            val baseChildrenUrl = if (parentId.isNullOrBlank()) {
+                "$graphBaseUrl/me/drive/root/children?\$filter=folder%20ne%20null&\$select=id,name,folder,parentReference"
             } else {
-                "$graphBaseUrl/me/drive/items/${encodePathSegment(parentId)}/children?\$select=id,name,folder,parentReference"
+                "$graphBaseUrl/me/drive/items/${encodePathSegment(parentId)}/children?\$filter=folder%20ne%20null&\$select=id,name,folder,parentReference"
             }
-            val req = Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer $accessToken")
-                .get()
-                .build()
-            val body = executeForBody(req, "Không thể tải danh sách thư mục OneDrive")
-            val root = json.parseToJsonElement(body).jsonObject
-            val arr = root["value"]?.jsonArray ?: return@runCatching emptyList()
-            arr.mapNotNull { el ->
-                val item = el.jsonObject
-                if (item["folder"] == null) return@mapNotNull null
-                val id = item["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val name = item["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                if (id.isBlank() || name.isBlank()) null else CloudFolder(id = id, name = name, path = name)
-            }.sortedBy { it.name.lowercase() }
+            val folders = mutableListOf<CloudFolder>()
+            val visitedUrls = mutableSetOf<String>()
+            var nextUrl: String? = baseChildrenUrl
+            var pageCount = 0
+
+            while (!nextUrl.isNullOrBlank() && pageCount < MAX_PAGINATION_PAGES) {
+                if (!visitedUrls.add(nextUrl)) break
+                pageCount++
+                val req = Request.Builder()
+                    .url(nextUrl)
+                    .header("Authorization", "Bearer $accessToken")
+                    .get()
+                    .build()
+                val body = executeForBody(req, "Không thể tải danh sách thư mục OneDrive")
+                val root = json.parseToJsonElement(body).jsonObject
+                val arr = root["value"]?.jsonArray
+                arr?.forEach { el ->
+                    val item = el as? JsonObject ?: return@forEach
+                    if (item["folder"] !is JsonObject) return@forEach
+                    val id = item["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val name = item["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    if (id.isNotBlank() && name.isNotBlank()) {
+                        folders += CloudFolder(id = id, name = name, path = name)
+                    }
+                }
+                nextUrl = root["@odata.nextLink"]?.jsonPrimitive?.contentOrNull
+            }
+            folders.distinctBy { it.id }.sortedBy { it.name.lowercase() }
         }
     }
 
@@ -145,8 +158,7 @@ class OneDriveConnector(
     ): Result<CloudFolder> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanName = folderName.trim().ifBlank { provider.defaultFolderName }
-            val existing = listFolders(accessToken).getOrDefault(emptyList())
-                .firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+            val existing = lookupRootFolderByPath(accessToken, cleanName)
             if (existing != null) return@runCatching existing
 
             val payload = buildJsonObject {
@@ -164,8 +176,7 @@ class OneDriveConnector(
             httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (resp.code == 409) {
-                    val refreshed = listFolders(accessToken).getOrThrow()
-                        .firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+                    val refreshed = lookupRootFolderByPath(accessToken, cleanName)
                     return@runCatching refreshed
                         ?: throw CloudApiException(409, "Thư mục \"$cleanName\" đã tồn tại nhưng không truy cập được.")
                 }
@@ -185,6 +196,35 @@ class OneDriveConnector(
         }
     }
 
+    private fun lookupRootFolderByPath(accessToken: String, folderName: String): CloudFolder? {
+        val req = Request.Builder()
+            .url("$graphBaseUrl/me/drive/root:/${encodePathSegment(folderName)}?\$select=id,name,folder")
+            .header("Authorization", "Bearer $accessToken")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 404) return null
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw CloudApiException(
+                    statusCode = resp.code,
+                    message = "Không thể kiểm tra thư mục \"$folderName\" trên OneDrive (HTTP ${resp.code}): ${raw.take(180)}"
+                )
+            }
+            val item = json.parseToJsonElement(raw).jsonObject
+            if (item["folder"] !is JsonObject) {
+                throw CloudApiException(
+                    statusCode = 409,
+                    message = "Đã tồn tại tệp trùng tên \"$folderName\" trên OneDrive, không thể tạo thư mục."
+                )
+            }
+            val id = item["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val name = item["name"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { folderName }
+            if (id.isBlank()) return null
+            return CloudFolder(id = id, name = name, path = name)
+        }
+    }
+
     override suspend fun uploadPdf(
         accessToken: String,
         pdfFile: File,
@@ -196,49 +236,47 @@ class OneDriveConnector(
                 "Tệp PDF nguồn không tồn tại hoặc đang rỗng."
             }
             val safeName = CloudFileNameHelper.buildSafePdfFileName(remoteFileName)
-            val resolvedFolder = when {
+            var resolvedFolder = when {
                 targetFolder == null -> null
                 targetFolder.id.isNotBlank() -> targetFolder
                 targetFolder.name.isNotBlank() -> ensureFolder(accessToken, targetFolder.name).getOrThrow()
                 else -> null
             }
 
-            val itemPathSegment = if (resolvedFolder != null && resolvedFolder.id.isNotBlank()) {
-                "/me/drive/items/${encodePathSegment(resolvedFolder.id)}:/${encodePathSegment(safeName)}:"
-            } else {
-                "/me/drive/root:/${encodePathSegment(safeName)}:"
+            var uploadedItem: JsonObject = try {
+                uploadViaSession(accessToken, buildItemPathSegment(resolvedFolder, safeName), pdfFile)
+            } catch (e: CloudApiException) {
+                if (e.statusCode == 404 && resolvedFolder != null && resolvedFolder.id.isNotBlank()) {
+                    val recreateName = resolvedFolder.name.ifBlank { provider.defaultFolderName }
+                    resolvedFolder = ensureFolder(accessToken, recreateName).getOrThrow()
+                    uploadViaSession(accessToken, buildItemPathSegment(resolvedFolder, safeName), pdfFile)
+                } else {
+                    throw e
+                }
             }
 
-            val uploadedItem = if (pdfFile.length() <= SIMPLE_UPLOAD_LIMIT_BYTES) {
-                uploadSimple(accessToken, itemPathSegment, pdfFile)
-            } else {
-                uploadViaSession(accessToken, itemPathSegment, pdfFile)
-            }
-
+            val actualFileName = uploadedItem["name"]?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.isNotBlank() }
+                ?: safeName
             val folderDisplay = resolvedFolder?.name?.takeIf { it.isNotBlank() } ?: "OneDrive"
             CloudUploadResult(
                 provider = provider,
                 remoteId = uploadedItem["id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                remotePath = "$folderDisplay/$safeName",
-                fileName = uploadedItem["name"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { safeName },
-                sizeBytes = pdfFile.length()
+                remotePath = "$folderDisplay/$actualFileName",
+                fileName = actualFileName,
+                sizeBytes = pdfFile.length(),
+                resolvedFolderId = resolvedFolder?.id.orEmpty(),
+                resolvedFolderName = resolvedFolder?.name.orEmpty()
             )
         }
     }
 
-    private fun uploadSimple(
-        accessToken: String,
-        itemPathSegment: String,
-        pdfFile: File
-    ): JsonObject {
-        val req = Request.Builder()
-            .url("$graphBaseUrl$itemPathSegment/content?@microsoft.graph.conflictBehavior=rename")
-            .header("Authorization", "Bearer $accessToken")
-            .header("Content-Type", PDF_MIME_TYPE)
-            .put(pdfFile.asRequestBody(PDF_MEDIA_TYPE))
-            .build()
-        val body = executeForBody(req, "Tải PDF lên OneDrive thất bại")
-        return json.parseToJsonElement(body).jsonObject
+    private fun buildItemPathSegment(folder: CloudFolder?, safeName: String): String {
+        return if (folder != null && folder.id.isNotBlank()) {
+            "/me/drive/items/${encodePathSegment(folder.id)}:/${encodePathSegment(safeName)}:"
+        } else {
+            "/me/drive/root:/${encodePathSegment(safeName)}:"
+        }
     }
 
     private fun uploadViaSession(
@@ -263,13 +301,13 @@ class OneDriveConnector(
             ?: throw CloudApiException(500, "OneDrive không trả về uploadUrl.")
 
         val totalLen = pdfFile.length()
-        val chunkSize = CHUNK_SIZE_BYTES
+        val safeChunkSize = chunkSizeBytes.coerceAtLeast(1)
         var offset = 0L
         var lastBody = "{}"
 
         RandomAccessFile(pdfFile, "r").use { raf ->
             while (offset < totalLen) {
-                val len = minOf(chunkSize.toLong(), totalLen - offset).toInt()
+                val len = minOf(safeChunkSize.toLong(), totalLen - offset).toInt()
                 val bytes = ByteArray(len)
                 raf.seek(offset)
                 raf.readFully(bytes)
@@ -277,8 +315,8 @@ class OneDriveConnector(
                 val putReq = Request.Builder()
                     .url(uploadUrl)
                     .header("Content-Range", "bytes $offset-$endByte/$totalLen")
-                    .header("Content-Type", PDF_MIME_TYPE)
-                    .put(bytes.toRequestBody(PDF_MEDIA_TYPE))
+                    .header("Content-Type", OCTET_STREAM_MIME_TYPE)
+                    .put(bytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
                     .build()
                 lastBody = executeForBody(putReq, "Tải phần dữ liệu OneDrive thất bại")
                 offset += len
@@ -320,10 +358,10 @@ class OneDriveConnector(
     companion object {
         const val DEFAULT_GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
         const val DEFAULT_TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
-        const val SIMPLE_UPLOAD_LIMIT_BYTES = 4L * 1024L * 1024L
-        private const val CHUNK_SIZE_BYTES = 320 * 1024 * 8 // ~2.5 MB, bội số 320 KiB theo chuẩn MS Graph
-        private const val PDF_MIME_TYPE = "application/pdf"
+        private const val DEFAULT_CHUNK_SIZE_BYTES = 320 * 1024 * 8 // 2.5 MiB, bội số 320 KiB theo chuẩn MS Graph
+        private const val MAX_PAGINATION_PAGES = 50
+        private const val OCTET_STREAM_MIME_TYPE = "application/octet-stream"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val PDF_MEDIA_TYPE = PDF_MIME_TYPE.toMediaType()
+        private val OCTET_STREAM_MEDIA_TYPE = OCTET_STREAM_MIME_TYPE.toMediaType()
     }
 }

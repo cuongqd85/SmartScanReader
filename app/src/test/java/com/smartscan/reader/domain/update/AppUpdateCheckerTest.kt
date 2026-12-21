@@ -1,5 +1,13 @@
 package com.smartscan.reader.domain.update
 
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.runTest
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -243,7 +251,7 @@ class AppUpdateCheckerTest {
     }
 
     @Test
-    fun cleanupStaleUpdateApksDeletesOnlyApkAndPartFiles() {
+    fun cleanupStaleUpdateApksDeletesOnlyApkAndPartFiles() = runTest {
         val dir = kotlin.io.path.createTempDirectory("smartscan_updates_test").toFile()
         try {
             val staleApk = File(dir, "old-v1.7.0.apk").apply { writeText("apk") }
@@ -264,6 +272,93 @@ class AppUpdateCheckerTest {
             // Gọi trên thư mục không tồn tại không được ném lỗi
             val missingDir = File(dir, "does-not-exist")
             assertEquals(0, AppUpdateDownloader(updatesDir = missingDir).cleanupStaleUpdateApks())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun abiBoundaryRejectsWrongAbiNeverSelectsDebugOrCrossEditionAndValidatesShaHex() {
+        // 1. "x86" must NOT match "x86_64"
+        val x8664Only = listOf(
+            GitHubAssetDto(
+                name = "app-standard-x86_64-release.apk",
+                size = 5_000_000L,
+                browserDownloadUrl = "https://example.com/x86_64.apk"
+            )
+        )
+        assertNull(AppUpdateChecker.selectBestApkAsset(x8664Only, listOf("x86"), preferredEdition = "standard"))
+        assertEquals(
+            "app-standard-x86_64-release.apk",
+            AppUpdateChecker.selectBestApkAsset(x8664Only, listOf("x86_64"), preferredEdition = "standard")?.name
+        )
+
+        // 2. Never fallback blindly to incompatible ABI
+        val arm64Only = listOf(
+            GitHubAssetDto(
+                name = "app-standard-arm64-v8a-release.apk",
+                size = 5_000_000L,
+                browserDownloadUrl = "https://example.com/arm64.apk"
+            )
+        )
+        assertNull(AppUpdateChecker.selectBestApkAsset(arm64Only, listOf("armeabi-v7a"), preferredEdition = "standard"))
+
+        // 3. Never select debug APKs
+        val debugOnly = listOf(
+            GitHubAssetDto(
+                name = "app-standard-arm64-v8a-debug.apk",
+                size = 9_000_000L,
+                browserDownloadUrl = "https://example.com/debug.apk"
+            )
+        )
+        assertNull(AppUpdateChecker.selectBestApkAsset(debugOnly, listOf("arm64-v8a"), preferredEdition = "standard"))
+
+        // 4. Never cross-fallback full <-> standard
+        val fullOnly = listOf(
+            GitHubAssetDto(
+                name = "app-full-universal-release.apk",
+                size = 20_000_000L,
+                browserDownloadUrl = "https://example.com/full.apk"
+            )
+        )
+        assertNull(AppUpdateChecker.selectBestApkAsset(fullOnly, listOf("arm64-v8a"), preferredEdition = "standard"))
+
+        // 5. parseSha256Digest rejects non-hex chars even with sha256: prefix
+        assertNull(AppUpdateChecker.parseSha256Digest("sha256:" + "z".repeat(64)))
+        assertNull(AppUpdateChecker.parseSha256Digest("sha256:1234"))
+        assertEquals("a".repeat(64), AppUpdateChecker.parseSha256Digest("SHA256:" + "A".repeat(64)))
+    }
+
+    @Test
+    fun downloaderRejectsTruncatedApkAndCleansPartFile() = runTest {
+        val dir = kotlin.io.path.createTempDirectory("smartscan_dl_trunc").toFile()
+        try {
+            val truncatedClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("SHORT".toByteArray().toResponseBody("application/octet-stream".toMediaType()))
+                        .build()
+                })
+                .build()
+
+            val downloader = AppUpdateDownloader(updatesDir = dir, httpClient = truncatedClient)
+            val states = downloader.downloadApk(
+                asset = UpdateAssetInfo(
+                    name = "app-standard-arm64-v8a-release.apk",
+                    downloadUrl = "https://example.com/app.apk",
+                    sizeBytes = 100L,
+                    sha256Digest = null
+                ),
+                versionTag = "v2.2.0"
+            ).toList()
+
+            assertTrue(states.last() is UpdateDownloadState.Error)
+            assertTrue((states.last() as UpdateDownloadState.Error).message.contains("chưa đầy đủ"))
+            assertTrue("Part and APK files must be cleaned on truncation", dir.listFiles().isNullOrEmpty())
         } finally {
             dir.deleteRecursively()
         }

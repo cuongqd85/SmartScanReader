@@ -50,6 +50,7 @@ class OAuthPkceHelperTest {
         assertTrue(onedrive.authorizationUrl.startsWith("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"))
         assertTrue(onedrive.authorizationUrl.contains("Files.ReadWrite"))
         assertTrue(onedrive.authorizationUrl.contains("offline_access"))
+        assertEquals("com.smartscan.reader://oauth2redirect/onedrive", onedrive.redirectUri)
 
         val dropbox = OAuthPkceHelper.createPkceRequest(
             provider = CloudProviderType.DROPBOX,
@@ -72,6 +73,7 @@ class OAuthPkceHelperTest {
         assertEquals(CloudProviderType.GOOGLE_DRIVE, singleSlash.provider)
         assertEquals("abc123", singleSlash.code)
         assertEquals("xyz789", singleSlash.state)
+        assertEquals("com.smartscan.reader:/oauth2redirect/gdrive", singleSlash.redirectUri)
 
         val doubleSlash = OAuthPkceHelper.parseRedirectUri(
             "com.smartscan.reader://oauth2redirect/onedrive?code=ms_code&state=ms_state"
@@ -80,6 +82,7 @@ class OAuthPkceHelperTest {
         doubleSlash as OAuthRedirectResult.Success
         assertEquals(CloudProviderType.ONEDRIVE, doubleSlash.provider)
         assertEquals("ms_code", doubleSlash.code)
+        assertEquals("com.smartscan.reader://oauth2redirect/onedrive", doubleSlash.redirectUri)
 
         assertTrue(OAuthPkceHelper.isOAuthRedirectUri("com.smartscan.reader:/oauth2redirect/dropbox?code=1"))
         assertTrue(OAuthPkceHelper.isOAuthRedirectUri("com.smartscan.reader://oauth2redirect/gdrive?code=1"))
@@ -122,8 +125,11 @@ class OAuthPkceHelperTest {
         val existing = listOf("261221_QD_125.pdf", "261221_QD_125 (1).pdf")
         assertEquals("261221_QD_125 (2).pdf", CloudFileNameHelper.resolveUniqueFileName("261221_QD_125.pdf", existing))
 
-        val escaped = CloudFileNameHelper.escapeDropboxHeaderJson("""{"path":"/Quyết định/test.pdf"}""")
-        assertTrue(escaped.all { it.code < 128 })
+        val escaped = CloudFileNameHelper.escapeDropboxHeaderJson("{\"path\":\"/Quyết định/a\nb\tc\u007f.pdf\"}")
+        assertTrue(escaped.all { it.code in 0x20..0x7E })
         assertTrue(escaped.contains("\\u1ebf"))
+        assertTrue(escaped.contains("\\u000a"))
+        assertTrue(escaped.contains("\\u0009"))
+        assertTrue(escaped.contains("\\u007f"))
     }
 }
