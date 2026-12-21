@@ -66,7 +66,8 @@ class AppUpdateChecker(
 
     suspend fun checkLatestRelease(
         currentVersion: String,
-        supportedAbis: List<String>
+        supportedAbis: List<String>,
+        preferredEdition: String? = null
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(releaseApiUrl)
@@ -83,6 +84,7 @@ class AppUpdateChecker(
                         bodyJson = body,
                         currentVersion = currentVersion,
                         supportedAbis = supportedAbis,
+                        preferredEdition = preferredEdition,
                         json = json
                     )
                     404 -> UpdateCheckResult.UpToDate(currentVersion)
@@ -120,6 +122,7 @@ class AppUpdateChecker(
             bodyJson: String,
             currentVersion: String,
             supportedAbis: List<String>,
+            preferredEdition: String? = null,
             json: Json = defaultJson()
         ): UpdateCheckResult {
             val release = runCatching {
@@ -136,7 +139,7 @@ class AppUpdateChecker(
                 return UpdateCheckResult.UpToDate(currentVersion)
             }
 
-            val selectedAsset = selectBestApkAsset(release.assets, supportedAbis)
+            val selectedAsset = selectBestApkAsset(release.assets, supportedAbis, preferredEdition)
                 ?: return UpdateCheckResult.Error(
                     "Phiên bản ${release.tagName} đã có trên GitHub nhưng chưa kèm file APK phù hợp."
                 )
@@ -166,9 +169,19 @@ class AppUpdateChecker(
             }
         }
 
+        private val KNOWN_EDITIONS = listOf("standard", "full")
+
+        internal fun matchesEdition(assetName: String, edition: String): Boolean {
+            val normalized = edition.trim().lowercase()
+            if (normalized.isEmpty()) return false
+            val pattern = Regex("(^|[^a-z0-9])${Regex.escape(normalized)}([^a-z0-9]|$)")
+            return pattern.containsMatchIn(assetName.lowercase())
+        }
+
         internal fun selectBestApkAsset(
             assets: List<GitHubAssetDto>,
-            supportedAbis: List<String>
+            supportedAbis: List<String>,
+            preferredEdition: String? = null
         ): UpdateAssetInfo? {
             val apkAssets = assets.filter { asset ->
                 asset.name.endsWith(".apk", ignoreCase = true) && asset.browserDownloadUrl.isNotBlank()
@@ -179,31 +192,50 @@ class AppUpdateChecker(
                 .filterNot { it.name.contains("debug", ignoreCase = true) }
                 .ifEmpty { apkAssets }
 
+            val candidatePool = selectEditionPool(releaseFirstPool, preferredEdition)
+
             // 1. Ưu tiên APK khớp đúng ABI thiết bị theo thứ tự ưu tiên hệ thống
             for (abi in supportedAbis) {
                 val normalizedAbi = abi.trim().lowercase()
                 if (normalizedAbi.isEmpty()) continue
-                val abiMatch = releaseFirstPool.firstOrNull {
+                val abiMatch = candidatePool.firstOrNull {
                     it.name.lowercase().contains(normalizedAbi)
                 }
                 if (abiMatch != null) return abiMatch.toUpdateAssetInfo()
             }
 
             // 2. Fallback sang universal APK
-            val universalMatch = releaseFirstPool.firstOrNull {
+            val universalMatch = candidatePool.firstOrNull {
                 it.name.contains("universal", ignoreCase = true)
             }
             if (universalMatch != null) return universalMatch.toUpdateAssetInfo()
 
             // 3. Fallback cuối: APK đầu tiên không chứa ABI khác (hoặc bất kỳ APK nào nếu chỉ có 1)
-            val genericMatch = releaseFirstPool.firstOrNull { asset ->
+            val genericMatch = candidatePool.firstOrNull { asset ->
                 val lower = asset.name.lowercase()
                 !lower.contains("arm64-v8a") &&
                     !lower.contains("armeabi-v7a") &&
                     !lower.contains("x86_64") &&
                     !lower.contains("x86")
             }
-            return (genericMatch ?: releaseFirstPool.first()).toUpdateAssetInfo()
+            return (genericMatch ?: candidatePool.first()).toUpdateAssetInfo()
+        }
+
+        private fun selectEditionPool(
+            pool: List<GitHubAssetDto>,
+            preferredEdition: String?
+        ): List<GitHubAssetDto> {
+            val edition = preferredEdition?.trim()?.lowercase().orEmpty()
+            if (edition.isEmpty()) return pool
+
+            val exactMatches = pool.filter { matchesEdition(it.name, edition) }
+            if (exactMatches.isNotEmpty()) return exactMatches
+
+            val otherEditions = KNOWN_EDITIONS.filterNot { it == edition }
+            val untaggedMatches = pool.filter { asset ->
+                otherEditions.none { other -> matchesEdition(asset.name, other) }
+            }
+            return untaggedMatches.ifEmpty { pool }
         }
 
         private fun GitHubAssetDto.toUpdateAssetInfo(): UpdateAssetInfo = UpdateAssetInfo(

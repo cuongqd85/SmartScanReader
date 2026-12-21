@@ -286,6 +286,15 @@ class SettingsViewModel(
     }
 
     fun refreshOfflineModelStatus() {
+        if (!BuildConfig.HAS_OFFLINE_TRANSLATE) {
+            _uiState.update {
+                it.copy(
+                    offlineModelState = OfflineModelState.NOT_DOWNLOADED,
+                    offlineModelError = null
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             val downloaded = offlineTranslator.isModelDownloaded()
             _uiState.update {
@@ -302,6 +311,16 @@ class SettingsViewModel(
     }
 
     fun downloadOfflineModel() {
+        if (!BuildConfig.HAS_OFFLINE_TRANSLATE) {
+            _uiState.update {
+                it.copy(
+                    offlineModelState = OfflineModelState.NOT_DOWNLOADED,
+                    offlineModelError = null,
+                    statusMessage = "Bản Siêu nhẹ dùng Dịch AI Online. Hãy cài bản Full Offline nếu cần dịch không mạng."
+                )
+            }
+            return
+        }
         if (_uiState.value.offlineModelState == OfflineModelState.DOWNLOADING) return
         viewModelScope.launch {
             _uiState.update {
@@ -1124,7 +1143,8 @@ class SettingsViewModel(
             }
             val result = checker.checkLatestRelease(
                 currentVersion = BuildConfig.VERSION_NAME,
-                supportedAbis = Build.SUPPORTED_ABIS.toList()
+                supportedAbis = Build.SUPPORTED_ABIS.toList(),
+                preferredEdition = BuildConfig.APP_EDITION
             )
             settingsDataStore.setLastUpdateCheckMs(System.currentTimeMillis())
             when (result) {

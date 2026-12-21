@@ -148,4 +148,124 @@ class AppUpdateCheckerTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun selectsEditionSpecificApkWhenStandardOrFullPresent() {
+        val assets = listOf(
+            GitHubAssetDto(
+                name = "app-full-arm64-v8a-release.apk",
+                size = 12_000_000L,
+                browserDownloadUrl = "https://example.com/full-arm64.apk"
+            ),
+            GitHubAssetDto(
+                name = "app-full-universal-release.apk",
+                size = 14_000_000L,
+                browserDownloadUrl = "https://example.com/full-universal.apk"
+            ),
+            GitHubAssetDto(
+                name = "app-standard-arm64-v8a-release.apk",
+                size = 5_000_000L,
+                browserDownloadUrl = "https://example.com/standard-arm64.apk"
+            ),
+            GitHubAssetDto(
+                name = "app-standard-universal-release.apk",
+                size = 6_000_000L,
+                browserDownloadUrl = "https://example.com/standard-universal.apk"
+            )
+        )
+
+        val standard = AppUpdateChecker.selectBestApkAsset(
+            assets = assets,
+            supportedAbis = listOf("arm64-v8a"),
+            preferredEdition = "standard"
+        )
+        assertEquals("app-standard-arm64-v8a-release.apk", standard?.name)
+
+        val standardUniversal = AppUpdateChecker.selectBestApkAsset(
+            assets = assets,
+            supportedAbis = listOf("x86_64"),
+            preferredEdition = "standard"
+        )
+        assertEquals("app-standard-universal-release.apk", standardUniversal?.name)
+
+        val full = AppUpdateChecker.selectBestApkAsset(
+            assets = assets,
+            supportedAbis = listOf("arm64-v8a"),
+            preferredEdition = "full"
+        )
+        assertEquals("app-full-arm64-v8a-release.apk", full?.name)
+    }
+
+    @Test
+    fun fallsBackToLegacyUntaggedApkWhenReleaseHasNoEditionTags() {
+        val legacyAssets = listOf(
+            GitHubAssetDto(
+                name = "app-armeabi-v7a-release.apk",
+                size = 15_000_000L,
+                browserDownloadUrl = "https://example.com/v7a.apk"
+            ),
+            GitHubAssetDto(
+                name = "app-arm64-v8a-release.apk",
+                size = 18_000_000L,
+                browserDownloadUrl = "https://example.com/arm64.apk"
+            ),
+            GitHubAssetDto(
+                name = "app-universal-release.apk",
+                size = 30_000_000L,
+                browserDownloadUrl = "https://example.com/universal.apk"
+            )
+        )
+
+        assertEquals(
+            "app-arm64-v8a-release.apk",
+            AppUpdateChecker.selectBestApkAsset(
+                assets = legacyAssets,
+                supportedAbis = listOf("arm64-v8a"),
+                preferredEdition = "standard"
+            )?.name
+        )
+        assertEquals(
+            "app-arm64-v8a-release.apk",
+            AppUpdateChecker.selectBestApkAsset(
+                assets = legacyAssets,
+                supportedAbis = listOf("arm64-v8a"),
+                preferredEdition = "full"
+            )?.name
+        )
+    }
+
+    @Test
+    fun editionTokenMatchingAvoidsFalseSubstringHits() {
+        assertTrue(AppUpdateChecker.matchesEdition("SmartScan-v1.8.0-full-arm64-v8a.apk", "full"))
+        assertTrue(AppUpdateChecker.matchesEdition("app-standard-release.apk", "standard"))
+        assertFalse(AppUpdateChecker.matchesEdition("app-useful-arm64-v8a-release.apk", "full"))
+        assertFalse(AppUpdateChecker.matchesEdition("app-nonstandard-release.apk", "standard"))
+    }
+
+    @Test
+    fun cleanupStaleUpdateApksDeletesOnlyApkAndPartFiles() {
+        val dir = kotlin.io.path.createTempDirectory("smartscan_updates_test").toFile()
+        try {
+            val staleApk = File(dir, "old-v1.7.0.apk").apply { writeText("apk") }
+            val stalePart = File(dir, "partial-v1.8.0.apk.part").apply { writeText("part") }
+            val unrelated = File(dir, "keep.txt").apply { writeText("keep") }
+            val nestedDir = File(dir, "nested").apply { mkdirs() }
+            val nestedApk = File(nestedDir, "sub.apk").apply { writeText("sub") }
+
+            val downloader = AppUpdateDownloader(updatesDir = dir)
+            val deletedCount = downloader.cleanupStaleUpdateApks()
+
+            assertEquals(2, deletedCount)
+            assertFalse(staleApk.exists())
+            assertFalse(stalePart.exists())
+            assertTrue(unrelated.exists())
+            assertTrue(nestedApk.exists())
+
+            // Gọi trên thư mục không tồn tại không được ném lỗi
+            val missingDir = File(dir, "does-not-exist")
+            assertEquals(0, AppUpdateDownloader(updatesDir = missingDir).cleanupStaleUpdateApks())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

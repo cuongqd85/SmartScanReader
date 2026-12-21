@@ -11,14 +11,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
-interface OfflineTranslator {
-    suspend fun isModelDownloaded(): Boolean
-    suspend fun downloadModel(requireWifi: Boolean = false): Result<Unit>
-    suspend fun deleteModel(): Result<Unit>
-    suspend fun translateEnToVi(text: String, autoDownloadIfNeeded: Boolean = false): Result<String>
-    fun close()
-}
-
 class MlKitTranslator : OfflineTranslator {
 
     private val modelManager: RemoteModelManager by lazy { RemoteModelManager.getInstance() }
@@ -107,8 +99,4 @@ class MlKitTranslator : OfflineTranslator {
             translator = null
         }
     }
-
-    class OfflineModelNotDownloadedException : IllegalStateException(
-        "Chưa tải gói dịch Offline Anh–Việt. Hãy vào Cài đặt để tải gói dịch offline (~30MB) hoặc nhập Gemini API Key."
-    )
 }

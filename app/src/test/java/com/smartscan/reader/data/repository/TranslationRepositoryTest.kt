@@ -9,7 +9,7 @@ import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.data.local.entity.TranslationCacheEntity
 import com.smartscan.reader.data.remote.GeminiTranslationApi
 import com.smartscan.reader.domain.translate.HybridTranslationService
-import com.smartscan.reader.domain.translate.MlKitTranslator
+import com.smartscan.reader.domain.translate.OfflineModelNotDownloadedException
 import com.smartscan.reader.domain.translate.OfflineTranslator
 import com.smartscan.reader.domain.translate.SentenceExplanation
 import com.smartscan.reader.domain.translate.TranslationProvider
@@ -164,7 +164,7 @@ class TranslationRepositoryTest {
         override suspend fun translateEnToVi(text: String, autoDownloadIfNeeded: Boolean): Result<String> {
             calls++
             if (!downloaded && !autoDownloadIfNeeded) {
-                return Result.failure(MlKitTranslator.OfflineModelNotDownloadedException())
+                return Result.failure(OfflineModelNotDownloadedException())
             }
             return translateResult
         }

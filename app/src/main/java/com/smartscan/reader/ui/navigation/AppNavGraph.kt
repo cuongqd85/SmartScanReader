@@ -223,7 +223,8 @@ fun AppNavGraph(
         container.settingsDataStore.setLastUpdateCheckMs(now)
         val result = container.appUpdateChecker.checkLatestRelease(
             currentVersion = BuildConfig.VERSION_NAME,
-            supportedAbis = Build.SUPPORTED_ABIS.toList()
+            supportedAbis = Build.SUPPORTED_ABIS.toList(),
+            preferredEdition = BuildConfig.APP_EDITION
         )
         if (result is UpdateCheckResult.UpdateAvailable &&
             result.info.versionTag != settings.skippedUpdateVersion
@@ -323,7 +324,7 @@ fun AppNavGraph(
                             settingsDataStore = container.settingsDataStore,
                             documentRepository = container.documentRepository,
                             translationRepository = container.translationRepository,
-                            offlineTranslator = container.mlKitTranslator,
+                            offlineTranslator = container.offlineTranslator,
                             geminiApi = container.geminiClient,
                             aiGateway = container.aiServiceGateway,
                             ttsManager = container.ttsManager,

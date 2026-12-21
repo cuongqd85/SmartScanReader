@@ -54,8 +54,8 @@ android {
         applicationId = "com.smartscan.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 12
-        versionName = "1.7.0"
+        versionCode = 13
+        versionName = "1.8.0"
 
         buildConfigField("String", "BUILD_TIME_LABEL", "\"$buildTimeLabel\"")
         buildConfigField("String", "GDRIVE_OAUTH_CLIENT_ID", "\"${gdriveOAuthClientId.replace("\"", "\\\"")}\"")
@@ -63,6 +63,20 @@ android {
         buildConfigField("String", "DROPBOX_OAUTH_CLIENT_ID", "\"${dropboxOAuthClientId.replace("\"", "\\\"")}\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    flavorDimensions += "edition"
+    productFlavors {
+        create("standard") {
+            dimension = "edition"
+            buildConfigField("Boolean", "HAS_OFFLINE_TRANSLATE", "false")
+            buildConfigField("String", "APP_EDITION", "\"standard\"")
+        }
+        create("full") {
+            dimension = "edition"
+            buildConfigField("Boolean", "HAS_OFFLINE_TRANSLATE", "true")
+            buildConfigField("String", "APP_EDITION", "\"full\"")
+        }
     }
 
     if (hasReleaseSigning) {
@@ -109,9 +123,17 @@ android {
         buildConfig = true
     }
 
+    @Suppress("UnstableApiUsage")
+    androidResources {
+        localeFilters += listOf("vi", "en")
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 }
@@ -155,7 +177,7 @@ dependencies {
 
     implementation(libs.mlkit.document.scanner)
     implementation(libs.mlkit.text.recognition)
-    implementation(libs.mlkit.translate)
+    add("fullImplementation", libs.mlkit.translate)
 
     implementation(libs.okhttp)
     implementation(libs.okhttp.logging)

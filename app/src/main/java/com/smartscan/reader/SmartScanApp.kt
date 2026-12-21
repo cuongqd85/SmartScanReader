@@ -28,7 +28,8 @@ import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.share.IncomingShareHandler
 import com.smartscan.reader.domain.translate.HybridTranslationService
-import com.smartscan.reader.domain.translate.MlKitTranslator
+import com.smartscan.reader.domain.translate.OfflineTranslator
+import com.smartscan.reader.domain.translate.OfflineTranslatorFactory
 import com.smartscan.reader.domain.tts.AiVoiceTtsManager
 import com.smartscan.reader.domain.tts.EnglishTtsManager
 import com.smartscan.reader.domain.update.AppUpdateChecker
@@ -124,12 +125,12 @@ class AppContainer(application: Application) {
         )
     }
 
-    val mlKitTranslator: MlKitTranslator by lazy { MlKitTranslator() }
+    val offlineTranslator: OfflineTranslator by lazy { OfflineTranslatorFactory.create() }
 
     val hybridTranslationService: HybridTranslationService by lazy {
         HybridTranslationService(
             geminiApi = geminiClient,
-            offlineTranslator = mlKitTranslator,
+            offlineTranslator = offlineTranslator,
             settingsProvider = { settingsDataStore.getSettings() },
             aiGateway = aiServiceGateway
         )
@@ -257,6 +258,7 @@ class SmartScanApp : Application() {
         container = AppContainer(this)
         // Tự động mã hóa gemini_api_key plaintext cũ bằng Android Keystore ngay khi khởi chạy.
         container.applicationScope.launch {
+            runCatching { container.appUpdateDownloader.cleanupStaleUpdateApks() }
             runCatching { container.settingsDataStore.migratePlaintextSecretsIfNeeded() }
             runCatching {
                 container.cloudUploadManager.loadInitialQueue()
@@ -274,7 +276,7 @@ class SmartScanApp : Application() {
         if (::container.isInitialized) {
             container.aiVoiceTtsManager.stopPlayback()
             container.ttsManager.shutdown()
-            container.mlKitTranslator.close()
+            container.offlineTranslator.close()
         }
         super.onTerminate()
     }

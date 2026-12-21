@@ -1,5 +1,6 @@
 package com.smartscan.reader.domain.ocr
 
+import com.google.mlkit.common.MlKitException
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
@@ -67,10 +68,39 @@ class MlKitOcrEngine(
             } finally {
                 if (!bitmap.isRecycled) bitmap.recycle()
             }
+        }.recoverCatching { err ->
+            throw mapOcrError(err)
         }
     }
 
     override fun close() {
         runCatching { recognizer.close() }
+    }
+
+    companion object {
+        internal const val MODULE_DOWNLOADING_MESSAGE =
+            "Google Play Services đang tải module nhận diện chữ (OCR) lần đầu. Vui lòng giữ kết nối mạng, đợi vài giây rồi thử lại."
+
+        internal fun isModuleUnavailableError(errorCode: Int?, message: String?): Boolean {
+            if (errorCode == MlKitException.UNAVAILABLE) return true
+            val msg = message.orEmpty().lowercase()
+            return msg.contains("waiting for") ||
+                msg.contains("optional module") ||
+                msg.contains("ocr module") ||
+                msg.contains("dynamite") ||
+                msg.contains("download") ||
+                msg.contains("not yet available") ||
+                msg.contains("not installed") ||
+                msg.contains("play services")
+        }
+
+        internal fun mapOcrError(error: Throwable): Throwable {
+            val errorCode = (error as? MlKitException)?.errorCode
+            return if (isModuleUnavailableError(errorCode, error.message)) {
+                IllegalStateException(MODULE_DOWNLOADING_MESSAGE, error)
+            } else {
+                error
+            }
+        }
     }
 }

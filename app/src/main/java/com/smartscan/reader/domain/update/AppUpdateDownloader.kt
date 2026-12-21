@@ -41,6 +41,25 @@ class AppUpdateDownloader(
     private val httpClient: OkHttpClient = defaultHttpClient()
 ) {
 
+    /**
+     * Dọn các file `.apk` / `.part` cũ còn sót lại trong `cacheDir/updates/`.
+     * @return số file đã xóa thành công.
+     */
+    fun cleanupStaleUpdateApks(): Int {
+        if (!updatesDir.exists() || !updatesDir.isDirectory) return 0
+        var deleted = 0
+        updatesDir.listFiles()?.forEach { file ->
+            val isUpdateArtifact = file.isFile && (
+                file.name.endsWith(".apk", ignoreCase = true) ||
+                    file.name.endsWith(".part", ignoreCase = true)
+                )
+            if (isUpdateArtifact && runCatching { file.delete() }.getOrDefault(false)) {
+                deleted++
+            }
+        }
+        return deleted
+    }
+
     fun downloadApk(
         asset: UpdateAssetInfo,
         versionTag: String

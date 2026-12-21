@@ -1245,99 +1245,110 @@ fun SettingsScreen(
             SettingsCard(
                 icon = Icons.Rounded.Translate,
                 title = "Dịch Offline Anh – Việt (ML Kit)",
-                subtitle = "Tự động dùng khi không có Gemini API Key hoặc mất kết nối mạng (~30 MB)."
-            ) {
-                val modelStatusLabel = when (state.offlineModelState) {
-                    OfflineModelState.DOWNLOADED -> "Đã tải sẵn sàng trên máy"
-                    OfflineModelState.NOT_DOWNLOADED -> "Chưa tải gói ngôn ngữ"
-                    OfflineModelState.DOWNLOADING -> "Đang tải gói Anh – Việt..."
-                    OfflineModelState.ERROR -> "Tải thất bại"
-                    OfflineModelState.UNKNOWN -> "Đang kiểm tra..."
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
-                                Icons.Rounded.CloudDone
-                            } else {
-                                Icons.Rounded.CloudDownload
-                            },
-                            contentDescription = null,
-                            tint = if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Text(
-                            text = modelStatusLabel,
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    }
-                    IconButton(
-                        onClick = { viewModel.refreshOfflineModelStatus() },
-                        enabled = state.offlineModelState != OfflineModelState.DOWNLOADING
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Kiểm tra lại trạng thái gói dịch"
-                        )
-                    }
-                }
-
-                state.offlineModelError?.let { err ->
-                    Spacer(modifier = Modifier.height(8.dp))
-                    StatusBanner(isError = true, message = err)
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
-                    OutlinedButton(
-                        onClick = { viewModel.deleteOfflineModel() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Xóa gói dịch Offline", color = MaterialTheme.colorScheme.error)
-                    }
+                subtitle = if (BuildConfig.HAS_OFFLINE_TRANSLATE) {
+                    "Tự động dùng khi không có AI API Key hoặc mất kết nối mạng (~30 MB)."
                 } else {
-                    Button(
-                        onClick = { viewModel.downloadOfflineModel() },
-                        enabled = state.offlineModelState != OfflineModelState.DOWNLOADING,
-                        modifier = Modifier.fillMaxWidth()
+                    "Bản Siêu nhẹ không kèm gói dịch Offline để giảm dung lượng APK."
+                }
+            ) {
+                if (!BuildConfig.HAS_OFFLINE_TRANSLATE) {
+                    StatusBanner(
+                        isError = false,
+                        message = "Đang dùng bản Standard (Siêu nhẹ) — ưu tiên Dịch AI Online. Nếu cần dịch không mạng, bạn có thể cài đè bản Full Offline từ GitHub Releases (giữ nguyên toàn bộ dữ liệu)."
+                    )
+                } else {
+                    val modelStatusLabel = when (state.offlineModelState) {
+                        OfflineModelState.DOWNLOADED -> "Đã tải sẵn sàng trên máy"
+                        OfflineModelState.NOT_DOWNLOADED -> "Chưa tải gói ngôn ngữ"
+                        OfflineModelState.DOWNLOADING -> "Đang tải gói Anh – Việt..."
+                        OfflineModelState.ERROR -> "Tải thất bại"
+                        OfflineModelState.UNKNOWN -> "Đang kiểm tra..."
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (state.offlineModelState == OfflineModelState.DOWNLOADING) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Đang tải gói Anh – Việt...")
-                        } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Icon(
-                                imageVector = Icons.Rounded.CloudDownload,
+                                imageVector = if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
+                                    Icons.Rounded.CloudDone
+                                } else {
+                                    Icons.Rounded.CloudDownload
+                                },
                                 contentDescription = null,
+                                tint = if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = modelStatusLabel,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                        IconButton(
+                            onClick = { viewModel.refreshOfflineModelStatus() },
+                            enabled = state.offlineModelState != OfflineModelState.DOWNLOADING
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Kiểm tra lại trạng thái gói dịch"
+                            )
+                        }
+                    }
+
+                    state.offlineModelError?.let { err ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        StatusBanner(isError = true, message = err)
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    if (state.offlineModelState == OfflineModelState.DOWNLOADED) {
+                        OutlinedButton(
+                            onClick = { viewModel.deleteOfflineModel() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Tải gói dịch Offline Anh – Việt")
+                            Text("Xóa gói dịch Offline", color = MaterialTheme.colorScheme.error)
+                        }
+                    } else {
+                        Button(
+                            onClick = { viewModel.downloadOfflineModel() },
+                            enabled = state.offlineModelState != OfflineModelState.DOWNLOADING,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (state.offlineModelState == OfflineModelState.DOWNLOADING) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Đang tải gói Anh – Việt...")
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudDownload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Tải gói dịch Offline Anh – Việt")
+                            }
                         }
                     }
                 }
@@ -1678,7 +1689,10 @@ fun SettingsScreen(
                     }
                 }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
-                InfoRow(label = "Phiên bản", value = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                InfoRow(
+                    label = "Phiên bản",
+                    value = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • ${if (BuildConfig.HAS_OFFLINE_TRANSLATE) "Full Offline" else "Standard"}"
+                )
                 Spacer(modifier = Modifier.height(6.dp))
                 InfoRow(label = "Cập nhật lúc", value = BuildConfig.BUILD_TIME_LABEL)
             }

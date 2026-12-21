@@ -215,7 +215,10 @@ class HybridTranslationService(
         hasApiKey: Boolean
     ): Throwable {
         val msg = when {
-            hasApiKey && aiError != null && offlineError is MlKitTranslator.OfflineModelNotDownloadedException -> {
+            hasApiKey && aiError != null && offlineError is OfflineTranslateUnavailableException -> {
+                "Không dịch được bằng AI (${aiError.message ?: "lỗi mạng"}). Bản Siêu nhẹ không kèm dịch Offline — hãy kiểm tra mạng/API Key hoặc cài bản Full Offline."
+            }
+            hasApiKey && aiError != null && offlineError is OfflineModelNotDownloadedException -> {
                 "Không dịch được bằng AI (${aiError.message ?: "lỗi mạng"}) và chưa tải gói dịch Offline trong Cài đặt."
             }
             hasApiKey && aiError != null -> {

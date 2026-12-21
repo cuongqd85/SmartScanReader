@@ -14,7 +14,7 @@ androidxDataStore = "1.1.4"
 room = "2.8.5"
 
 mlkitDocumentScanner = "16.0.0"
-mlkitTextRecognition = "16.0.1"
+mlkitTextRecognition = "19.0.1"
 mlkitTranslate = "17.0.3"
 
 okhttp = "4.12.0"
@@ -55,7 +55,7 @@ androidx-room-ktx = { module = "androidx.room:room-ktx", version.ref = "room" }
 androidx-room-compiler = { module = "androidx.room:room-compiler", version.ref = "room" }
 
 mlkit-document-scanner = { module = "com.google.android.gms:play-services-mlkit-document-scanner", version.ref = "mlkitDocumentScanner" }
-mlkit-text-recognition = { module = "com.google.mlkit:text-recognition", version.ref = "mlkitTextRecognition" }
+mlkit-text-recognition = { module = "com.google.android.gms:play-services-mlkit-text-recognition", version.ref = "mlkitTextRecognition" }
 mlkit-translate = { module = "com.google.mlkit:translate", version.ref = "mlkitTranslate" }
 
 okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
