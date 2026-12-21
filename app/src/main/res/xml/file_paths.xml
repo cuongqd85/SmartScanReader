@@ -3,4 +3,5 @@
     <files-path name="documents" path="documents/" />
     <cache-path name="exports" path="exports/" />
     <cache-path name="updates" path="updates/" />
+    <cache-path name="incoming_shares" path="incoming_shares/" />
 </paths>

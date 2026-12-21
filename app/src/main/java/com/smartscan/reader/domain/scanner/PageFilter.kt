@@ -5,6 +5,7 @@ enum class PageFilter(
     val shortLabel: String
 ) {
     ORIGINAL("Gốc", "Gốc"),
+    SHARP_TEXT("Sắc nét văn bản", "Sắc nét"),
     MAGIC_COLOR("Magic Color", "Màu scan"),
     BW_DOCUMENT("Trắng đen sắc nét", "Đen trắng"),
     GRAYSCALE("Thang xám", "Xám");

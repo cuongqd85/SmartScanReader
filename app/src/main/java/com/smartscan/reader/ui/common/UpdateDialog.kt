@@ -103,6 +103,16 @@ fun UpdateAvailableDialog(
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary
                 )
+                Text(
+                    text = buildString {
+                        append("Bản đang cài: ${BuildConfig.BUILD_TIME_LABEL}")
+                        if (updateInfo.publishedAtLabel.isNotBlank()) {
+                            append("\nPhát hành bản mới: ${updateInfo.publishedAtLabel} (UTC+7)")
+                        }
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerLow,

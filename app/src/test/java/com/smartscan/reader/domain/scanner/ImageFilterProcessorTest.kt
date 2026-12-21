@@ -160,4 +160,120 @@ class ImageFilterProcessorTest {
     fun mismatchedPixelArrayThrowsException() {
         ImageFilterProcessor.applyFilterPixels(IntArray(3), 2, 2, PageFilter.MAGIC_COLOR)
     }
+
+    @Test
+    fun unsharpMaskEnhancesTextEdgeWhileIgnoringLowAmplitudePaperNoise() {
+        val width = 48
+        val height = 48
+        val src = IntArray(width * height) { idx ->
+            val x = idx % width
+            val y = idx / width
+            when {
+                // Biên chữ mờ ở giữa ảnh (từ 220 xuống 100 rồi 40)
+                x == 24 && y in 10..38 -> argb(255, 60, 60, 60)
+                x == 23 && y in 10..38 -> argb(255, 130, 130, 130)
+                x == 25 && y in 10..38 -> argb(255, 130, 130, 130)
+                // Nhiễu hạt nhẹ ±2 trên nền giấy trắng ở bên trái
+                x < 12 && (x + y) % 2 == 0 -> argb(255, 240, 240, 240)
+                x < 12 -> argb(255, 242, 242, 242)
+                else -> argb(255, 241, 241, 241)
+            }
+        }
+
+        val out = ImageFilterProcessor.applyUnsharpMaskLuminance(
+            source = src,
+            width = width,
+            height = height,
+            amount = 1.5f,
+            threshold = 7
+        )
+
+        // Vùng nền giấy nhiễu nhẹ dưới ngưỡng phải giữ nguyên tuyệt đối
+        for (y in 4 until height - 4) {
+            for (x in 2 until 10) {
+                assertEquals(
+                    "Low-amplitude paper noise should stay untouched at ($x,$y)",
+                    src[y * width + x],
+                    out[y * width + x]
+                )
+            }
+        }
+
+        // Lõi nét chữ phải tối sâu hơn sau khi USM làm sắc biên
+        val originalCore = red(src[20 * width + 24])
+        val sharpenedCore = red(out[20 * width + 24])
+        assertTrue(
+            "Expected darker sharpened text core: orig=$originalCore, sharp=$sharpenedCore",
+            sharpenedCore < originalCore
+        )
+    }
+
+    @Test
+    fun sharpTextFilterWhitensShadowPreservesStampAndSharpensEdges() {
+        val width = 64
+        val height = 64
+        val src = IntArray(width * height) { idx ->
+            val x = idx % width
+            val y = idx / width
+            val bg = (238 - (x * 80) / width).coerceIn(150, 238)
+            when {
+                x in 14..16 && y in 16..46 -> argb(255, 45, 45, 45)
+                x in 40..48 && y in 24..32 -> argb(255, 195, 35, 35) // Con dấu đỏ
+                else -> argb(255, bg, (bg * 0.97f).toInt(), (bg * 0.92f).toInt())
+            }
+        }
+
+        val out = ImageFilterProcessor.applyFilterPixels(src, width, height, PageFilter.SHARP_TEXT)
+        val shadowPaper = out[10 * width + 58]
+        val stampPx = out[28 * width + 44]
+        val textCore = out[30 * width + 15]
+
+        assertTrue("Paper in shadow should brighten >= 235, got R=${red(shadowPaper)}", red(shadowPaper) >= 235)
+        assertTrue("Red stamp should stay red", red(stampPx) > green(stampPx) + 100)
+        assertTrue("Text ink should remain sharp and dark, got R=${red(textCore)}", red(textCore) < 55)
+    }
+
+    @Test
+    fun estimateSkewAngleDetectsTiltedTextLinesAndLeavesStraightOrBlankPagesAtZero() {
+        val width = 200
+        val height = 200
+
+        // 1. Trang trống -> 0°
+        val blank = IntArray(width * height) { argb(255, 250, 250, 250) }
+        assertEquals(0f, ImageFilterProcessor.estimateSkewAngleDegrees(blank, width, height), 0.01f)
+
+        // 2. Các dòng văn bản nằm ngang thẳng -> 0°
+        val straight = IntArray(width * height) { idx ->
+            val x = idx % width
+            val y = idx / width
+            if (x in 20..180 && y in 30..170 && y % 20 in 0..2) {
+                argb(255, 20, 20, 20)
+            } else {
+                argb(255, 248, 248, 248)
+            }
+        }
+        assertEquals(0f, ImageFilterProcessor.estimateSkewAngleDegrees(straight, width, height), 0.01f)
+
+        // 3. Các dòng nghiêng +3.5° -> góc bù khoảng -3.5° (sai số <= 1.0°)
+        val rad = Math.toRadians(3.5)
+        val sinA = kotlin.math.sin(rad)
+        val cosA = kotlin.math.cos(rad)
+        val tilted = IntArray(width * height) { idx ->
+            val x = idx % width - 100.0
+            val y = idx / width - 100.0
+            val ry = -sinA * x + cosA * y + 100.0
+            val rx = cosA * x + sinA * y + 100.0
+            val rowMod = kotlin.math.floor(ry).toInt()
+            if (rx in 20.0..180.0 && ry in 30.0..170.0 && ((rowMod % 20) + 20) % 20 in 0..2) {
+                argb(255, 20, 20, 20)
+            } else {
+                argb(255, 248, 248, 248)
+            }
+        }
+        val detected = ImageFilterProcessor.estimateSkewAngleDegrees(tilted, width, height)
+        assertTrue(
+            "Expected deskew correction angle near -3.5° (CCW), got $detected°",
+            kotlin.math.abs(detected + 3.5f) <= 1.0f
+        )
+    }
 }

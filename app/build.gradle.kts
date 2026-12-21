@@ -1,4 +1,8 @@
 import java.io.File
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.Properties
 
 plugins {
@@ -35,6 +39,9 @@ val hasReleaseSigning = releaseStoreFile != null &&
     releaseKeyAlias != null &&
     releaseKeyPassword != null
 
+val buildTimeLabel: String = ZonedDateTime.now(ZoneId.of("Asia/Ho_Chi_Minh"))
+    .format(DateTimeFormatter.ofPattern("HH'h'mm, dd/MM/yy", Locale.ENGLISH))
+
 android {
     namespace = "com.smartscan.reader"
     compileSdk = 36
@@ -43,8 +50,10 @@ android {
         applicationId = "com.smartscan.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.3.0"
+        versionCode = 9
+        versionName = "1.4.0"
+
+        buildConfigField("String", "BUILD_TIME_LABEL", "\"$buildTimeLabel\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -106,6 +115,7 @@ kotlin {
 
 ksp {
     arg("room.generateKotlin", "true")
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {

@@ -23,6 +23,13 @@ object OcrSource {
     const val GEMINI = "GEMINI"
 }
 
+object CloudSyncStatus {
+    const val LOCAL_ONLY = "LOCAL_ONLY"
+    const val UPLOADING = "UPLOADING"
+    const val SYNCED = "SYNCED"
+    const val FAILED = "FAILED"
+}
+
 @Entity(
     tableName = "documents",
     indices = [
@@ -39,7 +46,11 @@ data class DocumentEntity(
     val sourceType: String,
     val folderName: String = "",
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val docCategory: String = "",
+    val aiSummary: String = "",
+    val cloudSyncStatus: String = CloudSyncStatus.LOCAL_ONLY,
+    val cloudRemotePath: String = ""
 )
 
 @Entity(
@@ -67,7 +78,9 @@ data class PageEntity(
     val imageHeight: Int = 0,
     val originalImagePath: String = "",
     val filterType: String = "ORIGINAL",
-    val rotationDegrees: Int = 0
+    val rotationDegrees: Int = 0,
+    val qualityScore: Int = -1,
+    val qualityIssues: String = ""
 )
 
 @Entity(

@@ -1,5 +1,7 @@
 package com.smartscan.reader.ui.navigation
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -25,6 +27,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -36,15 +39,20 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.smartscan.reader.AppContainer
 import com.smartscan.reader.BuildConfig
+import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.share.IncomingSharePayload
 import com.smartscan.reader.domain.update.AppUpdateInfo
 import com.smartscan.reader.domain.update.UpdateCheckResult
 import com.smartscan.reader.domain.update.UpdateDownloadState
+import com.smartscan.reader.ui.common.BusyProgressDialog
 import com.smartscan.reader.ui.common.UpdateAvailableDialog
 import com.smartscan.reader.ui.library.LibraryScreen
 import com.smartscan.reader.ui.library.LibraryViewModel
 import com.smartscan.reader.ui.settings.SettingsScreen
 import com.smartscan.reader.ui.settings.SettingsViewModel
+import com.smartscan.reader.ui.share.IncomingShareSheet
 import com.smartscan.reader.ui.viewer.DocumentDetailScreen
 import com.smartscan.reader.ui.viewer.DocumentDetailViewModel
 import com.smartscan.reader.ui.vocab.VocabScreen
@@ -65,7 +73,11 @@ private val topLevelDestinations = listOf(
 )
 
 @Composable
-fun AppNavGraph(container: AppContainer) {
+fun AppNavGraph(
+    container: AppContainer,
+    incomingShareIntent: Intent? = null,
+    onConsumeIncomingShareIntent: () -> Unit = {}
+) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
@@ -75,9 +87,32 @@ fun AppNavGraph(container: AppContainer) {
 
     val scope = rememberCoroutineScope()
     val globalSnackbarHostState = remember { SnackbarHostState() }
+    val allDocuments by container.documentRepository.observeAllDocuments()
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val appSettings by container.settingsDataStore.settingsFlow
+        .collectAsStateWithLifecycle(initialValue = com.smartscan.reader.data.local.AppSettings())
     var autoUpdateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var autoDownloadState by remember { mutableStateOf<UpdateDownloadState>(UpdateDownloadState.Idle) }
     var autoDownloadJob by remember { mutableStateOf<Job?>(null) }
+    var sharePayload by remember { mutableStateOf<IncomingSharePayload?>(null) }
+    var shareBusyMessage by remember { mutableStateOf<String?>(null) }
+
+    // Dọn dẹp thư mục chia sẻ tạm quá 24 giờ
+    LaunchedEffect(Unit) {
+        container.incomingShareHandler.cleanupStaleSessions()
+    }
+
+    // Xử lý Share Intent (onCreate & onNewIntent): sao chép stream content:// ngay lập tức
+    LaunchedEffect(incomingShareIntent) {
+        val intent = incomingShareIntent ?: return@LaunchedEffect
+        onConsumeIncomingShareIntent()
+        shareBusyMessage = "Đang nhận tệp chia sẻ..."
+        val parsed = container.incomingShareHandler.handleIntent(intent)
+        shareBusyMessage = null
+        if (parsed != null) {
+            sharePayload = parsed
+        }
+    }
 
     // Đồng bộ cấu hình TTS toàn cục
     LaunchedEffect(Unit) {
@@ -253,6 +288,157 @@ fun AppNavGraph(container: AppContainer) {
                 }
             }
         }
+    }
+
+    sharePayload?.let { payload ->
+        IncomingShareSheet(
+            payload = payload,
+            existingDocuments = allDocuments,
+            defaultAutoEnhance = appSettings.autoEnhanceTextOnImport,
+            isBusy = shareBusyMessage != null,
+            onRotateItem = { target ->
+                if (payload is IncomingSharePayload.Images) {
+                    scope.launch {
+                        shareBusyMessage = "Đang xoay ảnh..."
+                        val rotated = container.incomingShareHandler.rotateSharedImage(target, clockwise = true)
+                        shareBusyMessage = null
+                        sharePayload = payload.copy(
+                            items = payload.items.map { if (it.id == rotated.id) rotated else it }
+                        )
+                    }
+                }
+            },
+            onMoveItem = { from, to ->
+                if (payload is IncomingSharePayload.Images &&
+                    from in payload.items.indices &&
+                    to in payload.items.indices &&
+                    from != to
+                ) {
+                    val mutable = payload.items.toMutableList()
+                    val moved = mutable.removeAt(from)
+                    mutable.add(to, moved)
+                    sharePayload = payload.copy(items = mutable)
+                }
+            },
+            onRemoveItem = { itemId ->
+                if (payload is IncomingSharePayload.Images && payload.items.size > 1) {
+                    sharePayload = payload.copy(
+                        items = payload.items.filterNot { it.id == itemId }
+                    )
+                }
+            },
+            onConfirmImagesNew = { title, autoEnhance ->
+                if (payload is IncomingSharePayload.Images) {
+                    scope.launch {
+                        shareBusyMessage = "Đang tạo tài liệu từ ảnh chia sẻ..."
+                        val filter = if (autoEnhance) PageFilter.SHARP_TEXT else PageFilter.ORIGINAL
+                        val res = container.documentRepository.saveScannedDocument(
+                            title = title,
+                            pageStreamProviders = payload.items.map { item -> { item.file.inputStream() } },
+                            initialFilter = filter,
+                            autoDeskew = autoEnhance,
+                            onProgress = { cur, tot ->
+                                shareBusyMessage = "Đang xử lý ảnh $cur/$tot..."
+                            }
+                        )
+                        container.incomingShareHandler.cleanupSession(payload.sessionId)
+                        shareBusyMessage = null
+                        sharePayload = null
+                        res.onSuccess { doc ->
+                            if (appSettings.autoOcrAfterImport) {
+                                container.ocrRepository.enqueueBackgroundOcr(doc.id, OcrMode.MLKIT_OFFLINE)
+                            }
+                            globalSnackbarHostState.showSnackbar("Đã lưu \"${doc.title}\" (${doc.pageCount} trang)")
+                            navController.navigate(Routes.documentDetail(doc.id))
+                        }.onFailure { err ->
+                            globalSnackbarHostState.showSnackbar(err.message ?: "Không thể lưu ảnh chia sẻ.")
+                        }
+                    }
+                }
+            },
+            onConfirmImagesAppend = { docId, autoEnhance ->
+                if (payload is IncomingSharePayload.Images) {
+                    scope.launch {
+                        shareBusyMessage = "Đang thêm ảnh vào tài liệu..."
+                        val filter = if (autoEnhance) PageFilter.SHARP_TEXT else PageFilter.ORIGINAL
+                        val res = container.documentRepository.appendScannedPages(
+                            documentId = docId,
+                            pageStreamProviders = payload.items.map { item -> { item.file.inputStream() } },
+                            initialFilter = filter,
+                            autoDeskew = autoEnhance,
+                            onProgress = { cur, tot ->
+                                shareBusyMessage = "Đang thêm ảnh $cur/$tot..."
+                            }
+                        )
+                        container.incomingShareHandler.cleanupSession(payload.sessionId)
+                        shareBusyMessage = null
+                        sharePayload = null
+                        res.onSuccess { pages ->
+                            if (appSettings.autoOcrAfterImport) {
+                                container.ocrRepository.enqueueBackgroundOcr(
+                                    docId,
+                                    OcrMode.MLKIT_OFFLINE,
+                                    skipAlreadyDone = true
+                                )
+                            }
+                            globalSnackbarHostState.showSnackbar("Đã thêm ${payload.items.size} trang (tổng ${pages.size} trang)")
+                            navController.navigate(
+                                Routes.documentDetail(
+                                    documentId = docId,
+                                    initialPageIndex = (pages.size - payload.items.size).coerceAtLeast(0)
+                                )
+                            )
+                        }.onFailure { err ->
+                            globalSnackbarHostState.showSnackbar(err.message ?: "Không thể thêm ảnh vào tài liệu.")
+                        }
+                    }
+                }
+            },
+            onConfirmPdf = { title ->
+                if (payload is IncomingSharePayload.Pdf) {
+                    scope.launch {
+                        shareBusyMessage = "Đang nhập file PDF chia sẻ..."
+                        val docId = container.documentRepository.newDocumentId()
+                        val res = runCatching {
+                            val imported = container.pdfImportHelper.importPdf(
+                                sourceUri = Uri.fromFile(payload.file),
+                                documentId = docId,
+                                documentDir = container.documentRepository.documentDirectory(docId),
+                                onProgress = { cur, tot ->
+                                    shareBusyMessage = "Đang chuyển trang PDF $cur/$tot..."
+                                }
+                            ).copy(title = title)
+                            container.documentRepository.saveImportedPdf(imported).getOrThrow()
+                        }
+                        container.incomingShareHandler.cleanupSession(payload.sessionId)
+                        shareBusyMessage = null
+                        sharePayload = null
+                        res.onSuccess { doc ->
+                            if (appSettings.autoOcrAfterImport) {
+                                container.ocrRepository.enqueueBackgroundOcr(doc.id, OcrMode.MLKIT_OFFLINE)
+                            }
+                            globalSnackbarHostState.showSnackbar("Đã nhập \"${doc.title}\" (${doc.pageCount} trang)")
+                            navController.navigate(Routes.documentDetail(doc.id))
+                        }.onFailure { err ->
+                            container.documentRepository.documentDirectory(docId).deleteRecursively()
+                            globalSnackbarHostState.showSnackbar(err.message ?: "Không thể nhập file PDF chia sẻ.")
+                        }
+                    }
+                }
+            },
+            onDismiss = {
+                when (payload) {
+                    is IncomingSharePayload.Images -> container.incomingShareHandler.cleanupSession(payload.sessionId)
+                    is IncomingSharePayload.Pdf -> container.incomingShareHandler.cleanupSession(payload.sessionId)
+                    is IncomingSharePayload.Error -> Unit
+                }
+                sharePayload = null
+            }
+        )
+    }
+
+    shareBusyMessage?.let { msg ->
+        BusyProgressDialog(message = msg)
     }
 
     autoUpdateInfo?.let { info ->

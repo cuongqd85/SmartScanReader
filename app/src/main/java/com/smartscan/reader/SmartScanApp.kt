@@ -19,6 +19,7 @@ import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
+import com.smartscan.reader.domain.share.IncomingShareHandler
 import com.smartscan.reader.domain.translate.HybridTranslationService
 import com.smartscan.reader.domain.translate.MlKitTranslator
 import com.smartscan.reader.domain.tts.AiVoiceTtsManager
@@ -67,6 +68,10 @@ class AppContainer(application: Application) {
 
     val smartTitleGenerator: SmartTitleGenerator by lazy {
         SmartTitleGenerator(ocrEngine = mlKitOcrEngine)
+    }
+
+    val incomingShareHandler: IncomingShareHandler by lazy {
+        IncomingShareHandler(context = application)
     }
 
     val appUpdateChecker: AppUpdateChecker by lazy { AppUpdateChecker() }

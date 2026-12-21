@@ -45,6 +45,7 @@ data class AppUpdateInfo(
     val changelog: String,
     val htmlUrl: String,
     val publishedAt: String,
+    val publishedAtLabel: String = ReleaseTimeFormatter.formatIsoToVietnamLabel(publishedAt),
     val asset: UpdateAssetInfo
 )
 
@@ -147,6 +148,7 @@ class AppUpdateChecker(
                 changelog = release.body.trim(),
                 htmlUrl = release.htmlUrl.trim(),
                 publishedAt = release.publishedAt.trim(),
+                publishedAtLabel = ReleaseTimeFormatter.formatIsoToVietnamLabel(release.publishedAt),
                 asset = selectedAsset
             )
             return UpdateCheckResult.UpdateAvailable(info)

@@ -2,13 +2,18 @@ package com.smartscan.reader.domain.scanner
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.Matrix
 import android.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Bộ xử lý hậu kỳ ảnh tài liệu cục bộ:
@@ -30,9 +35,184 @@ object ImageFilterProcessor {
 
         return when (filter) {
             PageFilter.ORIGINAL -> source.copyOf()
+            PageFilter.SHARP_TEXT -> applySharpTextPixels(source, width, height)
             PageFilter.MAGIC_COLOR -> applyMagicColorPixels(source, width, height)
             PageFilter.GRAYSCALE -> applyGrayscalePixels(source, width, height)
             PageFilter.BW_DOCUMENT -> applyBlackAndWhitePixels(source, width, height)
+        }
+    }
+
+    /**
+     * Thuật toán Unsharp Mask (USM) thuần Kotlin trên kênh độ sáng (O(W*H)) có ngưỡng chống nhiễu:
+     * chỉ tăng độ tương phản ở vùng biên chữ khi |lum - blur| >= threshold để không làm nổi hạt nền giấy.
+     */
+    fun applyUnsharpMaskLuminance(
+        source: IntArray,
+        width: Int,
+        height: Int,
+        amount: Float = 1.4f,
+        threshold: Int = 7
+    ): IntArray {
+        require(width > 0 && height > 0) { "Kích thước ảnh phải lớn hơn 0" }
+        require(source.size == width * height) { "Kích thước mảng pixel không khớp" }
+        if (width < 3 || height < 3 || amount <= 0f) return source.copyOf()
+
+        val count = source.size
+        val lum = IntArray(count)
+        for (i in 0 until count) {
+            val px = source[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            lum[i] = (r * 77 + g * 150 + b * 29) shr 8
+        }
+
+        // Gaussian 3x3 tách chiều [1, 2, 1] / 4 (chạy nhanh O(W*H), không cấp phát thêm ngoài 2 mảng).
+        val horiz = IntArray(count)
+        for (y in 0 until height) {
+            val row = y * width
+            horiz[row] = (lum[row] * 3 + lum[row + 1]) shr 2
+            for (x in 1 until width - 1) {
+                horiz[row + x] = (lum[row + x - 1] + (lum[row + x] shl 1) + lum[row + x + 1]) shr 2
+            }
+            horiz[row + width - 1] = (lum[row + width - 2] + lum[row + width - 1] * 3) shr 2
+        }
+
+        val blur = IntArray(count)
+        for (y in 0 until height) {
+            val yUp = max(0, y - 1) * width
+            val yMid = y * width
+            val yDn = min(height - 1, y + 1) * width
+            for (x in 0 until width) {
+                blur[yMid + x] = (horiz[yUp + x] + (horiz[yMid + x] shl 1) + horiz[yDn + x]) shr 2
+            }
+        }
+
+        val safeThreshold = threshold.coerceAtLeast(0)
+        val dst = IntArray(count)
+        for (i in 0 until count) {
+            val px = source[i]
+            val diff = lum[i] - blur[i]
+            if (abs(diff) < safeThreshold) {
+                dst[i] = px
+            } else {
+                val delta = (diff * amount).roundToInt()
+                val a = (px ushr 24) and 0xFF
+                val r = (((px ushr 16) and 0xFF) + delta).coerceIn(0, 255)
+                val g = (((px ushr 8) and 0xFF) + delta).coerceIn(0, 255)
+                val b = ((px and 0xFF) + delta).coerceIn(0, 255)
+                dst[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return dst
+    }
+
+    /**
+     * Ước lượng góc nghiêng nhỏ (±maxAngle°) của văn bản bằng horizontal projection profile variance.
+     * Trả về góc cần xoay ngược lại (ví dụ -2.0° nghĩa là xoay ngược chiều kim đồng hồ 2° để thẳng dòng).
+     */
+    fun estimateSkewAngleDegrees(
+        source: IntArray,
+        width: Int,
+        height: Int,
+        maxAngle: Float = 6f,
+        stepDegrees: Float = 0.5f
+    ): Float {
+        if (width < 32 || height < 32 || source.size != width * height || maxAngle <= 0f || stepDegrees <= 0f) {
+            return 0f
+        }
+
+        // Lấy mẫu gọn về tối đa ~240x320 để chạy cực nhanh trên CPU di động.
+        val sampleStep = max(1, max(width / 240, height / 320))
+        val sw = max(1, width / sampleStep)
+        val sh = max(1, height / sampleStep)
+        val lums = IntArray(sw * sh)
+        var lumSum = 0L
+        for (sy in 0 until sh) {
+            val y = min(height - 1, sy * sampleStep)
+            val rowOff = y * width
+            for (sx in 0 until sw) {
+                val x = min(width - 1, sx * sampleStep)
+                val px = source[rowOff + x]
+                val l = (((px ushr 16) and 0xFF) * 77 +
+                    ((px ushr 8) and 0xFF) * 150 +
+                    (px and 0xFF) * 29) shr 8
+                lums[sy * sw + sx] = l
+                lumSum += l
+            }
+        }
+
+        val meanLum = lumSum.toFloat() / lums.size
+        val inkThreshold = (meanLum * 0.72f).roundToInt().coerceIn(40, 200)
+
+        // Chỉ giữ tọa độ các pixel mực chữ để vòng quét góc chạy nhanh.
+        val inkX = IntArray(lums.size)
+        val inkY = IntArray(lums.size)
+        var inkCount = 0
+        val halfW = sw * 0.5f
+        val halfH = sh * 0.5f
+        for (sy in 1 until sh - 1) {
+            val rowOff = sy * sw
+            for (sx in 1 until sw - 1) {
+                if (lums[rowOff + sx] < inkThreshold) {
+                    inkX[inkCount] = sx
+                    inkY[inkCount] = sy
+                    inkCount++
+                }
+            }
+        }
+
+        val minInk = max(20, (lums.size * 0.008f).toInt())
+        if (inkCount < minInk) return 0f
+        val maxInk = (lums.size * 0.55f).toInt()
+        if (inkCount > maxInk) return 0f
+
+        val profileBins = sh + 16
+        val profile = IntArray(profileBins)
+        val profileOffset = 8
+
+        fun scoreAngle(angleDeg: Float): Double {
+            profile.fill(0)
+            val rad = angleDeg * (PI / 180.0)
+            val sinA = sin(rad).toFloat()
+            val cosA = cos(rad).toFloat()
+            for (i in 0 until inkCount) {
+                val dx = inkX[i] - halfW
+                val dy = inkY[i] - halfH
+                val ry = (-sinA * dx + cosA * dy + halfH).roundToInt() + profileOffset
+                if (ry in 0 until profileBins) {
+                    profile[ry]++
+                }
+            }
+            var sumSq = 0.0
+            for (b in 0 until profileBins) {
+                val v = profile[b].toDouble()
+                sumSq += v * v
+            }
+            return sumSq
+        }
+
+        val zeroScore = scoreAngle(0f)
+        var bestAngle = 0f
+        var bestScore = zeroScore
+
+        val steps = (maxAngle / stepDegrees).roundToInt()
+        for (k in -steps..steps) {
+            if (k == 0) continue
+            val candidate = k * stepDegrees
+            val sc = scoreAngle(candidate)
+            if (sc > bestScore) {
+                bestScore = sc
+                bestAngle = candidate
+            }
+        }
+
+        // Chỉ xoay khi góc đủ rõ (>= 0.7°) và đỉnh profile vượt trội rõ rệt so với 0° (>= 4%).
+        // Trả về góc xoay theo quy ước Android Matrix.postRotate (dương = thuận chiều kim đồng hồ).
+        return if (abs(bestAngle) >= 0.7f && bestScore > zeroScore * 1.04) {
+            -bestAngle
+        } else {
+            0f
         }
     }
 
@@ -64,6 +244,60 @@ object ImageFilterProcessor {
             }
         }
         return PixelBuffer(dst, newWidth, newHeight)
+    }
+
+    private fun applySharpTextPixels(
+        source: IntArray,
+        width: Int,
+        height: Int
+    ): IntArray {
+        val bg = estimateBackgroundGrid(source, width, height)
+        val normalized = IntArray(source.size)
+        val invBgW = if (bg.gridW > 1) (bg.gridW - 1).toFloat() / max(1, width - 1) else 0f
+        val invBgH = if (bg.gridH > 1) (bg.gridH - 1).toFloat() / max(1, height - 1) else 0f
+
+        for (y in 0 until height) {
+            val gy = y * invBgH
+            val rowOffset = y * width
+            for (x in 0 until width) {
+                val gx = x * invBgW
+                val bgR = sampleGridBilinear(bg.r, bg.gridW, bg.gridH, gx, gy).coerceAtLeast(45f)
+                val bgG = sampleGridBilinear(bg.g, bg.gridW, bg.gridH, gx, gy).coerceAtLeast(45f)
+                val bgB = sampleGridBilinear(bg.b, bg.gridW, bg.gridH, gx, gy).coerceAtLeast(45f)
+
+                val p = source[rowOffset + x]
+                val a = (p ushr 24) and 0xFF
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+
+                // Khử bóng đổ cục bộ và làm trắng nền nhẹ, giữ màu mực/con dấu trung thực.
+                var nr = (r * 255f / bgR).coerceIn(0f, 255f)
+                var ng = (g * 255f / bgG).coerceIn(0f, 255f)
+                var nb = (b * 255f / bgB).coerceIn(0f, 255f)
+
+                nr = stretchLevel(nr, blackPoint = 18f, whitePoint = 236f)
+                ng = stretchLevel(ng, blackPoint = 18f, whitePoint = 236f)
+                nb = stretchLevel(nb, blackPoint = 18f, whitePoint = 236f)
+
+                val lum = 0.299f * nr + 0.587f * ng + 0.114f * nb
+                val satBoost = 1.08f
+                val fr = (lum + (nr - lum) * satBoost).roundToInt().coerceIn(0, 255)
+                val fg = (lum + (ng - lum) * satBoost).roundToInt().coerceIn(0, 255)
+                val fb = (lum + (nb - lum) * satBoost).roundToInt().coerceIn(0, 255)
+
+                normalized[rowOffset + x] = (a shl 24) or (fr shl 16) or (fg shl 8) or fb
+            }
+        }
+
+        // Unsharp Mask có ngưỡng chống nhiễu giúp viền chữ sắc gọn trên nền giấy sạch.
+        return applyUnsharpMaskLuminance(
+            source = normalized,
+            width = width,
+            height = height,
+            amount = 1.45f,
+            threshold = 7
+        )
     }
 
     private fun applyMagicColorPixels(
@@ -277,7 +511,6 @@ object ImageFilterProcessor {
                     y += stepY
                 }
 
-                // Chọn nhóm pixel sáng nhất (top ~15%) để đại diện màu nền giấy, bỏ qua nét chữ.
                 val cellIdx = gy * gridW + gx
                 if (count == 0) {
                     rawR[cellIdx] = 255f
@@ -306,7 +539,6 @@ object ImageFilterProcessor {
             }
         }
 
-        // Làm mượt 3x3 trên lưới nền để loại bỏ ranh giới ô.
         val smoothR = smoothGrid3x3(rawR, gridW, gridH)
         val smoothG = smoothGrid3x3(rawG, gridW, gridH)
         val smoothB = smoothGrid3x3(rawB, gridW, gridH)
@@ -418,6 +650,42 @@ object ImageFilterProcessor {
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
         val filtered = applyFilterPixels(pixels, width, height, filter)
         return Bitmap.createBitmap(filtered, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    fun autoDeskewFileIfNeeded(
+        file: File,
+        jpegQuality: Int = 92
+    ): Float {
+        if (!file.exists() || file.length() == 0L) return 0f
+        val srcBitmap = decodeSampledBitmap(file, maxDimension = 1800)
+        var rotatedBitmap: Bitmap? = null
+        return try {
+            val width = srcBitmap.width
+            val height = srcBitmap.height
+            val pixels = IntArray(width * height)
+            srcBitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+            val angle = estimateSkewAngleDegrees(pixels, width, height)
+            if (angle == 0f) return 0f
+
+            val matrix = Matrix().apply { postRotate(angle) }
+            val rotated = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(rotated)
+            canvas.drawColor(Color.WHITE)
+            val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG)
+            matrix.postTranslate(0f, 0f)
+            val pivotMatrix = Matrix().apply {
+                postRotate(angle, width / 2f, height / 2f)
+            }
+            canvas.drawBitmap(srcBitmap, pivotMatrix, paint)
+            rotatedBitmap = rotated
+            writeBitmapAtomically(rotated, file, jpegQuality)
+            angle
+        } catch (_: Throwable) {
+            0f
+        } finally {
+            rotatedBitmap?.takeIf { !it.isRecycled }?.recycle()
+            if (!srcBitmap.isRecycled) srcBitmap.recycle()
+        }
     }
 
     fun renderFilteredPage(

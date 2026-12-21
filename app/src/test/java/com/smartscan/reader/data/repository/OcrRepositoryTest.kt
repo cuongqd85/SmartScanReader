@@ -86,6 +86,26 @@ class OcrRepositoryTest {
             height: Int
         ) {}
 
+        override suspend fun updatePageQuality(
+            pageId: String,
+            qualityScore: Int,
+            qualityIssues: String
+        ) {}
+
+        override suspend fun replacePageImageAndQuality(
+            pageId: String,
+            imagePath: String,
+            originalImagePath: String,
+            filterType: String,
+            rotationDegrees: Int,
+            width: Int,
+            height: Int,
+            qualityScore: Int,
+            qualityIssues: String,
+            ocrStatus: String,
+            ocrSource: String
+        ) {}
+
         fun setPageOcrState(pageId: String, status: String, source: String) {
             pages.value = pages.value.map {
                 if (it.id == pageId) it.copy(ocrStatus = status, ocrSource = source) else it
@@ -451,7 +471,9 @@ class OcrRepositoryTest {
         // Mở khóa cho job nền hoàn tất
         gate.complete(Unit)
         val deadline = System.currentTimeMillis() + 5_000L
-        while (repo.isDocumentOcrRunning("doc-1") && System.currentTimeMillis() < deadline) {
+        while ((repo.isDocumentOcrRunning("doc-1") || repo.activeDocumentOcr.value.isNotEmpty()) &&
+            System.currentTimeMillis() < deadline
+        ) {
             kotlinx.coroutines.delay(20)
         }
 

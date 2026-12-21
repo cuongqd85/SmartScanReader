@@ -16,6 +16,7 @@ import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.StorageStats
 import com.smartscan.reader.data.repository.TranslationRepository
 import com.smartscan.reader.domain.backup.BackupRestoreManager
+import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.translate.OfflineModelState
@@ -467,6 +468,27 @@ class SettingsViewModel(
     fun setReaderTheme(theme: ReaderTheme) {
         viewModelScope.launch {
             settingsDataStore.setReaderTheme(theme)
+        }
+    }
+
+    fun setAppIconOption(option: AppIconOption, appliedOk: Boolean, errorMessage: String? = null) {
+        viewModelScope.launch {
+            if (appliedOk) {
+                settingsDataStore.setAppIconOption(option)
+                _uiState.update {
+                    it.copy(statusMessage = "Đã đổi biểu tượng ứng dụng sang \"${option.displayName}\". Launcher có thể mất vài giây để cập nhật.")
+                }
+            } else {
+                _uiState.update {
+                    it.copy(statusMessage = errorMessage ?: "Không thể đổi biểu tượng ứng dụng.")
+                }
+            }
+        }
+    }
+
+    fun setAutoEnhanceTextOnImport(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setAutoEnhanceTextOnImport(enabled)
         }
     }
 

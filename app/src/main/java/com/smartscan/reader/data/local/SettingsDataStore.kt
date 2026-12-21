@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.VoiceProviderMode
@@ -82,6 +83,8 @@ data class AppSettings(
     val defaultPageFilter: PageFilter = PageFilter.ORIGINAL,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val readerTheme: ReaderTheme = ReaderTheme.DEFAULT,
+    val appIconOption: AppIconOption = AppIconOption.DEFAULT_MRC_STUDY,
+    val autoEnhanceTextOnImport: Boolean = true,
     val ttsSpeed: Float = SettingsDataStore.DEFAULT_TTS_SPEED,
     val ttsAccent: TtsAccent = TtsAccent.US,
     val preferredTtsEngine: String = "",
@@ -115,6 +118,8 @@ class SettingsDataStore(
                 defaultPageFilter = PageFilter.fromName(prefs[KEY_DEFAULT_PAGE_FILTER]),
                 themeMode = ThemeMode.fromName(prefs[KEY_THEME_MODE]),
                 readerTheme = ReaderTheme.fromName(prefs[KEY_READER_THEME]),
+                appIconOption = AppIconOption.fromName(prefs[KEY_APP_ICON_OPTION]),
+                autoEnhanceTextOnImport = prefs[KEY_AUTO_ENHANCE_TEXT_ON_IMPORT] ?: true,
                 ttsSpeed = (prefs[KEY_TTS_SPEED] ?: DEFAULT_TTS_SPEED)
                     .coerceIn(MIN_TTS_SPEED, MAX_TTS_SPEED),
                 ttsAccent = TtsAccent.fromName(prefs[KEY_TTS_ACCENT]),
@@ -167,6 +172,18 @@ class SettingsDataStore(
     suspend fun setReaderTheme(theme: ReaderTheme) {
         dataStore.edit { prefs ->
             prefs[KEY_READER_THEME] = theme.name
+        }
+    }
+
+    suspend fun setAppIconOption(option: AppIconOption) {
+        dataStore.edit { prefs ->
+            prefs[KEY_APP_ICON_OPTION] = option.name
+        }
+    }
+
+    suspend fun setAutoEnhanceTextOnImport(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_AUTO_ENHANCE_TEXT_ON_IMPORT] = enabled
         }
     }
 
@@ -265,6 +282,8 @@ class SettingsDataStore(
         private val KEY_DEFAULT_PAGE_FILTER = stringPreferencesKey("default_page_filter")
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_READER_THEME = stringPreferencesKey("reader_theme")
+        private val KEY_APP_ICON_OPTION = stringPreferencesKey("app_icon_option")
+        private val KEY_AUTO_ENHANCE_TEXT_ON_IMPORT = booleanPreferencesKey("auto_enhance_text_on_import")
         private val KEY_TTS_SPEED = floatPreferencesKey("tts_speed")
         private val KEY_TTS_ACCENT = stringPreferencesKey("tts_accent")
         private val KEY_PREFERRED_TTS_ENGINE = stringPreferencesKey("preferred_tts_engine")

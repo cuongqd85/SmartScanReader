@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Four scanner corner brackets -->
+    <path
+        android:pathData="M24,35 L24,28 C24,25.8 25.8,24 28,24 L35,24"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M73,24 L80,24 C82.2,24 84,25.8 84,28 L84,35"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M24,73 L24,80 C24,82.2 25.8,84 28,84 L35,84"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M73,84 L80,84 C82.2,84 84,82.2 84,80 L84,73"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Document outline with folded corner -->
+    <path
+        android:pathData="M39,31 L59,31 L71,43 L71,73 C71,75.2 69.2,77 67,77 L39,77 C36.8,77 35,75.2 35,73 L35,35 C35,32.8 36.8,31 39,31 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.0"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M58,31 L58,44 L71,44"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.8"
+        android:strokeLineJoin="round" />
+    <!-- Text lines -->
+    <path
+        android:pathData="M41,45 L53,45 M41,62 L65,62 M41,69 L58,69"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round" />
+    <!-- Horizontal scan laser beam -->
+    <path
+        android:pathData="M28,54 L80,54"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round" />
+</vector>

@@ -1,5 +1,6 @@
 package com.smartscan.reader
 
+import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -11,18 +12,27 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartscan.reader.data.local.AppSettings
+import com.smartscan.reader.domain.share.IncomingShareValidator
 import com.smartscan.reader.ui.navigation.AppNavGraph
 import com.smartscan.reader.ui.theme.SmartScanReaderTheme
 import com.smartscan.reader.ui.theme.resolveDarkTheme
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+    private val pendingShareIntent = MutableStateFlow<Intent?>(null)
+    private var lastHandledShareFingerprint: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            captureIncomingIntent(intent)
+        }
         val appContainer = (application as SmartScanApp).container
         setContent {
             val settings by appContainer.settingsDataStore.settingsFlow
                 .collectAsStateWithLifecycle(initialValue = AppSettings())
+            val incomingIntent by pendingShareIntent.collectAsStateWithLifecycle()
             val darkTheme = resolveDarkTheme(
                 themeMode = settings.themeMode,
                 systemInDarkTheme = isSystemInDarkTheme()
@@ -43,8 +53,41 @@ class MainActivity : ComponentActivity() {
                 onDispose {}
             }
             SmartScanReaderTheme(darkTheme = darkTheme) {
-                AppNavGraph(container = appContainer)
+                AppNavGraph(
+                    container = appContainer,
+                    incomingShareIntent = incomingIntent,
+                    onConsumeIncomingShareIntent = { pendingShareIntent.value = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureIncomingIntent(intent)
+    }
+
+    private fun captureIncomingIntent(candidate: Intent?) {
+        val safeIntent = candidate ?: return
+        if (!IncomingShareValidator.isShareAction(safeIntent.action)) return
+
+        val clipItems = mutableListOf<String>()
+        safeIntent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.toString()?.let { clipItems += it }
+            }
+        }
+        val fingerprint = IncomingShareValidator.buildIntentFingerprint(
+            action = safeIntent.action,
+            mimeType = safeIntent.type,
+            dataString = safeIntent.dataString ?: safeIntent.extras?.get(Intent.EXTRA_STREAM)?.toString(),
+            clipItems = clipItems
+        )
+        if (fingerprint != null && fingerprint == lastHandledShareFingerprint) {
+            return
+        }
+        lastHandledShareFingerprint = fingerprint
+        pendingShareIntent.value = Intent(safeIntent)
     }
 }

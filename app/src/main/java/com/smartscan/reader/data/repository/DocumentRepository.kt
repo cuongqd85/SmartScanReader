@@ -2,9 +2,14 @@ package com.smartscan.reader.data.repository
 
 import com.smartscan.reader.data.local.dao.DocumentDao
 import com.smartscan.reader.data.local.entity.DocumentEntity
+import com.smartscan.reader.data.local.entity.OcrSource
+import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SourceType
+import com.smartscan.reader.domain.scanner.DefaultPageQualityAnalyzer
+import com.smartscan.reader.domain.scanner.ImageQualityResult
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.PdfBuilder
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +24,7 @@ class DocumentRepository(
     val documentsRootDir: File,
     private val pdfBuilder: PdfBuilder = PdfBuilder(),
     private val imageProcessor: PageImageProcessor = DefaultPageImageProcessor,
+    private val qualityAnalyzer: PageQualityAnalyzer = DefaultPageQualityAnalyzer,
     private val clock: () -> Long = System::currentTimeMillis,
     private val idGenerator: () -> String = { UUID.randomUUID().toString() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
@@ -51,6 +57,7 @@ class DocumentRepository(
         pdfStreamProvider: (() -> InputStream?)? = null,
         folderName: String = "",
         initialFilter: PageFilter = PageFilter.ORIGINAL,
+        autoDeskew: Boolean = false,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): Result<DocumentEntity> = withContext(ioDispatcher) {
         runCatching {
@@ -76,6 +83,12 @@ class DocumentRepository(
                         }
                     } ?: error("Không thể đọc ảnh trang ${index + 1}")
 
+                    if (autoDeskew) {
+                        imageProcessor.autoDeskewIfNeeded(originalFile)
+                    }
+                    // Phân tích trên ảnh gốc để cảnh báo chính xác ảnh mờ quang học / thiếu sáng / nhỏ.
+                    val quality = qualityAnalyzer.analyzeFile(originalFile)
+
                     val displayFile = File(pagesDir, "${pageId}_v$now.jpg")
                     val imageSize = if (initialFilter == PageFilter.ORIGINAL) {
                         originalFile.copyTo(displayFile, overwrite = true)
@@ -93,13 +106,15 @@ class DocumentRepository(
                         filterType = initialFilter.name,
                         rotationDegrees = 0,
                         imageWidth = imageSize.width,
-                        imageHeight = imageSize.height
+                        imageHeight = imageSize.height,
+                        qualityScore = quality?.score ?: ImageQualityResult.UNANALYZED_SCORE,
+                        qualityIssues = quality?.serializedIssues.orEmpty()
                     )
                 }
 
                 // Nếu giữ nguyên ảnh gốc và ML Kit đã tạo PDF sẵn thì sao chép thẳng cho nhanh.
                 var copiedScannerPdf = false
-                if (initialFilter == PageFilter.ORIGINAL && pdfStreamProvider != null) {
+                if (initialFilter == PageFilter.ORIGINAL && !autoDeskew && pdfStreamProvider != null) {
                     val stream = pdfStreamProvider()
                     if (stream != null) {
                         stream.use { input ->
@@ -175,6 +190,8 @@ class DocumentRepository(
     suspend fun appendScannedPages(
         documentId: String,
         pageStreamProviders: List<() -> InputStream?>,
+        initialFilter: PageFilter = PageFilter.ORIGINAL,
+        autoDeskew: Boolean = false,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): Result<List<PageEntity>> = withContext(ioDispatcher) {
         runCatching {
@@ -202,19 +219,30 @@ class DocumentRepository(
                         }
                     } ?: error("Không thể đọc ảnh trang mới ${idx + 1}")
 
+                    if (autoDeskew) {
+                        imageProcessor.autoDeskewIfNeeded(originalFile)
+                    }
+                    val quality = qualityAnalyzer.analyzeFile(originalFile)
+
                     val displayFile = File(pagesDir, "${pageId}_v$now.jpg")
-                    originalFile.copyTo(displayFile, overwrite = true)
-                    val size = imageProcessor.readImageSize(displayFile)
+                    val size = if (initialFilter == PageFilter.ORIGINAL) {
+                        originalFile.copyTo(displayFile, overwrite = true)
+                        imageProcessor.readImageSize(displayFile)
+                    } else {
+                        imageProcessor.renderFilteredPage(originalFile, displayFile, initialFilter)
+                    }
                     newPages += PageEntity(
                         id = pageId,
                         documentId = documentId,
                         pageIndex = startIndex + idx,
                         imagePath = displayFile.absolutePath,
                         originalImagePath = originalFile.absolutePath,
-                        filterType = PageFilter.ORIGINAL.name,
+                        filterType = initialFilter.name,
                         rotationDegrees = 0,
                         imageWidth = size.width,
-                        imageHeight = size.height
+                        imageHeight = size.height,
+                        qualityScore = quality?.score ?: ImageQualityResult.UNANALYZED_SCORE,
+                        qualityIssues = quality?.serializedIssues.orEmpty()
                     )
                 }
 
@@ -242,15 +270,140 @@ class DocumentRepository(
     suspend fun applyPageFilter(
         pageId: String,
         filter: PageFilter,
-        rebuildPdfNow: Boolean = true
+        rebuildPdfNow: Boolean = true,
+        reanalyzeQuality: Boolean = false
     ): Result<PageEntity> = withContext(ioDispatcher) {
         runCatching {
             val page = documentDao.getPageById(pageId) ?: error("Không tìm thấy trang tài liệu")
             val updatedPage = renderPageWithFilter(page, filter)
+            val finalPage = if (reanalyzeQuality) {
+                val quality = qualityAnalyzer.analyzeFile(File(updatedPage.imagePath))
+                if (quality != null) {
+                    documentDao.updatePageQuality(updatedPage.id, quality.score, quality.serializedIssues)
+                    updatedPage.copy(
+                        qualityScore = quality.score,
+                        qualityIssues = quality.serializedIssues
+                    )
+                } else {
+                    updatedPage
+                }
+            } else {
+                updatedPage
+            }
             if (rebuildPdfNow) {
                 rebuildDocumentPdf(page.documentId).getOrThrow()
             }
-            updatedPage
+            finalPage
+        }
+    }
+
+    suspend fun replacePage(
+        documentId: String,
+        pageId: String,
+        newImageStreamProvider: () -> InputStream?,
+        filterOverride: PageFilter? = null,
+        autoDeskew: Boolean = false
+    ): Result<PageEntity> = withContext(ioDispatcher) {
+        runCatching {
+            val document = documentDao.getDocumentById(documentId)
+                ?: error("Không tìm thấy tài liệu")
+            val allPages = documentDao.getPagesByDocument(documentId)
+            val targetIndex = allPages.indexOfFirst { it.id == pageId }
+            require(targetIndex >= 0) { "Không tìm thấy trang cần thay thế" }
+            val existingPage = allPages[targetIndex]
+
+            val docDir = documentDirectory(documentId)
+            val pagesDir = File(docDir, "pages").apply { mkdirs() }
+            val originalsDir = File(pagesDir, "originals").apply { mkdirs() }
+            val stamp = clock()
+            val newOriginalFile = File(originalsDir, "${pageId}_r$stamp.jpg")
+            val targetFilter = filterOverride ?: PageFilter.fromName(existingPage.filterType)
+            val newDisplayFile = File(pagesDir, "${pageId}_${targetFilter.name.lowercase()}_$stamp.jpg")
+
+            try {
+                newImageStreamProvider()?.use { input ->
+                    newOriginalFile.outputStream().use { output ->
+                        input.copyTo(output)
+                        output.flush()
+                    }
+                } ?: error("Không thể đọc ảnh trang thay thế")
+
+                if (autoDeskew) {
+                    imageProcessor.autoDeskewIfNeeded(newOriginalFile)
+                }
+                val quality = qualityAnalyzer.analyzeFile(newOriginalFile)
+                val qualityScore = quality?.score ?: ImageQualityResult.UNANALYZED_SCORE
+                val qualityIssues = quality?.serializedIssues.orEmpty()
+
+                val size = if (targetFilter == PageFilter.ORIGINAL) {
+                    newOriginalFile.copyTo(newDisplayFile, overwrite = true)
+                    imageProcessor.readImageSize(newDisplayFile)
+                } else {
+                    imageProcessor.renderFilteredPage(newOriginalFile, newDisplayFile, targetFilter)
+                }
+
+                val updatedPage = existingPage.copy(
+                    imagePath = newDisplayFile.absolutePath,
+                    originalImagePath = newOriginalFile.absolutePath,
+                    filterType = targetFilter.name,
+                    rotationDegrees = 0,
+                    imageWidth = size.width,
+                    imageHeight = size.height,
+                    qualityScore = qualityScore,
+                    qualityIssues = qualityIssues,
+                    ocrStatus = OcrStatus.NONE,
+                    ocrSource = OcrSource.NONE
+                )
+
+                val rebuiltPages = allPages.toMutableList().apply {
+                    set(targetIndex, updatedPage)
+                }
+                val pdfFile = File(
+                    document.pdfPath.ifEmpty { File(docDir, "document.pdf").absolutePath }
+                )
+                pdfBuilder.buildPdf(rebuiltPages.map { File(it.imagePath) }, pdfFile).getOrThrow()
+
+                documentDao.replacePageImageAndQuality(
+                    pageId = pageId,
+                    imagePath = updatedPage.imagePath,
+                    originalImagePath = updatedPage.originalImagePath,
+                    filterType = updatedPage.filterType,
+                    rotationDegrees = 0,
+                    width = updatedPage.imageWidth,
+                    height = updatedPage.imageHeight,
+                    qualityScore = updatedPage.qualityScore,
+                    qualityIssues = updatedPage.qualityIssues,
+                    ocrStatus = OcrStatus.NONE,
+                    ocrSource = OcrSource.NONE
+                )
+                documentDao.updateDocumentMeta(
+                    documentId = documentId,
+                    pdfPath = pdfFile.absolutePath,
+                    coverImagePath = rebuiltPages.first().imagePath,
+                    pageCount = rebuiltPages.size,
+                    updatedAt = stamp
+                )
+
+                val oldDisplayFile = File(existingPage.imagePath)
+                if (oldDisplayFile.absolutePath != newDisplayFile.absolutePath &&
+                    oldDisplayFile.absolutePath != newOriginalFile.absolutePath
+                ) {
+                    oldDisplayFile.delete()
+                }
+                if (existingPage.originalImagePath.isNotBlank()) {
+                    val oldOriginalFile = File(existingPage.originalImagePath)
+                    if (oldOriginalFile.absolutePath != newOriginalFile.absolutePath &&
+                        oldOriginalFile.absolutePath != newDisplayFile.absolutePath
+                    ) {
+                        oldOriginalFile.delete()
+                    }
+                }
+                updatedPage
+            } catch (e: Throwable) {
+                newDisplayFile.delete()
+                newOriginalFile.delete()
+                throw e
+            }
         }
     }
 

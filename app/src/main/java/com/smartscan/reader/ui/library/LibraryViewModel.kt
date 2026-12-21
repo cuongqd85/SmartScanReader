@@ -182,8 +182,10 @@ class LibraryViewModel(
             busyMessage.value = "Đang lưu tài liệu..."
             val settings = settingsDataStore?.getSettings()
             val targetFilter = initialFilter
-                ?: settings?.defaultPageFilter
-                ?: PageFilter.ORIGINAL
+                ?: when {
+                    settings?.autoEnhanceTextOnImport == true -> PageFilter.SHARP_TEXT
+                    else -> settings?.defaultPageFilter ?: PageFilter.ORIGINAL
+                }
             val autoNameEnabled = settings?.autoNameAfterScan ?: true
             val targetFolder = selectedFolder.value
                 ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
@@ -199,6 +201,7 @@ class LibraryViewModel(
                 },
                 folderName = targetFolder,
                 initialFilter = targetFilter,
+                autoDeskew = settings?.autoEnhanceTextOnImport == true,
                 onProgress = { current, total ->
                     busyMessage.value = "Đang lưu trang $current/$total..."
                 }

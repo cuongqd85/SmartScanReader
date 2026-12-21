@@ -37,6 +37,21 @@ class DocumentScannerHelper(
         createClient().getStartScanIntent(activity).await()
     }
 
+    suspend fun getStartSinglePageScanIntentSender(activity: Activity): Result<IntentSender> = runCatching {
+        val singleClient = GmsDocumentScanning.getClient(
+            GmsDocumentScannerOptions.Builder()
+                .setGalleryImportAllowed(true)
+                .setPageLimit(1)
+                .setResultFormats(
+                    GmsDocumentScannerOptions.RESULT_FORMAT_JPEG,
+                    GmsDocumentScannerOptions.RESULT_FORMAT_PDF
+                )
+                .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+                .build()
+        )
+        singleClient.getStartScanIntent(activity).await()
+    }
+
     fun parseScanResult(data: Intent?): ScanResultData? {
         val result = GmsDocumentScanningResult.fromActivityResultIntent(data) ?: return null
         val pageUris = result.pages?.map { it.imageUri }.orEmpty()

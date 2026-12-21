@@ -87,7 +87,24 @@ import com.smartscan.reader.data.local.ReaderTheme
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.ThemeMode
 import com.smartscan.reader.domain.backup.BackupRestoreManager
+import com.smartscan.reader.domain.branding.AppIconManager
+import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.scanner.PageFilter
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import com.smartscan.reader.R
 import com.smartscan.reader.domain.translate.OfflineModelState
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.TtsIssueType
@@ -244,6 +261,107 @@ fun SettingsScreen(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                     )
                 }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                Text(
+                    text = "Biểu tượng ứng dụng (App Icon)",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Chọn phong cách biểu tượng hiển thị trên màn hình chính (hỗ trợ Themed Icon Android 13+).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(AppIconOption.entries, key = { it.id }) { iconOption ->
+                        val isSelected = state.settings.appIconOption == iconOption
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            border = BorderStroke(
+                                width = if (isSelected) 2.dp else 1.dp,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                }
+                            ),
+                            modifier = Modifier
+                                .width(100.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    if (!isSelected) {
+                                        val res = AppIconManager.applyIcon(context, iconOption)
+                                        viewModel.setAppIconOption(
+                                            option = iconOption,
+                                            appliedOk = res.isSuccess,
+                                            errorMessage = res.exceptionOrNull()?.message
+                                        )
+                                    }
+                                }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box {
+                                    Image(
+                                        painter = painterResource(id = iconOption.previewResId),
+                                        contentDescription = iconOption.displayName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(58.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                    )
+                                    if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = "Đang chọn",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(2.dp)
+                                                .size(18.dp)
+                                                .background(
+                                                    color = MaterialTheme.colorScheme.surface,
+                                                    shape = RoundedCornerShape(9.dp)
+                                                )
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = iconOption.shortLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "${state.settings.appIconOption.displayName} — ${state.settings.appIconOption.subtitle}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             // 1. OCR & Gemini API (BYOK)
@@ -831,6 +949,30 @@ fun SettingsScreen(
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Tự làm nét văn bản khi quét / nhận ảnh Share",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Tự động áp dụng bộ lọc \"Sắc nét văn bản\" (USM chống nhiễu + khử bóng nhẹ) & căn thẳng góc nghiêng nhỏ.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = state.settings.autoEnhanceTextOnImport,
+                        onCheckedChange = viewModel::setAutoEnhanceTextOnImport
+                    )
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
                 Text(
                     text = "Bộ lọc màu mặc định cho trang mới quét",
                     style = MaterialTheme.typography.bodyMedium
@@ -1178,6 +1320,8 @@ fun SettingsScreen(
                 subtitle = "Cập nhật đè trực tiếp từ GitHub Releases — giữ nguyên toàn bộ tài liệu & từ vựng"
             ) {
                 InfoRow(label = "Phiên bản hiện tại", value = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                Spacer(modifier = Modifier.height(6.dp))
+                InfoRow(label = "Cập nhật lúc", value = BuildConfig.BUILD_TIME_LABEL)
                 Spacer(modifier = Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1244,7 +1388,43 @@ fun SettingsScreen(
                 title = "Thông tin ứng dụng",
                 subtitle = "SmartScan Reader — Công cụ quét tài liệu & đọc tiếng Anh"
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.icon_preview_mrc_study),
+                        contentDescription = "MrC PDF Study Icon",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(62.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "SmartScan Reader",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Designed & Crafted by Nguyen Hoang Cuong",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Personal Edition",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontStyle = FontStyle.Italic,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
                 InfoRow(label = "Phiên bản", value = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                Spacer(modifier = Modifier.height(6.dp))
+                InfoRow(label = "Cập nhật lúc", value = BuildConfig.BUILD_TIME_LABEL)
             }
 
             Spacer(modifier = Modifier.height(16.dp))

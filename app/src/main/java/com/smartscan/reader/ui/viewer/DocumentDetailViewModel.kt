@@ -1015,16 +1015,99 @@ class DocumentDetailViewModel(
         }
     }
 
-    fun applyFilter(page: PageEntity, filter: PageFilter) {
-        if (busyMessage.value != null || ocrProgress.value != null || page.filterType == filter.name) return
+    fun applyFilter(page: PageEntity, filter: PageFilter, reanalyzeQuality: Boolean = false) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        if (!reanalyzeQuality && page.filterType == filter.name) return
         viewModelScope.launch {
             busyMessage.value = "Đang áp dụng bộ lọc ${filter.shortLabel}..."
-            repository.applyPageFilter(page.id, filter, rebuildPdfNow = true)
-                .onFailure { err ->
+            repository.applyPageFilter(
+                pageId = page.id,
+                filter = filter,
+                rebuildPdfNow = true,
+                reanalyzeQuality = reanalyzeQuality
+            ).onSuccess { updated ->
+                if (reanalyzeQuality && updated.qualityScore >= 0) {
                     _events.emit(
-                        DocumentDetailEvent.ShowMessage("Lỗi áp dụng bộ lọc: ${err.message ?: "Không rõ"}")
+                        DocumentDetailEvent.ShowMessage(
+                            "Đã làm nét trang ${updated.pageIndex + 1} (Điểm nét: ${updated.qualityScore}/100)"
+                        )
                     )
                 }
+            }.onFailure { err ->
+                _events.emit(
+                    DocumentDetailEvent.ShowMessage("Lỗi áp dụng bộ lọc: ${err.message ?: "Không rõ"}")
+                )
+            }
+            busyMessage.value = null
+        }
+    }
+
+    fun autoSharpenPages(targets: List<PageEntity>) {
+        if (targets.isEmpty() || busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang tự làm nét ${targets.size} trang..."
+            var improved = 0
+            targets.forEachIndexed { idx, page ->
+                busyMessage.value = "Đang làm nét trang ${idx + 1}/${targets.size}..."
+                val res = repository.applyPageFilter(
+                    pageId = page.id,
+                    filter = PageFilter.SHARP_TEXT,
+                    rebuildPdfNow = false,
+                    reanalyzeQuality = true
+                )
+                if (res.isSuccess) improved++
+            }
+            if (improved > 0) {
+                repository.rebuildDocumentPdf(documentId)
+            }
+            busyMessage.value = null
+            _events.emit(DocumentDetailEvent.ShowMessage("Đã tự làm nét $improved/${targets.size} trang"))
+        }
+    }
+
+    fun replacePage(
+        contentResolver: ContentResolver,
+        page: PageEntity,
+        scanResult: ScanResultData
+    ) {
+        val newUri = scanResult.pageUris.firstOrNull() ?: return
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang thay thế trang ${page.pageIndex + 1}..."
+            val settings = settingsDataStore.getSettings()
+            val targetFilter = if (settings.autoEnhanceTextOnImport) {
+                PageFilter.SHARP_TEXT
+            } else {
+                PageFilter.fromName(page.filterType)
+            }
+            repository.replacePage(
+                documentId = documentId,
+                pageId = page.id,
+                newImageStreamProvider = { contentResolver.openInputStream(newUri) },
+                filterOverride = targetFilter,
+                autoDeskew = settings.autoEnhanceTextOnImport
+            ).onSuccess { updated ->
+                ocrRepository.clearPageOcr(page.id)
+                val autoOcrEnabled = settings.autoOcrAfterImport
+                val startedAutoOcr = if (autoOcrEnabled) {
+                    ocrRepository.enqueueBackgroundOcr(documentId, OcrMode.MLKIT_OFFLINE, skipAlreadyDone = true)
+                } else {
+                    false
+                }
+                val qualityNote = if (updated.qualityScore >= 0) " • Điểm nét: ${updated.qualityScore}/100" else ""
+                val ocrNote = if (startedAutoOcr) " • Đang OCR nền..." else ""
+                _events.emit(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã thay thế trang ${updated.pageIndex + 1}$qualityNote$ocrNote"
+                    )
+                )
+            }.onFailure { err ->
+                _events.emit(
+                    DocumentDetailEvent.ShowMessage(
+                        "Không thể thay thế trang: ${err.message ?: "Không rõ"}"
+                    )
+                )
+            }
             busyMessage.value = null
         }
     }
@@ -1098,16 +1181,24 @@ class DocumentDetailViewModel(
         if (busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang thêm trang mới..."
+            val settings = settingsDataStore.getSettings()
+            val targetFilter = if (settings.autoEnhanceTextOnImport) {
+                PageFilter.SHARP_TEXT
+            } else {
+                settings.defaultPageFilter
+            }
             repository.appendScannedPages(
                 documentId = documentId,
                 pageStreamProviders = scanResult.pageUris.map { uri ->
                     { contentResolver.openInputStream(uri) }
                 },
+                initialFilter = targetFilter,
+                autoDeskew = settings.autoEnhanceTextOnImport,
                 onProgress = { current, total ->
                     busyMessage.value = "Đang thêm trang $current/$total..."
                 }
             ).onSuccess { pages ->
-                val autoOcrEnabled = settingsDataStore.getSettings().autoOcrAfterImport
+                val autoOcrEnabled = settings.autoOcrAfterImport
                 val startedAutoOcr = if (autoOcrEnabled) {
                     ocrRepository.enqueueBackgroundOcr(documentId, OcrMode.MLKIT_OFFLINE, skipAlreadyDone = true)
                 } else {

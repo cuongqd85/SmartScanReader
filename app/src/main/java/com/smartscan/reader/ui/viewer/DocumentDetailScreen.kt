@@ -44,6 +44,8 @@ import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
@@ -54,6 +56,7 @@ import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -115,6 +118,7 @@ import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.ParagraphEntity
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
+import com.smartscan.reader.domain.scanner.ImageQualityResult
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.tts.OverlayInteractionMode
 import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
@@ -159,6 +163,10 @@ fun DocumentDetailScreen(
     var showFolderDialog by remember { mutableStateOf(false) }
     var showDeleteDocDialog by remember { mutableStateOf(false) }
     var pageToDelete by remember { mutableStateOf<PageEntity?>(null) }
+    var pagePendingReplace by remember { mutableStateOf<PageEntity?>(null) }
+    var showQualityWarningSheet by remember { mutableStateOf(false) }
+    var dismissedQualityWarning by remember { mutableStateOf(false) }
+    var holdingCompareOriginal by remember { mutableStateOf(false) }
     var autoTitleNoticeShown by remember { mutableStateOf(false) }
 
     LaunchedEffect(autoTitledOnOpen, state.document?.title) {
@@ -232,7 +240,53 @@ fun DocumentDetailScreen(
         }
     }
 
+    val replacePageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val target = pagePendingReplace
+        pagePendingReplace = null
+        if (result.resultCode == Activity.RESULT_OK && target != null) {
+            val scanData = scannerHelper.parseScanResult(result.data)
+            if (scanData != null) {
+                viewModel.replacePage(context.contentResolver, target, scanData)
+            } else {
+                viewModel.notifyMessage("Không nhận được ảnh thay thế từ máy quét")
+            }
+        }
+    }
+
+    val startRetakePage: (PageEntity) -> Unit = { targetPage ->
+        val activity = context.findActivity()
+        if (activity != null) {
+            pagePendingReplace = targetPage
+            scope.launch {
+                scannerHelper.getStartSinglePageScanIntentSender(activity)
+                    .onSuccess { sender ->
+                        replacePageLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                    }
+                    .onFailure { err ->
+                        pagePendingReplace = null
+                        viewModel.notifyMessage(
+                            "Không mở được máy quét chụp lại: ${err.message ?: "Kiểm tra Google Play Services"}"
+                        )
+                    }
+            }
+        }
+    }
+
     val pages = state.pages
+    val flaggedQualityPages = remember(pages) {
+        pages.filter { page ->
+            val q = ImageQualityResult.fromPersisted(page.qualityScore, page.qualityIssues)
+            q != null && q.needsAttention
+        }
+    }
+
+    LaunchedEffect(flaggedQualityPages.size) {
+        if (flaggedQualityPages.isNotEmpty() && !dismissedQualityWarning && !showQualityWarningSheet) {
+            showQualityWarningSheet = true
+        }
+    }
     val pagerState = rememberPagerState(
         initialPage = 0,
         pageCount = { pages.size.coerceAtLeast(1) }
@@ -610,17 +664,22 @@ fun DocumentDetailScreen(
                         val currentHasValidBbox = remember(currentPageParagraphEntities) {
                             OverlayCoordinateCalculator.hasAnyValidBbox(currentPageParagraphEntities)
                         }
-                        // Thanh trạng thái trang & nút bật/tắt Chế độ Tương tác (Overlay) đặt ngoài vùng ảnh để không che nội dung.
+                        // Thanh trạng thái trang, cảnh báo mờ, so sánh Trước/Sau & nút Overlay đặt ngoài vùng ảnh.
                         currentPage?.let { page ->
                             val filter = PageFilter.fromName(page.filterType)
                             val ocrBadge = if (page.ocrStatus == OcrStatus.DONE) " • Đã OCR" else ""
                             val overlayActive = state.overlayEnabled && currentHasValidBbox
+                            val canCompareOriginal = filter != PageFilter.ORIGINAL &&
+                                page.originalImagePath.isNotBlank() &&
+                                page.originalImagePath != page.imagePath &&
+                                File(page.originalImagePath).exists()
+                            val pageQuality = ImageQualityResult.fromPersisted(page.qualityScore, page.qualityIssues)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(MaterialTheme.colorScheme.surfaceContainer)
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Surface(
@@ -631,8 +690,89 @@ fun DocumentDetailScreen(
                                         text = "${safeCurrentIndex + 1}/${pages.size} • ${filter.shortLabel}$ocrBadge",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                     )
+                                }
+
+                                if (pageQuality != null && pageQuality.needsAttention) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.errorContainer,
+                                        shape = RoundedCornerShape(20.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(20.dp))
+                                            .clickable { showQualityWarningSheet = true }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.WarningAmber,
+                                                contentDescription = "Cảnh báo chất lượng ảnh",
+                                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "${page.qualityScore}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.weight(1f))
+
+                                if (canCompareOriginal) {
+                                    Surface(
+                                        color = if (holdingCompareOriginal) {
+                                            MaterialTheme.colorScheme.tertiary
+                                        } else {
+                                            MaterialTheme.colorScheme.surface
+                                        },
+                                        shape = RoundedCornerShape(20.dp),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(20.dp))
+                                            .pointerInput(page.id) {
+                                                detectTapGestures(
+                                                    onPress = {
+                                                        holdingCompareOriginal = true
+                                                        tryAwaitRelease()
+                                                        holdingCompareOriginal = false
+                                                    }
+                                                )
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Compare,
+                                                contentDescription = "Giữ để xem ảnh gốc",
+                                                tint = if (holdingCompareOriginal) {
+                                                    MaterialTheme.colorScheme.onTertiary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Text(
+                                                text = if (holdingCompareOriginal) "Gốc" else "So sánh",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (holdingCompareOriginal) {
+                                                    MaterialTheme.colorScheme.onTertiary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
 
                                 Surface(
@@ -733,13 +873,22 @@ fun DocumentDetailScreen(
                                 val page = pages.getOrNull(pageIndex) ?: return@HorizontalPager
                                 val isActivePage = pageIndex == safeCurrentIndex
                                 val pageParagraphs = if (isActivePage) currentPageParagraphEntities else emptyList()
+                                val displayImagePath = if (isActivePage &&
+                                    holdingCompareOriginal &&
+                                    page.originalImagePath.isNotBlank() &&
+                                    File(page.originalImagePath).exists()
+                                ) {
+                                    page.originalImagePath
+                                } else {
+                                    page.imagePath
+                                }
                                 ZoomablePageImage(
-                                    imagePath = page.imagePath,
+                                    imagePath = displayImagePath,
                                     contentDescription = "Trang ${pageIndex + 1}",
                                     isCurrentPage = pageIndex == pagerState.currentPage,
                                     knownImageWidth = page.imageWidth,
                                     knownImageHeight = page.imageHeight,
-                                    overlayEnabled = isActivePage && state.overlayEnabled && currentHasValidBbox,
+                                    overlayEnabled = isActivePage && state.overlayEnabled && currentHasValidBbox && !holdingCompareOriginal,
                                     paragraphs = pageParagraphs,
                                     selectedParagraphId = if (isActivePage) highlightedParagraphId else null,
                                     highlightAsSpeaking = isReadAlongOverlay,
@@ -747,6 +896,22 @@ fun DocumentDetailScreen(
                                         viewModel.handleOverlayParagraphTap(paragraph.id)
                                     }
                                 )
+                            }
+                            if (holdingCompareOriginal) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .padding(top = 12.dp)
+                                ) {
+                                    Text(
+                                        text = "Đang xem ảnh gốc (Trước khi làm nét)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onTertiary,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                    )
+                                }
                             }
                         }
 
@@ -846,6 +1011,26 @@ fun DocumentDetailScreen(
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize()
                                         )
+                                        val thumbQuality = ImageQualityResult.fromPersisted(
+                                            page.qualityScore,
+                                            page.qualityIssues
+                                        )
+                                        if (thumbQuality != null && thumbQuality.needsAttention) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.errorContainer,
+                                                shape = RoundedCornerShape(bottomEnd = 4.dp),
+                                                modifier = Modifier.align(Alignment.TopStart)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.WarningAmber,
+                                                    contentDescription = "Trang kém nét",
+                                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                                    modifier = Modifier
+                                                        .padding(2.dp)
+                                                        .size(12.dp)
+                                                )
+                                            }
+                                        }
                                         Surface(
                                             color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f),
                                             shape = RoundedCornerShape(topStart = 4.dp),
@@ -892,79 +1077,100 @@ fun DocumentDetailScreen(
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                                     )
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 4.dp),
-                                        horizontalArrangement = Arrangement.SpaceEvenly,
-                                        verticalAlignment = Alignment.CenterVertically
+                                    LazyRow(
+                                        contentPadding = PaddingValues(horizontal = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        TextButton(
-                                            onClick = { viewModel.rotatePage(page, clockwise = true) },
-                                            contentPadding = PaddingValues(horizontal = 6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Rounded.RotateRight,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Xoay", maxLines = 1)
+                                        item {
+                                            TextButton(
+                                                onClick = { startRetakePage(page) },
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.CameraAlt,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Thay trang", maxLines = 1)
+                                            }
                                         }
-                                        TextButton(
-                                            onClick = { viewModel.applyFilterToAll(activeFilter) },
-                                            enabled = pages.size > 1,
-                                            contentPadding = PaddingValues(horizontal = 6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.AutoFixHigh,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Áp hết", maxLines = 1)
+                                        item {
+                                            TextButton(
+                                                onClick = { viewModel.rotatePage(page, clockwise = true) },
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.RotateRight,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Xoay", maxLines = 1)
+                                            }
                                         }
-                                        TextButton(
-                                            onClick = {
-                                                if (pages.size <= 1) {
-                                                    viewModel.notifyMessage(
-                                                        "Tài liệu cần ít nhất 2 trang để sắp xếp thứ tự."
-                                                    )
-                                                } else {
-                                                    showReorderSheet = true
-                                                }
-                                            },
-                                            enabled = pages.size > 1,
-                                            contentPadding = PaddingValues(horizontal = 6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.SwapVert,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Sắp xếp", maxLines = 1)
+                                        item {
+                                            TextButton(
+                                                onClick = { viewModel.applyFilterToAll(activeFilter) },
+                                                enabled = pages.size > 1,
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.AutoFixHigh,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Áp hết", maxLines = 1)
+                                            }
                                         }
-                                        TextButton(
-                                            onClick = {
-                                                if (pages.size <= 1) {
-                                                    viewModel.notifyMessage(
-                                                        "Không thể xóa trang cuối cùng. Hãy chọn \"Xóa tài liệu\" ở menu góc trên."
-                                                    )
-                                                } else {
-                                                    pageToDelete = page
-                                                }
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.DeleteOutline,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.error,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Xóa", color = MaterialTheme.colorScheme.error, maxLines = 1)
+                                        item {
+                                            TextButton(
+                                                onClick = {
+                                                    if (pages.size <= 1) {
+                                                        viewModel.notifyMessage(
+                                                            "Tài liệu cần ít nhất 2 trang để sắp xếp thứ tự."
+                                                        )
+                                                    } else {
+                                                        showReorderSheet = true
+                                                    }
+                                                },
+                                                enabled = pages.size > 1,
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.SwapVert,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Sắp xếp", maxLines = 1)
+                                            }
+                                        }
+                                        item {
+                                            TextButton(
+                                                onClick = {
+                                                    if (pages.size <= 1) {
+                                                        viewModel.notifyMessage(
+                                                            "Không thể xóa trang cuối cùng. Hãy chọn \"Xóa tài liệu\" ở menu góc trên."
+                                                        )
+                                                    } else {
+                                                        pageToDelete = page
+                                                    }
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.DeleteOutline,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Xóa", color = MaterialTheme.colorScheme.error, maxLines = 1)
+                                            }
                                         }
                                     }
                                 }
@@ -1044,6 +1250,30 @@ fun DocumentDetailScreen(
             onSelectShadowingPause = viewModel::setShadowingPause,
             onSaveVocab = { word, meaning, ipa, contextSentence ->
                 viewModel.saveVocabWord(word, meaning, ipa, contextSentence)
+            }
+        )
+    }
+
+    if (showQualityWarningSheet && flaggedQualityPages.isNotEmpty()) {
+        QualityWarningSheet(
+            flaggedPages = flaggedQualityPages,
+            onRetakePage = { target ->
+                showQualityWarningSheet = false
+                activePageIndex = target.pageIndex.coerceIn(0, pages.lastIndex)
+                pendingPagerSync = true
+                startRetakePage(target)
+            },
+            onAutoSharpenPage = { target ->
+                viewModel.applyFilter(target, PageFilter.SHARP_TEXT, reanalyzeQuality = true)
+            },
+            onAutoSharpenAll = {
+                showQualityWarningSheet = false
+                dismissedQualityWarning = true
+                viewModel.autoSharpenPages(flaggedQualityPages)
+            },
+            onKeepAsIs = {
+                showQualityWarningSheet = false
+                dismissedQualityWarning = true
             }
         )
     }

@@ -2,10 +2,16 @@ package com.smartscan.reader.data.repository
 
 import com.smartscan.reader.data.local.dao.DocumentDao
 import com.smartscan.reader.data.local.entity.DocumentEntity
+import com.smartscan.reader.data.local.entity.OcrSource
+import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SourceType
+import com.smartscan.reader.domain.scanner.ImageQualityIssue
+import com.smartscan.reader.domain.scanner.ImageQualityLevel
+import com.smartscan.reader.domain.scanner.ImageQualityResult
 import com.smartscan.reader.domain.scanner.ImageSize
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfWriterBackend
 import kotlinx.coroutines.flow.Flow
@@ -143,6 +149,53 @@ class DocumentRepositoryTest {
                 }
             }
         }
+
+        override suspend fun updatePageQuality(
+            pageId: String,
+            qualityScore: Int,
+            qualityIssues: String
+        ) {
+            pagesFlow.value = pagesFlow.value.map {
+                if (it.id == pageId) {
+                    it.copy(qualityScore = qualityScore, qualityIssues = qualityIssues)
+                } else {
+                    it
+                }
+            }
+        }
+
+        override suspend fun replacePageImageAndQuality(
+            pageId: String,
+            imagePath: String,
+            originalImagePath: String,
+            filterType: String,
+            rotationDegrees: Int,
+            width: Int,
+            height: Int,
+            qualityScore: Int,
+            qualityIssues: String,
+            ocrStatus: String,
+            ocrSource: String
+        ) {
+            pagesFlow.value = pagesFlow.value.map {
+                if (it.id == pageId) {
+                    it.copy(
+                        imagePath = imagePath,
+                        originalImagePath = originalImagePath,
+                        filterType = filterType,
+                        rotationDegrees = rotationDegrees,
+                        imageWidth = width,
+                        imageHeight = height,
+                        qualityScore = qualityScore,
+                        qualityIssues = qualityIssues,
+                        ocrStatus = ocrStatus,
+                        ocrSource = ocrSource
+                    )
+                } else {
+                    it
+                }
+            }
+        }
     }
 
     private class FakeImageProcessor : PageImageProcessor {
@@ -177,6 +230,17 @@ class DocumentRepositoryTest {
     private fun createRepo(
         dao: DocumentDao = FakeDocumentDao(),
         imageProcessor: PageImageProcessor = FakeImageProcessor(),
+        qualityAnalyzer: PageQualityAnalyzer = object : PageQualityAnalyzer {
+            override fun analyzeFile(file: File): ImageQualityResult = ImageQualityResult(
+                score = 88,
+                level = ImageQualityLevel.SHARP,
+                issues = emptyList(),
+                laplacianVariance = 400.0,
+                sobelEnergy = 85.0,
+                meanLuminance = 210.0,
+                originalShortEdgePx = 1080
+            )
+        },
         clockSeq: Iterator<Long> = generateSequence(1_000L) { it + 10L }.iterator(),
         idSeq: Iterator<String> = generateSequence(1) { it + 1 }.map { "id-$it" }.iterator(),
         pdfBuildCount: IntArray = intArrayOf(0)
@@ -193,6 +257,7 @@ class DocumentRepositoryTest {
             documentsRootDir = tempFolder.newFolder("docs_${System.nanoTime()}"),
             pdfBuilder = PdfBuilder(pdfBackend),
             imageProcessor = imageProcessor,
+            qualityAnalyzer = qualityAnalyzer,
             clock = { clockSeq.next() },
             idGenerator = { idSeq.next() }
         )
@@ -425,5 +490,109 @@ class DocumentRepositoryTest {
         assertTrue(res.isFailure)
         assertEquals(listOf(pages[0].id, pages[1].id), repo.getPages(doc.id).map { it.id })
         assertEquals(originalCover, repo.getDocumentById(doc.id)?.coverImagePath)
+    }
+
+    @Test
+    fun replacePageUpdatesImageCoverQualityResetsOcrAndCleansOldFiles() = runTest {
+        val dao = FakeDocumentDao()
+        var currentQuality = ImageQualityResult(
+            score = 28,
+            level = ImageQualityLevel.BLURRY,
+            issues = listOf(ImageQualityIssue.BLURRY),
+            laplacianVariance = 40.0,
+            sobelEnergy = 12.0,
+            meanLuminance = 190.0,
+            originalShortEdgePx = 1080
+        )
+        val pdfBuilds = intArrayOf(0)
+        val repo = createRepo(
+            dao = dao,
+            qualityAnalyzer = object : PageQualityAnalyzer {
+                override fun analyzeFile(file: File): ImageQualityResult = currentQuality
+            },
+            pdfBuildCount = pdfBuilds
+        )
+
+        val doc = repo.saveScannedDocument(
+            title = "Retake Test",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("blurry-p1".toByteArray()) },
+                { ByteArrayInputStream("sharp-p2".toByteArray()) }
+            ),
+            initialFilter = PageFilter.SHARP_TEXT
+        ).getOrThrow()
+
+        val initialPages = repo.getPages(doc.id)
+        val p1 = initialPages[0]
+        assertEquals(28, p1.qualityScore)
+        assertEquals("BLURRY", p1.qualityIssues)
+
+        // Đánh dấu p1 đã OCR để đảm bảo replacePage reset trạng thái OCR cũ
+        dao.upsertPage(p1.copy(ocrStatus = OcrStatus.DONE, ocrSource = OcrSource.MLKIT))
+
+        val oldDisplayFile = File(p1.imagePath)
+        val oldOriginalFile = File(p1.originalImagePath)
+        assertTrue(oldDisplayFile.exists())
+        assertTrue(oldOriginalFile.exists())
+
+        currentQuality = ImageQualityResult(
+            score = 91,
+            level = ImageQualityLevel.SHARP,
+            issues = emptyList(),
+            laplacianVariance = 480.0,
+            sobelEnergy = 92.0,
+            meanLuminance = 215.0,
+            originalShortEdgePx = 1200
+        )
+
+        val replaced = repo.replacePage(
+            documentId = doc.id,
+            pageId = p1.id,
+            newImageStreamProvider = { ByteArrayInputStream("retaken-sharp-p1".toByteArray()) },
+            filterOverride = PageFilter.SHARP_TEXT
+        ).getOrThrow()
+
+        assertEquals(91, replaced.qualityScore)
+        assertEquals("", replaced.qualityIssues)
+        assertEquals(OcrStatus.NONE, replaced.ocrStatus)
+        assertEquals(OcrSource.NONE, replaced.ocrSource)
+        assertNotEquals(p1.imagePath, replaced.imagePath)
+        assertTrue(File(replaced.imagePath).exists())
+        assertEquals("SHARP_TEXT:retaken-sharp-p1", File(replaced.imagePath).readText())
+        assertFalse(oldDisplayFile.exists())
+        assertFalse(oldOriginalFile.exists())
+        assertEquals(2, pdfBuilds[0])
+        assertEquals(replaced.imagePath, repo.getDocumentById(doc.id)?.coverImagePath)
+
+        // Thử làm nét lại có reanalyzeQuality = true
+        currentQuality = currentQuality.copy(score = 95)
+        val sharpened = repo.applyPageFilter(
+            pageId = initialPages[1].id,
+            filter = PageFilter.SHARP_TEXT,
+            rebuildPdfNow = true,
+            reanalyzeQuality = true
+        ).getOrThrow()
+        assertEquals(95, sharpened.qualityScore)
+        assertEquals(3, pdfBuilds[0])
+    }
+
+    @Test
+    fun replacePageFailsCleanlyWhenNewStreamIsNull() = runTest {
+        val dao = FakeDocumentDao()
+        val repo = createRepo(dao = dao)
+        val doc = repo.saveScannedDocument(
+            title = "Safe Replace",
+            pageStreamProviders = listOf({ ByteArrayInputStream("ok-page".toByteArray()) })
+        ).getOrThrow()
+        val p1 = repo.getPages(doc.id).first()
+
+        val res = repo.replacePage(
+            documentId = doc.id,
+            pageId = p1.id,
+            newImageStreamProvider = { null }
+        )
+        assertTrue(res.isFailure)
+        assertEquals(p1.imagePath, repo.getPages(doc.id).first().imagePath)
+        assertTrue(File(p1.imagePath).exists())
     }
 }

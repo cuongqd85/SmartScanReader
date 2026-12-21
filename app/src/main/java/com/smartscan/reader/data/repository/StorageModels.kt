@@ -34,6 +34,7 @@ interface PageImageProcessor {
     fun renderFilteredPage(originalFile: File, outputFile: File, filter: PageFilter): ImageSize
     fun rotateImageFile(sourceFile: File, destinationFile: File, clockwise: Boolean): ImageSize
     fun readImageSize(file: File): ImageSize
+    fun autoDeskewIfNeeded(file: File): Float = 0f
 }
 
 object DefaultPageImageProcessor : PageImageProcessor {
@@ -55,5 +56,9 @@ object DefaultPageImageProcessor : PageImageProcessor {
 
     override fun readImageSize(file: File): ImageSize {
         return ImageFilterProcessor.readImageSize(file)
+    }
+
+    override fun autoDeskewIfNeeded(file: File): Float {
+        return ImageFilterProcessor.autoDeskewFileIfNeeded(file)
     }
 }

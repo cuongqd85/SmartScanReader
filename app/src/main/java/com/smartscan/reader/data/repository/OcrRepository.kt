@@ -492,6 +492,15 @@ class OcrRepository(
         Result.success(ParagraphWithSentences(updatedParagraph, newSentences))
     }
 
+    suspend fun clearPageOcr(pageId: String) = withContext(Dispatchers.IO) {
+        val existingParagraphs = ocrDao.getParagraphsForPage(pageId)
+        for (old in existingParagraphs) {
+            ocrDao.deleteSentencesForParagraph(old.id)
+        }
+        ocrDao.deleteParagraphsForPage(pageId)
+        ocrDao.updatePageOcrStatus(pageId, OcrStatus.NONE, com.smartscan.reader.data.local.entity.OcrSource.NONE)
+    }
+
     companion object {
         fun buildPageText(paragraphs: List<ParagraphWithSentences>): String {
             return paragraphs.joinToString("\n\n") { it.paragraph.text }

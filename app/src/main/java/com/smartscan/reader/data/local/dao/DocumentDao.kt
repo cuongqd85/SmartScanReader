@@ -84,6 +84,36 @@ interface DocumentDao {
         height: Int
     )
 
+    @Query(
+        "UPDATE pages SET qualityScore = :qualityScore, qualityIssues = :qualityIssues WHERE id = :pageId"
+    )
+    suspend fun updatePageQuality(
+        pageId: String,
+        qualityScore: Int,
+        qualityIssues: String
+    )
+
+    @Query(
+        "UPDATE pages SET imagePath = :imagePath, originalImagePath = :originalImagePath, " +
+            "filterType = :filterType, rotationDegrees = :rotationDegrees, " +
+            "imageWidth = :width, imageHeight = :height, " +
+            "qualityScore = :qualityScore, qualityIssues = :qualityIssues, " +
+            "ocrStatus = :ocrStatus, ocrSource = :ocrSource WHERE id = :pageId"
+    )
+    suspend fun replacePageImageAndQuality(
+        pageId: String,
+        imagePath: String,
+        originalImagePath: String,
+        filterType: String,
+        rotationDegrees: Int,
+        width: Int,
+        height: Int,
+        qualityScore: Int,
+        qualityIssues: String,
+        ocrStatus: String,
+        ocrSource: String
+    )
+
     @Transaction
     suspend fun insertDocumentWithPages(document: DocumentEntity, pages: List<PageEntity>) {
         upsertDocument(document)
