@@ -199,6 +199,7 @@ fun AppNavGraph(container: AppContainer) {
                             geminiApi = container.geminiClient,
                             ttsManager = container.ttsManager,
                             aiVoiceManager = container.aiVoiceTtsManager,
+                            backupRestoreManager = container.backupRestoreManager,
                             updateChecker = container.appUpdateChecker,
                             updateDownloader = container.appUpdateDownloader,
                             exportsDir = container.exportsCacheDir,

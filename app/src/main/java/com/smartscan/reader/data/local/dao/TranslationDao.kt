@@ -9,6 +9,9 @@ import com.smartscan.reader.data.local.entity.TranslationCacheEntity
 @Dao
 interface TranslationDao {
 
+    @Query("SELECT * FROM translation_cache ORDER BY updatedAt DESC")
+    suspend fun getAll(): List<TranslationCacheEntity>
+
     @Query("SELECT * FROM translation_cache WHERE hashKey = :hashKey")
     suspend fun getByHash(hashKey: String): TranslationCacheEntity?
 

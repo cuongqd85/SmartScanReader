@@ -117,4 +117,33 @@ interface DocumentDao {
         )
         return reindexed
     }
+
+    @Transaction
+    suspend fun reorderPagesAndUpdateMeta(
+        documentId: String,
+        orderedPageIds: List<String>,
+        pdfPath: String,
+        updatedAt: Long
+    ): List<PageEntity> {
+        val currentPages = getPagesByDocument(documentId)
+        val pageMap = currentPages.associateBy { it.id }
+        val reordered = orderedPageIds.mapIndexed { idx, id ->
+            val page = pageMap[id] ?: error("Không tìm thấy trang có id=$id")
+            if (page.pageIndex != idx) {
+                updatePageIndex(page.id, idx)
+                page.copy(pageIndex = idx)
+            } else {
+                page
+            }
+        }
+        val coverPath = reordered.firstOrNull()?.imagePath.orEmpty()
+        updateDocumentMeta(
+            documentId = documentId,
+            pdfPath = pdfPath,
+            coverImagePath = coverPath,
+            pageCount = reordered.size,
+            updatedAt = updatedAt
+        )
+        return reordered
+    }
 }

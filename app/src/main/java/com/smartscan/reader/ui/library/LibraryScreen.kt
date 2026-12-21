@@ -126,7 +126,9 @@ fun LibraryScreen(
                 is LibraryEvent.OpenDocument -> {
                     onOpenDocument(event.documentId, event.autoTitled, event.initialPageIndex)
                 }
-                is LibraryEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is LibraryEvent.ShowMessage -> {
+                    scope.launch { snackbarHostState.showSnackbar(event.message) }
+                }
             }
         }
     }

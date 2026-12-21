@@ -46,11 +46,42 @@ enum class OcrMode(
     }
 }
 
+enum class ThemeMode(
+    val displayName: String,
+    val shortLabel: String
+) {
+    SYSTEM(displayName = "Theo hệ thống", shortLabel = "Hệ thống"),
+    LIGHT(displayName = "Giao diện sáng", shortLabel = "Sáng"),
+    DARK(displayName = "Giao diện tối", shortLabel = "Tối");
+
+    companion object {
+        fun fromName(name: String?): ThemeMode {
+            return entries.firstOrNull { it.name == name } ?: SYSTEM
+        }
+    }
+}
+
+enum class ReaderTheme(
+    val displayName: String,
+    val shortLabel: String
+) {
+    DEFAULT(displayName = "Mặc định", shortLabel = "Mặc định"),
+    SEPIA(displayName = "Giấy vàng Sepia", shortLabel = "Sepia");
+
+    companion object {
+        fun fromName(name: String?): ReaderTheme {
+            return entries.firstOrNull { it.name == name } ?: DEFAULT
+        }
+    }
+}
+
 data class AppSettings(
     val geminiApiKey: String = "",
     val geminiModel: String = SettingsDataStore.DEFAULT_GEMINI_MODEL,
     val defaultOcrMode: OcrMode = OcrMode.MLKIT_OFFLINE,
     val defaultPageFilter: PageFilter = PageFilter.ORIGINAL,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val readerTheme: ReaderTheme = ReaderTheme.DEFAULT,
     val ttsSpeed: Float = SettingsDataStore.DEFAULT_TTS_SPEED,
     val ttsAccent: TtsAccent = TtsAccent.US,
     val preferredTtsEngine: String = "",
@@ -82,6 +113,8 @@ class SettingsDataStore(
                 geminiModel = sanitizeModelName(prefs[KEY_GEMINI_MODEL]),
                 defaultOcrMode = OcrMode.fromName(prefs[KEY_DEFAULT_OCR_MODE]),
                 defaultPageFilter = PageFilter.fromName(prefs[KEY_DEFAULT_PAGE_FILTER]),
+                themeMode = ThemeMode.fromName(prefs[KEY_THEME_MODE]),
+                readerTheme = ReaderTheme.fromName(prefs[KEY_READER_THEME]),
                 ttsSpeed = (prefs[KEY_TTS_SPEED] ?: DEFAULT_TTS_SPEED)
                     .coerceIn(MIN_TTS_SPEED, MAX_TTS_SPEED),
                 ttsAccent = TtsAccent.fromName(prefs[KEY_TTS_ACCENT]),
@@ -122,6 +155,18 @@ class SettingsDataStore(
     suspend fun setDefaultPageFilter(filter: PageFilter) {
         dataStore.edit { prefs ->
             prefs[KEY_DEFAULT_PAGE_FILTER] = filter.name
+        }
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        dataStore.edit { prefs ->
+            prefs[KEY_THEME_MODE] = mode.name
+        }
+    }
+
+    suspend fun setReaderTheme(theme: ReaderTheme) {
+        dataStore.edit { prefs ->
+            prefs[KEY_READER_THEME] = theme.name
         }
     }
 
@@ -218,6 +263,8 @@ class SettingsDataStore(
         private val KEY_GEMINI_MODEL = stringPreferencesKey("gemini_model")
         private val KEY_DEFAULT_OCR_MODE = stringPreferencesKey("default_ocr_mode")
         private val KEY_DEFAULT_PAGE_FILTER = stringPreferencesKey("default_page_filter")
+        private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
+        private val KEY_READER_THEME = stringPreferencesKey("reader_theme")
         private val KEY_TTS_SPEED = floatPreferencesKey("tts_speed")
         private val KEY_TTS_ACCENT = stringPreferencesKey("tts_accent")
         private val KEY_PREFERRED_TTS_ENGINE = stringPreferencesKey("preferred_tts_engine")

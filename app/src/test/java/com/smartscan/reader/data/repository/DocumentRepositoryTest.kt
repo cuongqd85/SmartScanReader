@@ -327,4 +327,103 @@ class DocumentRepositoryTest {
         assertNull(repo.getDocumentById(doc.id))
         assertFalse(repo.documentDirectory(doc.id).exists())
     }
+
+    @Test
+    fun reorderPagesUpdatesIndicesCoverAndRebuildsPdfOnce() = runTest {
+        val dao = FakeDocumentDao()
+        val pdfBuilds = intArrayOf(0)
+        val repo = createRepo(dao = dao, pdfBuildCount = pdfBuilds)
+
+        val doc = repo.saveScannedDocument(
+            title = "Sách 3 trang",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("page-A".toByteArray()) },
+                { ByteArrayInputStream("page-B".toByteArray()) },
+                { ByteArrayInputStream("page-C".toByteArray()) }
+            )
+        ).getOrThrow()
+        val initialPages = repo.getPages(doc.id)
+        val p1 = initialPages[0]
+        val p2 = initialPages[1]
+        val p3 = initialPages[2]
+        assertEquals(1, pdfBuilds[0])
+
+        // Đưa trang 3 lên đầu, trang 1 xuống cuối -> [p3, p2, p1]
+        val reordered = repo.reorderPages(doc.id, listOf(p3.id, p2.id, p1.id)).getOrThrow()
+        assertEquals(listOf(p3.id, p2.id, p1.id), reordered.map { it.id })
+        assertEquals(listOf(0, 1, 2), reordered.map { it.pageIndex })
+        assertEquals(2, pdfBuilds[0])
+
+        val storedPages = repo.getPages(doc.id)
+        assertEquals(listOf(p3.id, p2.id, p1.id), storedPages.map { it.id })
+        assertEquals(listOf(0, 1, 2), storedPages.map { it.pageIndex })
+
+        val updatedDoc = repo.getDocumentById(doc.id)!!
+        assertEquals(p3.imagePath, updatedDoc.coverImagePath)
+        assertEquals(3, updatedDoc.pageCount)
+
+        // Thứ tự không đổi -> no-op, không build lại PDF
+        val sameOrder = repo.reorderPages(doc.id, listOf(p3.id, p2.id, p1.id)).getOrThrow()
+        assertEquals(listOf(p3.id, p2.id, p1.id), sameOrder.map { it.id })
+        assertEquals(2, pdfBuilds[0])
+    }
+
+    @Test
+    fun reorderPagesRejectsDuplicateOrMissingPageIds() = runTest {
+        val dao = FakeDocumentDao()
+        val pdfBuilds = intArrayOf(0)
+        val repo = createRepo(dao = dao, pdfBuildCount = pdfBuilds)
+
+        val doc = repo.saveScannedDocument(
+            title = "Tài liệu lỗi reorder",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("p1".toByteArray()) },
+                { ByteArrayInputStream("p2".toByteArray()) }
+            )
+        ).getOrThrow()
+        val pages = repo.getPages(doc.id)
+
+        assertTrue(repo.reorderPages(doc.id, listOf(pages[0].id, pages[0].id)).isFailure)
+        assertTrue(repo.reorderPages(doc.id, listOf(pages[0].id)).isFailure)
+        assertTrue(repo.reorderPages(doc.id, listOf(pages[0].id, "unknown-id")).isFailure)
+        assertEquals(1, pdfBuilds[0])
+        assertEquals(listOf(pages[0].id, pages[1].id), repo.getPages(doc.id).map { it.id })
+    }
+
+    @Test
+    fun reorderPagesDoesNotMutateDatabaseWhenPdfRebuildFails() = runTest {
+        val dao = FakeDocumentDao()
+        var failBuild = false
+        val pdfBackend = object : PdfWriterBackend {
+            override fun writePdf(imageFiles: List<File>, outputTempFile: File, marginPt: Float): Int {
+                if (failBuild) throw IllegalStateException("disk full")
+                outputTempFile.writeText("PDF=${imageFiles.size}")
+                return imageFiles.size
+            }
+        }
+        val repo = DocumentRepository(
+            documentDao = dao,
+            documentsRootDir = tempFolder.newFolder("docs_fail_${System.nanoTime()}"),
+            pdfBuilder = PdfBuilder(pdfBackend),
+            imageProcessor = FakeImageProcessor(),
+            clock = { 5_000L },
+            idGenerator = generateSequence(1) { it + 1 }.map { "f-$it" }.iterator()::next
+        )
+
+        val doc = repo.saveScannedDocument(
+            title = "Safe reorder",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("a".toByteArray()) },
+                { ByteArrayInputStream("b".toByteArray()) }
+            )
+        ).getOrThrow()
+        val pages = repo.getPages(doc.id)
+        val originalCover = doc.coverImagePath
+
+        failBuild = true
+        val res = repo.reorderPages(doc.id, listOf(pages[1].id, pages[0].id))
+        assertTrue(res.isFailure)
+        assertEquals(listOf(pages[0].id, pages[1].id), repo.getPages(doc.id).map { it.id })
+        assertEquals(originalCover, repo.getDocumentById(doc.id)?.coverImagePath)
+    }
 }

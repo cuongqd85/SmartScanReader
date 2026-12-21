@@ -30,6 +30,8 @@ class TranslationRepositoryTest {
     private class FakeTranslationDao : TranslationDao {
         val store = mutableMapOf<String, TranslationCacheEntity>()
 
+        override suspend fun getAll(): List<TranslationCacheEntity> = store.values.toList()
+
         override suspend fun getByHash(hashKey: String): TranslationCacheEntity? = store[hashKey]
 
         override suspend fun upsert(entry: TranslationCacheEntity) {

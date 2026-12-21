@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -79,11 +80,14 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -150,6 +154,7 @@ fun DocumentDetailScreen(
     var viewerMode by remember { mutableStateOf(ViewerMode.PDF) }
     var menuExpanded by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
+    var showReorderSheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showFolderDialog by remember { mutableStateOf(false) }
     var showDeleteDocDialog by remember { mutableStateOf(false) }
@@ -180,7 +185,9 @@ fun DocumentDetailScreen(
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
             when (event) {
-                is DocumentDetailEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is DocumentDetailEvent.ShowMessage -> {
+                    scope.launch { snackbarHostState.showSnackbar(event.message) }
+                }
                 is DocumentDetailEvent.ShareExportedFile -> {
                     ShareHelper.shareFile(
                         context = context,
@@ -231,10 +238,14 @@ fun DocumentDetailScreen(
         pageCount = { pages.size.coerceAtLeast(1) }
     )
     val thumbListState = rememberLazyListState()
+    var activePageIndex by rememberSaveable(initialPageIndex) {
+        mutableIntStateOf(initialPageIndex.coerceAtLeast(0))
+    }
+    var pendingPagerSync by remember { mutableStateOf(false) }
     var didApplyInitialPage by remember(initialPageIndex) { mutableStateOf(false) }
 
     val safeCurrentIndex = if (pages.isNotEmpty()) {
-        pagerState.currentPage.coerceIn(0, pages.lastIndex)
+        activePageIndex.coerceIn(0, pages.lastIndex)
     } else {
         0
     }
@@ -244,20 +255,41 @@ fun DocumentDetailScreen(
         if (pages.isNotEmpty() && !didApplyInitialPage) {
             didApplyInitialPage = true
             val target = initialPageIndex.coerceIn(0, pages.lastIndex)
-            if (pagerState.currentPage != target) {
+            activePageIndex = target
+            pendingPagerSync = true
+            if (viewerMode == ViewerMode.PDF && pagerState.currentPage != target) {
                 pagerState.scrollToPage(target)
+                pendingPagerSync = false
             }
             viewModel.selectPage(target)
-            thumbListState.scrollToItem(target)
+            if (viewerMode == ViewerMode.PDF) {
+                thumbListState.scrollToItem(target)
+            }
         }
     }
 
-    LaunchedEffect(safeCurrentIndex, pages.size, didApplyInitialPage) {
+    // Đồng bộ ngược Pager & Thumbnail khi đổi trang từ Reader hoặc initialPageIndex rồi hiển thị Ảnh/PDF
+    LaunchedEffect(safeCurrentIndex, viewerMode, pages.size, didApplyInitialPage) {
         if (!didApplyInitialPage) return@LaunchedEffect
         viewModel.selectPage(safeCurrentIndex)
-        if (pages.isNotEmpty() && safeCurrentIndex < pages.size) {
+        if (viewerMode == ViewerMode.PDF && pages.isNotEmpty()) {
+            if (pendingPagerSync || pagerState.currentPage != safeCurrentIndex) {
+                pagerState.scrollToPage(safeCurrentIndex)
+            }
+            pendingPagerSync = false
             thumbListState.animateScrollToItem(safeCurrentIndex)
         }
+    }
+
+    // Đồng bộ khi người dùng vuốt HorizontalPager trong chế độ Ảnh/PDF
+    LaunchedEffect(pagerState, viewerMode, pages.size, didApplyInitialPage) {
+        if (!didApplyInitialPage || viewerMode != ViewerMode.PDF || pages.isEmpty()) return@LaunchedEffect
+        snapshotFlow { pagerState.settledPage }
+            .collect { paged ->
+                if (!pendingPagerSync && paged in pages.indices && paged != activePageIndex) {
+                    activePageIndex = paged
+                }
+            }
     }
 
     Scaffold(
@@ -353,6 +385,15 @@ fun DocumentDetailScreen(
                                 onClick = {
                                     menuExpanded = false
                                     showFolderDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Sắp xếp thứ tự trang") },
+                                leadingIcon = { Icon(Icons.Rounded.SwapVert, contentDescription = null) },
+                                enabled = pages.size > 1,
+                                onClick = {
+                                    menuExpanded = false
+                                    showReorderSheet = true
                                 }
                             )
                             DropdownMenuItem(
@@ -523,6 +564,7 @@ fun DocumentDetailScreen(
                             totalPages = pages.size,
                             paragraphs = state.currentPageParagraphs,
                             fontSizeSp = state.settings.readerFontSizeSp,
+                            readerTheme = state.settings.readerTheme,
                             defaultOcrMode = state.settings.defaultOcrMode,
                             hasGeminiApiKey = state.settings.hasGeminiApiKey,
                             isOcrBusy = state.ocrProgress != null || state.busyMessage != null,
@@ -530,15 +572,18 @@ fun DocumentDetailScreen(
                             learningState = state.learningState,
                             onPreviousPage = {
                                 if (safeCurrentIndex > 0) {
-                                    scope.launch { pagerState.animateScrollToPage(safeCurrentIndex - 1) }
+                                    pendingPagerSync = true
+                                    activePageIndex = safeCurrentIndex - 1
                                 }
                             },
                             onNextPage = {
                                 if (safeCurrentIndex < pages.lastIndex) {
-                                    scope.launch { pagerState.animateScrollToPage(safeCurrentIndex + 1) }
+                                    pendingPagerSync = true
+                                    activePageIndex = safeCurrentIndex + 1
                                 }
                             },
                             onFontSizeChange = { viewModel.setReaderFontSize(it) },
+                            onToggleReaderTheme = { viewModel.toggleReaderTheme() },
                             onRunPageOcr = { mode -> viewModel.runOcrForPage(currentPage, mode) },
                             onRunAllPagesOcr = { mode -> viewModel.runOcrForAllPages(mode) },
                             onEditParagraph = { paragraphId, newText ->
@@ -788,7 +833,8 @@ fun DocumentDetailScreen(
                                                 shape = RoundedCornerShape(6.dp)
                                             )
                                             .clickable {
-                                                scope.launch { pagerState.animateScrollToPage(index) }
+                                                pendingPagerSync = true
+                                                activePageIndex = index
                                             }
                                     ) {
                                         AsyncImage(
@@ -849,30 +895,55 @@ fun DocumentDetailScreen(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 8.dp),
+                                            .padding(horizontal = 4.dp),
                                         horizontalArrangement = Arrangement.SpaceEvenly,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        TextButton(onClick = { viewModel.rotatePage(page, clockwise = true) }) {
+                                        TextButton(
+                                            onClick = { viewModel.rotatePage(page, clockwise = true) },
+                                            contentPadding = PaddingValues(horizontal = 6.dp)
+                                        ) {
                                             Icon(
                                                 imageVector = Icons.AutoMirrored.Rounded.RotateRight,
                                                 contentDescription = null,
                                                 modifier = Modifier.size(18.dp)
                                             )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Xoay 90°")
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Xoay", maxLines = 1)
                                         }
                                         TextButton(
                                             onClick = { viewModel.applyFilterToAll(activeFilter) },
-                                            enabled = pages.size > 1
+                                            enabled = pages.size > 1,
+                                            contentPadding = PaddingValues(horizontal = 6.dp)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Rounded.AutoFixHigh,
                                                 contentDescription = null,
                                                 modifier = Modifier.size(18.dp)
                                             )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Áp dụng hết")
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Áp hết", maxLines = 1)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                if (pages.size <= 1) {
+                                                    viewModel.notifyMessage(
+                                                        "Tài liệu cần ít nhất 2 trang để sắp xếp thứ tự."
+                                                    )
+                                                } else {
+                                                    showReorderSheet = true
+                                                }
+                                            },
+                                            enabled = pages.size > 1,
+                                            contentPadding = PaddingValues(horizontal = 6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.SwapVert,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Sắp xếp", maxLines = 1)
                                         }
                                         TextButton(
                                             onClick = {
@@ -883,7 +954,8 @@ fun DocumentDetailScreen(
                                                 } else {
                                                     pageToDelete = page
                                                 }
-                                            }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Rounded.DeleteOutline,
@@ -891,8 +963,8 @@ fun DocumentDetailScreen(
                                                 tint = MaterialTheme.colorScheme.error,
                                                 modifier = Modifier.size(18.dp)
                                             )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Xóa trang", color = MaterialTheme.colorScheme.error)
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Xóa", color = MaterialTheme.colorScheme.error, maxLines = 1)
                                         }
                                     }
                                 }
@@ -973,6 +1045,17 @@ fun DocumentDetailScreen(
             onSaveVocab = { word, meaning, ipa, contextSentence ->
                 viewModel.saveVocabWord(word, meaning, ipa, contextSentence)
             }
+        )
+    }
+
+    if (showReorderSheet && pages.size > 1) {
+        ReorderPagesSheet(
+            pages = pages,
+            onConfirm = { orderedIds ->
+                showReorderSheet = false
+                viewModel.reorderPages(orderedIds)
+            },
+            onDismiss = { showReorderSheet = false }
         )
     }
 

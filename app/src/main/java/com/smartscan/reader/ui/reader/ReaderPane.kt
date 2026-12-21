@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.GTranslate
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Stop
@@ -58,6 +59,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.smartscan.reader.data.local.OcrMode
+import com.smartscan.reader.data.local.ReaderTheme
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.entity.OcrSource
 import com.smartscan.reader.data.local.entity.OcrStatus
@@ -67,6 +69,7 @@ import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.ParagraphWithSentences
 import com.smartscan.reader.domain.tts.RepeatCount
 import com.smartscan.reader.domain.tts.TtsPlaybackState
+import com.smartscan.reader.ui.theme.SepiaReaderColors
 import com.smartscan.reader.ui.viewer.ReaderLearningState
 import kotlin.math.roundToInt
 
@@ -77,6 +80,7 @@ fun ReaderPane(
     totalPages: Int,
     paragraphs: List<ParagraphWithSentences>,
     fontSizeSp: Float,
+    readerTheme: ReaderTheme = ReaderTheme.DEFAULT,
     defaultOcrMode: OcrMode,
     hasGeminiApiKey: Boolean,
     isOcrBusy: Boolean,
@@ -85,6 +89,7 @@ fun ReaderPane(
     onPreviousPage: () -> Unit,
     onNextPage: () -> Unit,
     onFontSizeChange: (Float) -> Unit,
+    onToggleReaderTheme: () -> Unit = {},
     onRunPageOcr: (OcrMode) -> Unit,
     onRunAllPagesOcr: (OcrMode) -> Unit,
     onEditParagraph: (paragraphId: String, newText: String) -> Unit,
@@ -105,15 +110,19 @@ fun ReaderPane(
 
     val fullPageText = remember(paragraphs) { OcrRepository.buildPageText(paragraphs) }
     val activeSheet = learningState.sentenceSheet
+    val isSepia = readerTheme == ReaderTheme.SEPIA
+    val baseColorScheme = MaterialTheme.colorScheme
+    val activeColorScheme = if (isSepia) SepiaReaderColors else baseColorScheme
 
+    MaterialTheme(colorScheme = activeColorScheme) {
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
     ) {
-        // Thanh điều khiển Reader: chuyển trang, song ngữ, dịch trang, cỡ chữ, copy, OCR
+        // Thanh điều khiển Reader: chuyển trang, song ngữ, dịch trang, Sepia, cỡ chữ, copy, OCR
         Surface(
-            color = MaterialTheme.colorScheme.surface,
+            color = if (isSepia) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
             tonalElevation = 1.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -216,6 +225,19 @@ fun ReaderPane(
                         )
                     },
                     label = { Text("Lặp ${ttsState.shadowingRepeat.label}") }
+                )
+
+                FilterChip(
+                    selected = isSepia,
+                    onClick = onToggleReaderTheme,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Palette,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    label = { Text("Sepia") }
                 )
 
                 TextButton(
@@ -463,6 +485,7 @@ fun ReaderPane(
             },
             onDismiss = { editingTarget = null }
         )
+    }
     }
 }
 

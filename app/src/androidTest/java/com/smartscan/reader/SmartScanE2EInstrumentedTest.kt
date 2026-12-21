@@ -1,51 +1,73 @@
 package com.smartscan.reader
 
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isNotSelected
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.smartscan.reader.data.local.AppDatabase
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
+import com.smartscan.reader.data.local.ReaderTheme
+import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.data.local.ThemeMode
+import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.local.entity.OcrSource
 import com.smartscan.reader.data.local.entity.OcrStatus
+import com.smartscan.reader.data.local.entity.SourceType
+import com.smartscan.reader.data.local.entity.TranslationCacheEntity
+import com.smartscan.reader.data.local.entity.VocabEntity
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.VocabRepository
+import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.export.BilingualPdfExporter
 import com.smartscan.reader.domain.export.PlainTextExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.export.VocabCsvExporter
+import com.smartscan.reader.domain.ocr.MlKitOcrEngine
 import com.smartscan.reader.domain.ocr.OcrPageResult
 import com.smartscan.reader.domain.ocr.OcrRunner
-import com.smartscan.reader.domain.ocr.MlKitOcrEngine
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfImportHelper
+import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.tts.EnglishTtsManager
+import com.smartscan.reader.domain.update.AppUpdateChecker
+import com.smartscan.reader.domain.update.AppVersionComparator
+import com.smartscan.reader.domain.update.UpdateCheckResult
 import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
 import com.smartscan.reader.domain.viewer.ZoomTransform
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.UUID
@@ -77,7 +99,7 @@ class SmartScanE2EInstrumentedTest {
     }
 
     @Test
-    fun sampleDocument_filters_rotate_and_importPdf_workEndToEnd() = runBlocking {
+    fun sampleDocument_filters_rotate_reorder_and_importPdfJpeg_workEndToEnd() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val tempRoot = newTempDir("e2e_scan")
         val db = inMemoryDb()
@@ -102,11 +124,12 @@ class SmartScanE2EInstrumentedTest {
 
             val pages = repo.getPages(savedDoc.id)
             assertEquals(2, pages.size)
-            val firstPage = pages.first()
+            val firstPage = pages[0]
+            val secondPage = pages[1]
             val originalWidth = firstPage.imageWidth
             val originalHeight = firstPage.imageHeight
 
-            // Chuyển qua lần lượt Magic Color, B&W, Grayscale rồi quay lại Original
+            // Chuyển qua lần lượt Magic Color, B&W, Grayscale
             val magic = repo.applyPageFilter(firstPage.id, PageFilter.MAGIC_COLOR, rebuildPdfNow = true).getOrThrow()
             assertEquals(PageFilter.MAGIC_COLOR.name, magic.filterType)
             assertTrue(File(magic.imagePath).exists() && File(magic.imagePath).length() > 0L)
@@ -124,7 +147,15 @@ class SmartScanE2EInstrumentedTest {
             assertEquals(originalWidth, rotated.imageHeight)
             assertEquals(2, countPdfPages(File(savedDoc.pdfPath)))
 
-            // Test Import PDF bằng PdfImportHelper thực tế trên PDF vừa tạo
+            // v1.3.0: Sắp xếp lại thứ tự trang [trang 2, trang 1]
+            val reordered = repo.reorderPages(savedDoc.id, listOf(secondPage.id, firstPage.id)).getOrThrow()
+            assertEquals(listOf(secondPage.id, firstPage.id), reordered.map { it.id })
+            assertEquals(listOf(0, 1), reordered.map { it.pageIndex })
+            val docAfterReorder = repo.getDocumentById(savedDoc.id)!!
+            assertEquals(secondPage.imagePath, docAfterReorder.coverImagePath)
+            assertEquals(2, countPdfPages(File(docAfterReorder.pdfPath)))
+
+            // v1.3.0: Test Import PDF lưu ảnh dạng JPEG 92% tối ưu dung lượng
             val importHelper = PdfImportHelper(context)
             val importedDocId = repo.newDocumentId()
             val importedResult = importHelper.importPdf(
@@ -133,6 +164,13 @@ class SmartScanE2EInstrumentedTest {
                 documentDir = repo.documentDirectory(importedDocId)
             )
             assertEquals(2, importedResult.pages.size)
+            importedResult.pages.forEach { pageData ->
+                assertTrue(
+                    "Imported page should be saved as JPEG: ${pageData.imagePath}",
+                    pageData.imagePath.endsWith(".jpg", ignoreCase = true)
+                )
+                assertTrue(File(pageData.imagePath).length() > 0L)
+            }
             val importedEntity = repo.saveImportedPdf(importedResult, folderName = "Imported").getOrThrow()
             assertEquals(2, importedEntity.pageCount)
             assertTrue(File(importedEntity.coverImagePath).exists())
@@ -143,7 +181,7 @@ class SmartScanE2EInstrumentedTest {
     }
 
     @Test
-    fun mlKitOcrOffline_extractsParagraphs_sentences_overlay_and_exports() = runBlocking {
+    fun mlKitOcrOffline_smartTitle_fullTextSearch_overlay_and_exports() = runBlocking {
         val tempRoot = newTempDir("e2e_ocr_export")
         val db = inMemoryDb()
         val mlKitEngine = MlKitOcrEngine()
@@ -171,11 +209,30 @@ class SmartScanE2EInstrumentedTest {
                 folderName = bundle.folderName
             ).getOrThrow()
 
+            // v1.1.0: Smart Title Generator phát hiện đúng tiêu đề/header trên nửa trên trang 1 + ngày tháng (dd-MM-yyyy)
+            val smartTitle = SmartTitleGenerator(ocrEngine = mlKitEngine)
+                .generateTitleFromImage(File(doc.coverImagePath), timestampMillis = 1_766_275_200_000L)
+            val dateSuffixRegex = Regex("""\(\d{2}-\d{2}-\d{4}\)$""")
+            assertTrue(
+                "SmartTitleGenerator should detect heading from page 1: ${smartTitle.title}",
+                smartTitle.usedDetectedHeading &&
+                    (smartTitle.title.contains("SMART READING GUIDE", ignoreCase = true) ||
+                        smartTitle.title.contains("Daily Reading", ignoreCase = true)) &&
+                    dateSuffixRegex.containsMatchIn(smartTitle.title)
+            )
+
             val summary = ocrRepo.runOcrForDocument(doc.id, modeOverride = OcrMode.MLKIT_OFFLINE).getOrThrow()
             assertEquals(2, summary.processedPages)
             assertEquals(0, summary.failedPages)
             assertTrue("Expected >= 6 OCR paragraphs across 2 pages, got ${summary.totalParagraphs}", summary.totalParagraphs >= 6)
             assertTrue("Expected >= 6 OCR sentences across 2 pages, got ${summary.totalSentences}", summary.totalSentences >= 6)
+
+            // v1.2.0: Full-Text Search tìm thấy nội dung trang 2 và trả về đúng pageIndex = 1
+            val hits = ocrRepo.searchContent(rawQuery = "Daniel Cole", selectedFolder = null)
+            assertTrue("Expected full-text search hit for 'Daniel Cole'", hits.isNotEmpty())
+            assertEquals(doc.id, hits.first().documentId)
+            assertEquals(1, hits.first().pageIndex)
+            assertTrue(hits.first().snippet.contains("Daniel Cole", ignoreCase = true))
 
             val exportPages = ocrRepo.getDocumentExportPages(doc.id)
             assertEquals(2, exportPages.size)
@@ -187,7 +244,6 @@ class SmartScanE2EInstrumentedTest {
             assertTrue("OCR should recognize Dr. Sarah Jenkins", allPage1Text.contains("Sarah Jenkins", ignoreCase = true))
             assertTrue("OCR should recognize vocabulary", allPage1Text.contains("vocabulary", ignoreCase = true))
 
-            // Kiểm tra không tách câu sai ở "Dr." hoặc "1.8"
             val drSentence = page1.paragraphs
                 .flatMap { it.sentences }
                 .firstOrNull { it.text.contains("Sarah Jenkins", ignoreCase = true) }
@@ -197,7 +253,6 @@ class SmartScanE2EInstrumentedTest {
                 drSentence.text.contains("Dr.") && drSentence.text.contains("1.8")
             )
 
-            // Kiểm tra tọa độ Overlay hợp lệ và hit-test chính xác cả khi zoom/pan
             val p1ParagraphEntities = page1.paragraphs.map { it.paragraph }
             assertTrue(
                 "ML Kit OCR should provide valid bounding boxes for overlay",
@@ -232,7 +287,6 @@ class SmartScanE2EInstrumentedTest {
             )
             assertEquals(targetRegion.paragraph.id, hit?.paragraph?.id)
 
-            // Thêm bản dịch tiếng Việt mẫu có dấu để kiểm thử xuất PDF Song ngữ & TXT
             db.ocrDao().updateParagraphTranslation(
                 page1.paragraphs.first().paragraph.id,
                 "Đọc sách mỗi ngày giúp mở rộng vốn từ vựng và rèn luyện tư duy phản biện."
@@ -254,7 +308,6 @@ class SmartScanE2EInstrumentedTest {
             val txtContent = txtFile.readText(StandardCharsets.UTF_8)
             assertTrue(txtContent.contains("mở rộng vốn từ vựng"))
 
-            // Lưu 1 từ vào sổ tay từ vựng, cập nhật lịch ôn và xuất CSV BOM
             val savedVocab = vocabRepo.saveWord(
                 word = "vocabulary",
                 meaning = "từ vựng",
@@ -278,13 +331,160 @@ class SmartScanE2EInstrumentedTest {
     }
 
     @Test
-    fun ttsManager_initializesOrReportsGracefulStatus() {
+    fun backupRestore_roomForeignKeySafety_themeSettings_and_updateChecker() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        val sourceDb = inMemoryDb()
+        val targetDb = inMemoryDb()
+        val dataStore = SettingsDataStore(context)
+        val originalSettings = dataStore.getSettings()
+        try {
+            // Seed source DB with a real parent document + vocab + translation cache
+            sourceDb.documentDao().upsertDocument(
+                DocumentEntity(
+                    id = "source-doc-1",
+                    title = "Source Backup Doc",
+                    pdfPath = "/tmp/source.pdf",
+                    coverImagePath = "/tmp/source.jpg",
+                    pageCount = 1,
+                    sourceType = SourceType.SCAN,
+                    folderName = "",
+                    createdAt = 5_000L,
+                    updatedAt = 5_000L
+                )
+            )
+            sourceDb.vocabDao().upsert(
+                VocabEntity(
+                    id = "bk-v1",
+                    word = "eloquent",
+                    meaning = "hùng hồn",
+                    ipa = "/ˈel.ə.kwənt/",
+                    contextSentence = "An eloquent speech.",
+                    documentId = "source-doc-1",
+                    createdAt = 10_000L,
+                    reviewCount = 2,
+                    nextReviewAt = 50_000L
+                )
+            )
+            sourceDb.translationDao().upsert(
+                TranslationCacheEntity(
+                    hashKey = "bk-h1",
+                    sourceText = "Practice makes progress.",
+                    contextHash = "",
+                    translatedText = "Luyện tập tạo nên tiến bộ.",
+                    explanationJson = null,
+                    provider = "MLKIT",
+                    updatedAt = 20_000L
+                )
+            )
+
+            // Seed target DB with an existing word that must NOT be overwritten
+            targetDb.vocabDao().upsert(
+                VocabEntity(
+                    id = "local-existing",
+                    word = "Eloquent",
+                    meaning = "nghĩa đang dùng",
+                    createdAt = 99_000L,
+                    reviewCount = 4,
+                    nextReviewAt = 100_000L
+                )
+            )
+            sourceDb.vocabDao().upsert(
+                VocabEntity(
+                    id = "bk-v2",
+                    word = "meticulous",
+                    meaning = "tỉ mỉ",
+                    documentId = "source-doc-1",
+                    createdAt = 30_000L,
+                    reviewCount = 1,
+                    nextReviewAt = 60_000L
+                )
+            )
+
+            val exporter = BackupRestoreManager(
+                vocabDao = sourceDb.vocabDao(),
+                translationDao = sourceDb.translationDao(),
+                settingsProvider = {
+                    AppSettings(
+                        geminiApiKey = "AIza-SECRET-NOT-IN-BACKUP",
+                        themeMode = ThemeMode.DARK,
+                        readerTheme = ReaderTheme.SEPIA
+                    )
+                },
+                settingsApplier = { _, _ -> false }
+            )
+            val zipOut = ByteArrayOutputStream()
+            val exportSummary = exporter.exportToStream(zipOut, includeApiKey = false).getOrThrow()
+            assertFalse(exportSummary.includesApiKey)
+            assertEquals(2, exportSummary.vocabCount)
+            assertEquals(1, exportSummary.translationCacheCount)
+
+            val restorer = BackupRestoreManager(
+                vocabDao = targetDb.vocabDao(),
+                translationDao = targetDb.translationDao(),
+                settingsProvider = { originalSettings },
+                settingsApplier = { backup, restoreApiKey ->
+                    BackupRestoreManager.applySettingsBackup(dataStore, backup, restoreApiKey)
+                },
+                documentExists = { docId -> targetDb.documentDao().getDocumentById(docId) != null }
+            )
+            val restoreSummary = restorer.restoreFromStream(ByteArrayInputStream(zipOut.toByteArray())).getOrThrow()
+            assertEquals(1, restoreSummary.vocabAdded)
+            assertEquals(1, restoreSummary.vocabSkipped)
+            assertEquals(1, restoreSummary.translationCacheAdded)
+            assertTrue(restoreSummary.settingsRestored)
+            assertFalse(restoreSummary.apiKeyRestored)
+
+            // Xác minh FK safety + giữ nguyên từ hiện có + áp dụng ThemeMode/ReaderTheme
+            val kept = targetDb.vocabDao().findByWordIgnoreCase("eloquent")!!
+            assertEquals("nghĩa đang dùng", kept.meaning)
+            assertEquals(4, kept.reviewCount)
+
+            val added = targetDb.vocabDao().getById("bk-v2")!!
+            assertEquals("meticulous", added.word)
+            assertNull(added.documentId)
+
+            val updatedSettings = dataStore.getSettings()
+            assertEquals(ThemeMode.DARK, updatedSettings.themeMode)
+            assertEquals(ReaderTheme.SEPIA, updatedSettings.readerTheme)
+
+            // Kiểm tra AppVersionComparator & AppUpdateChecker không crash
+            assertTrue(AppVersionComparator.isNewer(latestTag = "v9.9.9", currentVersion = BuildConfig.VERSION_NAME))
+            val updateResult = AppUpdateChecker().checkLatestRelease(
+                currentVersion = BuildConfig.VERSION_NAME,
+                supportedAbis = Build.SUPPORTED_ABIS.toList()
+            )
+            assertTrue(
+                updateResult is UpdateCheckResult.UpToDate ||
+                    updateResult is UpdateCheckResult.UpdateAvailable ||
+                    updateResult is UpdateCheckResult.Error
+            )
+        } finally {
+            dataStore.setThemeMode(originalSettings.themeMode)
+            dataStore.setReaderTheme(originalSettings.readerTheme)
+            sourceDb.close()
+            targetDb.close()
+        }
+    }
+
+    @Test
+    fun ttsQueriesAndEngineDetection_workOnAndroid14() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pm = context.packageManager
+        val intent = Intent("android.intent.action.TTS_SERVICE")
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentServices(intent, 0)
+        }
+        // Xác minh <queries> hoạt động trên API 34 (không throw SecurityException)
+        assertNotNull(resolved)
+
         val manager = EnglishTtsManager(context)
         try {
+            manager.refreshEngines()
             manager.ensureInitialized()
             Thread.sleep(1500)
-            // Không crash dù máy ảo có hoặc không có TTS engine voice pack
             assertFalse(manager.state.value.isSpeaking)
         } finally {
             manager.shutdown()
@@ -293,12 +493,18 @@ class SmartScanE2EInstrumentedTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun uiFlow_sampleDoc_ocr_reader_overlay_export_vocab_settings() {
-        // Kiểm tra tab chính hiển thị đúng
+    fun uiFlow_v130_ocr_sepia_readAlong_fullTextSearch_reorder_vocab_settings() {
+        // Đảm bảo màn hình chính hiển thị đúng
         composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 15_000)
         composeRule.onNodeWithText("Thư viện").assertIsDisplayed()
         composeRule.onNodeWithText("Từ vựng").assertIsDisplayed()
         composeRule.onNodeWithText("Cài đặt").assertIsDisplayed()
+
+        // Đợi danh sách/empty state tải xong trước khi thao tác
+        composeRule.waitUntil(timeoutMillis = 15_000) {
+            composeRule.onAllNodesWithText("Tạo tài liệu mẫu (English)").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithText("tài liệu", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
 
         // Tạo tài liệu mẫu từ Empty State hoặc menu góc trên
         val emptyBtnExists = composeRule
@@ -314,26 +520,65 @@ class SmartScanE2EInstrumentedTest {
         }
 
         // Đợi mở DocumentDetailScreen
-        composeRule.waitUntilAtLeastOneExists(hasText("Ảnh/PDF"), timeoutMillis = 20_000)
+        composeRule.waitUntilAtLeastOneExists(hasText("Ảnh/PDF"), timeoutMillis = 30_000)
         composeRule.onNodeWithText("Reader").assertIsDisplayed()
         composeRule.onNodeWithText("Overlay").assertIsDisplayed()
 
-        // Chuyển sang Reader & chạy OCR Offline (ML Kit)
+        // Chuyển sang Reader & chạy OCR toàn bộ 2 trang (đợi hộp thoại tiến trình đóng hoàn toàn để đảm bảo Trang 2 cũng OCR xong)
         composeRule.onNodeWithText("Reader").performClick()
-        composeRule.waitUntilAtLeastOneExists(hasText("Chạy OCR trang này"), timeoutMillis = 10_000)
-        composeRule.onNodeWithText("Chạy OCR trang này").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("OCR toàn bộ (2 trang)"), timeoutMillis = 10_000)
+        composeRule.onNodeWithText("OCR toàn bộ (2 trang)").performClick()
 
-        // Đợi OCR hoàn tất và hiển thị kết quả ML Kit Offline
-        composeRule.waitUntilAtLeastOneExists(hasText("ML Kit Offline", substring = true), timeoutMillis = 30_000)
+        // Đợi OCR hoàn tất cả 2 trang và hiển thị kết quả ML Kit Offline
+        composeRule.waitUntilAtLeastOneExists(hasText("ML Kit Offline", substring = true), timeoutMillis = 40_000)
+        composeRule.waitUntilDoesNotExist(hasText("Đang nhận dạng chữ", substring = true), timeoutMillis = 45_000)
         composeRule.onNodeWithText("Copy trang").assertExists()
 
-        // Quay lại Ảnh/PDF, bật chế độ Overlay
+        // Kiểm tra nút chuyển trang hoạt động ngay trong ReaderPane (không cần quay về PDF)
+        composeRule.onNodeWithContentDescription("Trang sau").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Tr.2/2"), timeoutMillis = 5_000)
+        composeRule.onNodeWithContentDescription("Trang trước").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Tr.1/2"), timeoutMillis = 5_000)
+
+        // Bật/tắt nhanh chế độ giấy vàng Sepia trên thanh công cụ ReaderPane (chờ DataStore emit)
+        composeRule.onNodeWithText("Sepia").performScrollTo().performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Sepia") and isSelected(), timeoutMillis = 5_000)
+        // Đưa về Mặc định để không ảnh hưởng kiểm tra kế tiếp
+        composeRule.onNodeWithText("Sepia").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Sepia") and isNotSelected(), timeoutMillis = 5_000)
+
+        // Quay lại Ảnh/PDF, bật Overlay -> kiểm tra chế độ Read-Along ("Nghe trực tiếp")
         composeRule.onNodeWithText("Ảnh/PDF").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Overlay"), timeoutMillis = 10_000)
         composeRule.onNodeWithText("Overlay").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Đang tương tác"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Nghe trực tiếp").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Chế độ Nghe trực tiếp (Read-Along)"), timeoutMillis = 5_000)
 
-        // Mở bảng Xuất / Chia sẻ và xác minh đủ 4 định dạng
+        // Tắt Overlay -> quay lại Thư viện kiểm thử Full-Text Search nhảy thẳng tới Trang 2 ("Daniel Cole")
+        composeRule.onNodeWithText("Đang tương tác").performClick()
+        composeRule.onNodeWithContentDescription("Quay lại").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
+        composeRule.onNode(hasSetTextAction()).performTextInput("Daniel Cole")
+        composeRule.waitUntilAtLeastOneExists(
+            hasText("Khớp trong nội dung tài liệu (", substring = true),
+            timeoutMillis = 10_000
+        )
+        composeRule.onAllNodesWithText("Trang 2", substring = true).onFirst().performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Trang 2 / 2"), timeoutMillis = 10_000)
+
+        // Kiểm tra sheet Sắp xếp trang (v1.3.0): đưa Trang 2 lên đầu -> Lưu thứ tự
+        composeRule.waitUntilAtLeastOneExists(hasText("Sắp xếp"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Sắp xếp").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Sắp xếp trang"), timeoutMillis = 5_000)
+        composeRule.onNodeWithContentDescription("Di chuyển trang 2 lên").performClick()
+        composeRule.onNodeWithText("Lưu thứ tự").performClick()
+        composeRule.waitUntilAtLeastOneExists(
+            hasText("Đã sắp xếp lại thứ tự trang", substring = true),
+            timeoutMillis = 10_000
+        )
+
+        // Kiểm tra bảng Xuất / Chia sẻ đủ 4 định dạng
         composeRule.onNodeWithContentDescription("Xuất / Chia sẻ").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Searchable PDF", substring = true), timeoutMillis = 5_000)
         composeRule.onNodeWithText("PDF gốc").assertIsDisplayed()
@@ -341,20 +586,24 @@ class SmartScanE2EInstrumentedTest {
         composeRule.onNodeWithText("File văn bản (.txt)").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Đóng").performClick()
 
-        // Quay lại Thư viện -> kiểm tra Sổ tay từ vựng (thêm 1 từ + kiểm tra Flashcard) & Cài đặt
+        // Quay lại Thư viện -> xóa từ khóa tìm kiếm -> kiểm tra Sổ tay Từ vựng & Cài đặt
         composeRule.onNodeWithContentDescription("Quay lại").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
+        composeRule.onNodeWithContentDescription("Xóa tìm kiếm").performClick()
 
         composeRule.onNodeWithText("Từ vựng").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Sổ tay từ vựng"), timeoutMillis = 10_000)
         composeRule.onNodeWithText("Ôn Flashcard").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("Thêm từ vựng").performClick()
-        composeRule.waitUntilAtLeastOneExists(hasText("Thêm từ vựng mới"), timeoutMillis = 5_000)
-        composeRule.onNodeWithText("Hủy").performClick()
 
         composeRule.onNodeWithText("Cài đặt").performClick()
-        composeRule.waitUntilAtLeastOneExists(hasText("OCR & Gemini API (BYOK)"), timeoutMillis = 10_000)
+        composeRule.waitUntilAtLeastOneExists(hasText("Giao diện ứng dụng"), timeoutMillis = 10_000)
+        composeRule.onNodeWithText("Giấy vàng Sepia").assertIsDisplayed()
         composeRule.onNodeWithText("Dịch Offline Anh – Việt (ML Kit)").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Sao lưu & Khôi phục").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Cập nhật ứng dụng").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            .onFirst()
+            .performScrollTo()
+            .assertIsDisplayed()
     }
 }

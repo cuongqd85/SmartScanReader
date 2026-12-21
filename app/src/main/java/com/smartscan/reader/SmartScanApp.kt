@@ -8,6 +8,7 @@ import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.TranslationRepository
 import com.smartscan.reader.data.repository.VocabRepository
+import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.export.BilingualPdfExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.ocr.GeminiOcrEngine
@@ -148,6 +149,18 @@ class AppContainer(application: Application) {
 
     val vocabRepository: VocabRepository by lazy {
         VocabRepository(vocabDao = database.vocabDao())
+    }
+
+    val backupRestoreManager: BackupRestoreManager by lazy {
+        BackupRestoreManager(
+            vocabDao = database.vocabDao(),
+            translationDao = database.translationDao(),
+            settingsProvider = { settingsDataStore.getSettings() },
+            settingsApplier = { backup, restoreApiKey ->
+                BackupRestoreManager.applySettingsBackup(settingsDataStore, backup, restoreApiKey)
+            },
+            documentExists = { docId -> database.documentDao().getDocumentById(docId) != null }
+        )
     }
 }
 

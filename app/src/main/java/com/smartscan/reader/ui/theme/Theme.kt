@@ -8,6 +8,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
+import com.smartscan.reader.data.local.ThemeMode
 
 private val LightColors = lightColorScheme(
     primary = TealPrimaryLight,
@@ -63,6 +64,33 @@ private val DarkColors = darkColorScheme(
     outlineVariant = OutlineVariantDark
 )
 
+val SepiaReaderColors = lightColorScheme(
+    primary = SepiaAccent,
+    onPrimary = SepiaOnAccent,
+    primaryContainer = SepiaHighlightContainer,
+    onPrimaryContainer = SepiaOnHighlightContainer,
+    secondary = SepiaInkSecondary,
+    onSecondary = SepiaOnAccent,
+    secondaryContainer = SepiaTranslationSurface,
+    onSecondaryContainer = SepiaOnTranslationSurface,
+    tertiary = SepiaAccent,
+    onTertiary = SepiaOnAccent,
+    tertiaryContainer = SepiaSpeakingContainer,
+    onTertiaryContainer = SepiaOnSpeakingContainer,
+    background = SepiaPaperBackground,
+    onBackground = SepiaInkPrimary,
+    surface = SepiaCardSurface,
+    onSurface = SepiaInkPrimary,
+    surfaceVariant = SepiaToolbarSurface,
+    onSurfaceVariant = SepiaInkSecondary,
+    surfaceContainerLowest = SepiaCardSurface,
+    surfaceContainerLow = SepiaPaperBackground,
+    surfaceContainer = SepiaToolbarSurface,
+    surfaceContainerHigh = SepiaHighlightContainer,
+    outline = SepiaOutline,
+    outlineVariant = SepiaOutlineVariant
+)
+
 private val SmartScanShapes = Shapes(
     extraSmall = RoundedCornerShape(6.dp),
     small = RoundedCornerShape(10.dp),
@@ -71,6 +99,14 @@ private val SmartScanShapes = Shapes(
     extraLarge = RoundedCornerShape(28.dp)
 )
 
+fun resolveDarkTheme(themeMode: ThemeMode, systemInDarkTheme: Boolean): Boolean {
+    return when (themeMode) {
+        ThemeMode.SYSTEM -> systemInDarkTheme
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
+}
+
 @Composable
 fun SmartScanReaderTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
@@ -78,6 +114,18 @@ fun SmartScanReaderTheme(
 ) {
     MaterialTheme(
         colorScheme = if (darkTheme) DarkColors else LightColors,
+        typography = SmartScanTypography,
+        shapes = SmartScanShapes,
+        content = content
+    )
+}
+
+@Composable
+fun SepiaReaderTheme(
+    content: @Composable () -> Unit
+) {
+    MaterialTheme(
+        colorScheme = SepiaReaderColors,
         typography = SmartScanTypography,
         shapes = SmartScanShapes,
         content = content

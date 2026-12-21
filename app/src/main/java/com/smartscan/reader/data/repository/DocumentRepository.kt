@@ -423,6 +423,46 @@ class DocumentRepository(
             }
         }
 
+    suspend fun reorderPages(
+        documentId: String,
+        orderedPageIds: List<String>
+    ): Result<List<PageEntity>> = withContext(ioDispatcher) {
+        runCatching {
+            val document = documentDao.getDocumentById(documentId)
+                ?: error("Không tìm thấy tài liệu")
+            val currentPages = documentDao.getPagesByDocument(documentId)
+            require(currentPages.isNotEmpty()) { "Tài liệu không có trang ảnh nào" }
+            require(orderedPageIds.size == currentPages.size) {
+                "Danh sách sắp xếp trang không đầy đủ"
+            }
+            val currentIds = currentPages.map { it.id }
+            val orderedIdSet = orderedPageIds.toSet()
+            require(orderedIdSet.size == orderedPageIds.size && orderedIdSet == currentIds.toSet()) {
+                "Danh sách sắp xếp trang chứa trang bị trùng hoặc không hợp lệ"
+            }
+            if (orderedPageIds == currentIds) {
+                return@runCatching currentPages
+            }
+
+            val pageById = currentPages.associateBy { it.id }
+            val reorderedPages = orderedPageIds.mapIndexed { idx, pageId ->
+                pageById.getValue(pageId).copy(pageIndex = idx)
+            }
+            val pdfFile = File(
+                document.pdfPath.ifEmpty { File(documentDirectory(documentId), "document.pdf").absolutePath }
+            )
+            // Tái tạo PDF trước khi cập nhật Room để đảm bảo an toàn nếu ghi file thất bại.
+            pdfBuilder.buildPdf(reorderedPages.map { File(it.imagePath) }, pdfFile).getOrThrow()
+
+            documentDao.reorderPagesAndUpdateMeta(
+                documentId = documentId,
+                orderedPageIds = orderedPageIds,
+                pdfPath = pdfFile.absolutePath,
+                updatedAt = clock()
+            )
+        }
+    }
+
     suspend fun rebuildDocumentPdf(documentId: String): Result<File> = withContext(ioDispatcher) {
         runCatching {
             val document = documentDao.getDocumentById(documentId)

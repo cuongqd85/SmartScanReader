@@ -24,18 +24,21 @@ class PdfImportHelper(
 ) {
     /**
      * Sao chép PDF từ SAF Uri vào bộ nhớ nội bộ `files/documents/<docId>/document.pdf`,
-     * sau đó dùng PdfRenderer render từng trang ra file PNG sắc nét trong `pages/`.
+     * sau đó dùng PdfRenderer render từng trang ra ảnh JPEG chất lượng cao (92%) trong `pages/`
+     * để tối ưu dung lượng (~60% nhẹ hơn PNG) mà vẫn giữ nét chữ sắc sảo cho OCR.
      */
     suspend fun importPdf(
         sourceUri: Uri,
         documentId: String,
         documentDir: File,
-        maxRenderDimension: Int = 1800,
+        maxRenderDimension: Int = DEFAULT_MAX_RENDER_DIMENSION,
+        jpegQuality: Int = DEFAULT_IMPORT_JPEG_QUALITY,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): ImportedPdfResult = withContext(Dispatchers.IO) {
         val pagesDir = File(documentDir, "pages").apply { mkdirs() }
         val originalsDir = File(pagesDir, "originals").apply { mkdirs() }
         val targetPdf = File(documentDir, "document.pdf")
+        val safeQuality = jpegQuality.coerceIn(70, 100)
 
         try {
             val resolvedTitle = resolveDisplayName(context.contentResolver, sourceUri)
@@ -87,9 +90,14 @@ class PdfImportHelper(
                                 )
 
                                 val pageId = UUID.randomUUID().toString()
-                                val originalFile = File(originalsDir, "$pageId.png")
-                                val displayFile = File(pagesDir, "$pageId.png")
-                                ImageFilterProcessor.writeBitmapAtomically(bitmap, originalFile)
+                                val fileName = buildPageFileName(pageId)
+                                val originalFile = File(originalsDir, fileName)
+                                val displayFile = File(pagesDir, fileName)
+                                ImageFilterProcessor.writeBitmapAtomically(
+                                    bitmap = bitmap,
+                                    destinationFile = originalFile,
+                                    jpegQuality = safeQuality
+                                )
                                 originalFile.copyTo(displayFile, overwrite = true)
 
                                 renderedPages += RenderedPageData(
@@ -120,12 +128,6 @@ class PdfImportHelper(
         }
     }
 
-    private fun calculateRenderScale(width: Int, height: Int, maxDimension: Int): Float {
-        val longest = max(width, height).coerceAtLeast(1)
-        // Phóng to các PDF chuẩn 72dpi lên độ phân giải phù hợp đọc/OCR nhưng vẫn giới hạn RAM.
-        return maxDimension.toFloat() / longest.toFloat()
-    }
-
     private fun resolveDisplayName(resolver: ContentResolver, uri: Uri): String? {
         return try {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
@@ -146,6 +148,20 @@ class PdfImportHelper(
             dropLast(suffix.length)
         } else {
             this
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_RENDER_DIMENSION = 1800
+        const val DEFAULT_IMPORT_JPEG_QUALITY = 92
+        const val IMPORT_IMAGE_EXTENSION = "jpg"
+
+        fun buildPageFileName(pageId: String): String = "$pageId.$IMPORT_IMAGE_EXTENSION"
+
+        fun calculateRenderScale(width: Int, height: Int, maxDimension: Int): Float {
+            val longest = max(width, height).coerceAtLeast(1)
+            // Phóng to các PDF chuẩn 72dpi lên độ phân giải phù hợp đọc/OCR nhưng vẫn giới hạn RAM.
+            return maxDimension.toFloat() / longest.toFloat()
         }
     }
 }

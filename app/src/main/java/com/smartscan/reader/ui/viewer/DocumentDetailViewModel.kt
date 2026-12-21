@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
+import com.smartscan.reader.data.local.ReaderTheme
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.local.entity.PageEntity
@@ -528,6 +529,21 @@ class DocumentDetailViewModel(
         viewModelScope.launch {
             settingsDataStore.setReaderFontSizeSp(sizeSp)
         }
+    }
+
+    fun setReaderTheme(theme: ReaderTheme) {
+        viewModelScope.launch {
+            settingsDataStore.setReaderTheme(theme)
+        }
+    }
+
+    fun toggleReaderTheme() {
+        val next = if (uiState.value.settings.readerTheme == ReaderTheme.SEPIA) {
+            ReaderTheme.DEFAULT
+        } else {
+            ReaderTheme.SEPIA
+        }
+        setReaderTheme(next)
     }
 
     fun toggleBilingualMode() {
@@ -1055,6 +1071,23 @@ class DocumentDetailViewModel(
                 .onFailure { err ->
                     _events.emit(
                         DocumentDetailEvent.ShowMessage(err.message ?: "Không thể xóa trang")
+                    )
+                }
+            busyMessage.value = null
+        }
+    }
+
+    fun reorderPages(orderedPageIds: List<String>) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang sắp xếp trang và cập nhật PDF..."
+            repository.reorderPages(documentId, orderedPageIds)
+                .onSuccess {
+                    _events.emit(DocumentDetailEvent.ShowMessage("Đã sắp xếp lại thứ tự trang và cập nhật PDF"))
+                }
+                .onFailure { err ->
+                    _events.emit(
+                        DocumentDetailEvent.ShowMessage(err.message ?: "Không thể sắp xếp lại trang")
                     )
                 }
             busyMessage.value = null

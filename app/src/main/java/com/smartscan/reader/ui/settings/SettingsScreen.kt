@@ -1,5 +1,7 @@
 package com.smartscan.reader.ui.settings
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -21,6 +23,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
@@ -29,7 +32,9 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Translate
@@ -78,7 +83,10 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartscan.reader.BuildConfig
 import com.smartscan.reader.data.local.OcrMode
+import com.smartscan.reader.data.local.ReaderTheme
 import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.data.local.ThemeMode
+import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.translate.OfflineModelState
 import com.smartscan.reader.domain.tts.TtsAccent
@@ -87,6 +95,8 @@ import com.smartscan.reader.domain.tts.VoiceProviderMode
 import com.smartscan.reader.ui.common.FormatUtils
 import com.smartscan.reader.ui.common.TtsSettingsHelper
 import com.smartscan.reader.ui.common.UpdateAvailableDialog
+import com.smartscan.reader.ui.theme.SepiaInkPrimary
+import com.smartscan.reader.ui.theme.SepiaPaperBackground
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -103,6 +113,28 @@ fun SettingsScreen(
     var aiVoiceModelDraft by remember { mutableStateOf(SettingsDataStore.DEFAULT_AI_VOICE_MODEL) }
     var aiVoiceEndpointDraft by remember { mutableStateOf("") }
     var showApiKey by remember { mutableStateOf(false) }
+    var includeApiKeyInBackup by remember { mutableStateOf(false) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportBackup(
+                outputStreamProvider = { context.contentResolver.openOutputStream(uri) },
+                includeApiKey = includeApiKeyInBackup
+            )
+        }
+    }
+
+    val restoreBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.restoreBackup(
+                inputStreamProvider = { context.contentResolver.openInputStream(uri) }
+            )
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.refreshStorageStats()
@@ -154,6 +186,66 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // 0. Giao diện ứng dụng & Nền đọc Reader (Sáng / Tối / Hệ thống / Giấy vàng Sepia)
+            SettingsCard(
+                icon = Icons.Rounded.Palette,
+                title = "Giao diện ứng dụng",
+                subtitle = "Chọn chế độ Sáng / Tối và nền giấy vàng Sepia dịu mắt khi đọc sách"
+            ) {
+                Text(
+                    text = "Chủ đề giao diện",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ThemeMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = state.settings.themeMode == mode,
+                            onClick = { viewModel.setThemeMode(mode) },
+                            label = { Text(mode.shortLabel) }
+                        )
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                Text(
+                    text = "Nền đọc sách (Reader)",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ReaderTheme.entries.forEach { readerTheme ->
+                        FilterChip(
+                            selected = state.settings.readerTheme == readerTheme,
+                            onClick = { viewModel.setReaderTheme(readerTheme) },
+                            label = { Text(readerTheme.displayName) }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                val isSepiaPreview = state.settings.readerTheme == ReaderTheme.SEPIA
+                Surface(
+                    color = if (isSepiaPreview) SepiaPaperBackground else MaterialTheme.colorScheme.surface,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (isSepiaPreview) {
+                            "Giấy vàng Sepia (#FBF4E4): \"Warm paper reduces eye strain during long reading sessions.\""
+                        } else {
+                            "Mặc định: \"Warm paper reduces eye strain during long reading sessions.\""
+                        },
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Serif
+                        ),
+                        color = if (isSepiaPreview) SepiaInkPrimary else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
+                }
+            }
+
             // 1. OCR & Gemini API (BYOK)
             SettingsCard(
                 icon = Icons.Rounded.AutoAwesome,
@@ -936,6 +1028,116 @@ fun SettingsScreen(
                             Text("Dọn cache giọng đọc AI")
                         }
                     }
+                }
+            }
+
+            // 4b. Sao lưu & Khôi phục dữ liệu (.zip)
+            SettingsCard(
+                icon = Icons.Rounded.Backup,
+                title = "Sao lưu & Khôi phục",
+                subtitle = "Xuất/nhập gói .zip gồm từ vựng Flashcard, lịch ôn tập, cache bản dịch và cài đặt"
+            ) {
+                val backupBusy = state.backupStatus is BackupStatusMessage.Exporting ||
+                    state.backupStatus is BackupStatusMessage.Restoring
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Bao gồm Gemini API Key",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = if (includeApiKeyInBackup) {
+                                "Cảnh báo: file sao lưu sẽ chứa API Key của bạn — hãy giữ file riêng tư."
+                            } else {
+                                "Mặc định tắt để đảm bảo bảo mật khi lưu trữ hoặc chia sẻ file .zip."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (includeApiKeyInBackup) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    Switch(
+                        checked = includeApiKeyInBackup,
+                        onCheckedChange = { includeApiKeyInBackup = it },
+                        enabled = !backupBusy
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            exportBackupLauncher.launch(BackupRestoreManager.buildBackupFileName())
+                        },
+                        enabled = !backupBusy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (state.backupStatus is BackupStatusMessage.Exporting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Đang xuất...")
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Backup,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Xuất .zip", maxLines = 1)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            restoreBackupLauncher.launch(
+                                arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
+                            )
+                        },
+                        enabled = !backupBusy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (state.backupStatus is BackupStatusMessage.Restoring) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Đang nhập...")
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Restore,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Khôi phục", maxLines = 1)
+                        }
+                    }
+                }
+
+                when (val bStatus = state.backupStatus) {
+                    is BackupStatusMessage.Success -> {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        StatusBanner(isError = false, message = bStatus.message)
+                    }
+                    is BackupStatusMessage.Error -> {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        StatusBanner(isError = true, message = bStatus.message)
+                    }
+                    else -> Unit
                 }
             }
 

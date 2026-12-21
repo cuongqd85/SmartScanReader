@@ -7,12 +7,15 @@ import androidx.lifecycle.viewModelScope
 import com.smartscan.reader.BuildConfig
 import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
+import com.smartscan.reader.data.local.ReaderTheme
 import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.data.local.ThemeMode
 import com.smartscan.reader.data.remote.GeminiModelInfo
 import com.smartscan.reader.data.remote.GeminiOcrApi
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.StorageStats
 import com.smartscan.reader.data.repository.TranslationRepository
+import com.smartscan.reader.domain.backup.BackupRestoreManager
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.translate.OfflineModelState
@@ -37,6 +40,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 
 sealed interface KeyCheckStatus {
     data object Idle : KeyCheckStatus
@@ -52,6 +57,14 @@ sealed interface UpdateStatusMessage {
     data class Error(val message: String) : UpdateStatusMessage
 }
 
+sealed interface BackupStatusMessage {
+    data object Idle : BackupStatusMessage
+    data object Exporting : BackupStatusMessage
+    data object Restoring : BackupStatusMessage
+    data class Success(val message: String) : BackupStatusMessage
+    data class Error(val message: String) : BackupStatusMessage
+}
+
 data class SettingsUiState(
     val settings: AppSettings = AppSettings(),
     val storageStats: StorageStats = StorageStats(0, 0L),
@@ -64,6 +77,7 @@ data class SettingsUiState(
     val modelsLoadError: String? = null,
     val ttsState: TtsPlaybackState = TtsPlaybackState(),
     val isCreatingSample: Boolean = false,
+    val backupStatus: BackupStatusMessage = BackupStatusMessage.Idle,
     val updateStatus: UpdateStatusMessage = UpdateStatusMessage.Idle,
     val availableUpdate: AppUpdateInfo? = null,
     val updateDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
@@ -78,6 +92,7 @@ class SettingsViewModel(
     private val geminiApi: GeminiOcrApi,
     private val ttsManager: EnglishTtsManager? = null,
     private val aiVoiceManager: AiVoiceTtsManager? = null,
+    private val backupRestoreManager: BackupRestoreManager? = null,
     private val updateChecker: AppUpdateChecker? = null,
     private val updateDownloader: AppUpdateDownloader? = null,
     private val exportsDir: File? = null,
@@ -443,6 +458,90 @@ class SettingsViewModel(
         }
     }
 
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch {
+            settingsDataStore.setThemeMode(mode)
+        }
+    }
+
+    fun setReaderTheme(theme: ReaderTheme) {
+        viewModelScope.launch {
+            settingsDataStore.setReaderTheme(theme)
+        }
+    }
+
+    fun exportBackup(outputStreamProvider: () -> OutputStream?, includeApiKey: Boolean) {
+        val manager = backupRestoreManager ?: return
+        val current = _uiState.value.backupStatus
+        if (current is BackupStatusMessage.Exporting || current is BackupStatusMessage.Restoring) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(backupStatus = BackupStatusMessage.Exporting) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stream = outputStreamProvider()
+                        ?: error("Không thể mở file đích để ghi bản sao lưu.")
+                    stream.use { output ->
+                        manager.exportToStream(output, includeApiKey = includeApiKey).getOrThrow()
+                    }
+                }
+            }
+            result.onSuccess { summary ->
+                val keyNote = if (summary.includesApiKey) " (kèm API Key)" else " (không kèm API Key)"
+                val msg = "Đã xuất sao lưu: ${summary.vocabCount} từ vựng, ${summary.translationCacheCount} bản dịch cache và cài đặt$keyNote."
+                _uiState.update {
+                    it.copy(
+                        backupStatus = BackupStatusMessage.Success(msg),
+                        statusMessage = "Đã xuất file sao lưu .zip thành công"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        backupStatus = BackupStatusMessage.Error(
+                            err.message ?: "Không thể xuất file sao lưu."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun restoreBackup(inputStreamProvider: () -> InputStream?) {
+        val manager = backupRestoreManager ?: return
+        val current = _uiState.value.backupStatus
+        if (current is BackupStatusMessage.Exporting || current is BackupStatusMessage.Restoring) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(backupStatus = BackupStatusMessage.Restoring) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stream = inputStreamProvider()
+                        ?: error("Không thể mở file sao lưu đã chọn.")
+                    stream.use { input ->
+                        manager.restoreFromStream(input, restoreSettings = true).getOrThrow()
+                    }
+                }
+            }
+            result.onSuccess { summary ->
+                refreshStorageStats()
+                val msg = summary.toDisplayMessage()
+                _uiState.update {
+                    it.copy(
+                        backupStatus = BackupStatusMessage.Success(msg),
+                        statusMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        backupStatus = BackupStatusMessage.Error(
+                            err.message ?: "Không thể khôi phục từ file sao lưu."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     fun setAutoNameAfterScan(enabled: Boolean) {
         viewModelScope.launch {
             settingsDataStore.setAutoNameAfterScan(enabled)
@@ -580,6 +679,7 @@ class SettingsViewModel(
             geminiApi: GeminiOcrApi,
             ttsManager: EnglishTtsManager? = null,
             aiVoiceManager: AiVoiceTtsManager? = null,
+            backupRestoreManager: BackupRestoreManager? = null,
             updateChecker: AppUpdateChecker? = null,
             updateDownloader: AppUpdateDownloader? = null,
             exportsDir: File,
@@ -595,6 +695,7 @@ class SettingsViewModel(
                     geminiApi = geminiApi,
                     ttsManager = ttsManager,
                     aiVoiceManager = aiVoiceManager,
+                    backupRestoreManager = backupRestoreManager,
                     updateChecker = updateChecker,
                     updateDownloader = updateDownloader,
                     exportsDir = exportsDir,
