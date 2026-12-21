@@ -13,6 +13,7 @@ import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.domain.ai.AiDocumentNamingService
+import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.cloud.CloudUploadManager
 import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
@@ -65,8 +66,18 @@ data class LibraryUiState(
     val isLoading: Boolean = true,
     val busyMessage: String? = null,
     val postScanDraft: PostScanSaveDraft? = null,
+    val isSelectionMode: Boolean = false,
+    val selectedDocumentIds: List<String> = emptyList(),
     val settings: AppSettings = AppSettings()
-)
+) {
+    val selectedCount: Int get() = selectedDocumentIds.size
+    val selectedDocuments: List<DocumentEntity>
+        get() {
+            if (selectedDocumentIds.isEmpty()) return emptyList()
+            val byId = documents.associateBy { it.id }
+            return selectedDocumentIds.mapNotNull { byId[it] }
+        }
+}
 
 private data class ContentSearchState(
     val hits: List<ContentSearchHit> = emptyList(),
@@ -103,6 +114,8 @@ class LibraryViewModel(
     private val isGridView = MutableStateFlow(true)
     private val busyMessage = MutableStateFlow<String?>(null)
     private val postScanDraft = MutableStateFlow<PostScanSaveDraft?>(null)
+    private val selectionModeActive = MutableStateFlow(false)
+    private val selectedDocIds = MutableStateFlow<List<String>>(emptyList())
     private val settingsState = settingsDataStore?.settingsFlow ?: MutableStateFlow(AppSettings())
 
     private val _events = MutableSharedFlow<LibraryEvent>()
@@ -162,13 +175,33 @@ class LibraryViewModel(
         )
     }
 
+    private data class SelectionUiState(
+        val active: Boolean = false,
+        val ids: List<String> = emptyList()
+    )
+
+    private val selectionUiFlow = combine(
+        selectionModeActive,
+        selectedDocIds
+    ) { active, ids ->
+        SelectionUiState(active = active, ids = ids)
+    }
+
     private val extraUiFlow = combine(
         busyMessage,
         postScanDraft,
-        settingsState
-    ) { busy, draft, settings ->
-        Triple(busy, draft, settings)
+        settingsState,
+        selectionUiFlow
+    ) { busy, draft, settings, selection ->
+        ExtraUiTuple(busy, draft, settings, selection)
     }
+
+    private data class ExtraUiTuple(
+        val busy: String?,
+        val draft: PostScanSaveDraft?,
+        val settings: AppSettings,
+        val selection: SelectionUiState
+    )
 
     val uiState: StateFlow<LibraryUiState> = combine(
         baseStateFlow,
@@ -176,13 +209,17 @@ class LibraryViewModel(
         activeOcrFlow,
         extraUiFlow
     ) { base, contentSearch, activeOcr, extra ->
+        val validIds = base.documents.map { it.id }.toSet()
+        val sanitizedIds = extra.selection.ids.filter { it in validIds }
         base.copy(
             contentHits = if (base.searchQuery.isBlank()) emptyList() else contentSearch.hits,
             isSearchingContent = if (base.searchQuery.isBlank()) false else contentSearch.isSearching,
             activeDocumentOcr = activeOcr,
-            busyMessage = extra.first,
-            postScanDraft = extra.second,
-            settings = extra.third
+            busyMessage = extra.busy,
+            postScanDraft = extra.draft,
+            isSelectionMode = extra.selection.active && base.documents.isNotEmpty(),
+            selectedDocumentIds = sanitizedIds,
+            settings = extra.settings
         )
     }.stateIn(
         scope = viewModelScope,
@@ -459,6 +496,147 @@ class LibraryViewModel(
                 .onFailure { _events.emit(LibraryEvent.ShowMessage(it.message ?: "Không thể xóa tài liệu")) }
         }
     }
+
+    // region Multi-select & Batch Operations (v1.7.0)
+    fun enterSelectionMode(initialDocumentId: String? = null) {
+        selectionModeActive.value = true
+        if (!initialDocumentId.isNullOrBlank()) {
+            val current = selectedDocIds.value
+            if (initialDocumentId !in current) {
+                selectedDocIds.value = current + initialDocumentId
+            }
+        }
+    }
+
+    fun toggleDocumentSelection(documentId: String) {
+        if (!selectionModeActive.value) {
+            selectionModeActive.value = true
+        }
+        val current = selectedDocIds.value
+        selectedDocIds.value = if (documentId in current) {
+            current.filterNot { it == documentId }
+        } else {
+            current + documentId
+        }
+    }
+
+    fun selectAllVisible() {
+        selectionModeActive.value = true
+        selectedDocIds.value = uiState.value.documents.map { it.id }
+    }
+
+    fun clearSelection() {
+        selectionModeActive.value = false
+        selectedDocIds.value = emptyList()
+    }
+
+    fun moveSelectedToFolder(folderName: String) {
+        val ids = uiState.value.selectedDocumentIds
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang chuyển ${ids.size} tài liệu..."
+            var moved = 0
+            ids.forEach { id ->
+                if (repository.moveDocumentToFolder(id, folderName).isSuccess) moved++
+            }
+            busyMessage.value = null
+            clearSelection()
+            val label = folderName.ifBlank { "Chung" }
+            _events.emit(LibraryEvent.ShowMessage("Đã chuyển $moved/${ids.size} tài liệu vào thư mục \"$label\""))
+        }
+    }
+
+    fun deleteSelectedDocuments() {
+        val ids = uiState.value.selectedDocumentIds
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang xóa ${ids.size} tài liệu..."
+            var deleted = 0
+            ids.forEach { id ->
+                ocrRepository?.cancelBackgroundOcr(id)
+                if (repository.deleteDocument(id).isSuccess) deleted++
+            }
+            busyMessage.value = null
+            clearSelection()
+            _events.emit(LibraryEvent.ShowMessage("Đã xóa $deleted/${ids.size} tài liệu"))
+        }
+    }
+
+    fun mergeSelectedDocuments(newTitle: String, folderName: String) {
+        val orderedIds = uiState.value.selectedDocumentIds
+        if (orderedIds.size < 2) {
+            notifyMessage("Chọn ít nhất 2 tài liệu để gộp thành 1 PDF mới.")
+            return
+        }
+        viewModelScope.launch {
+            val settings = settingsDataStore?.getSettings()
+            busyMessage.value = "Đang gộp ${orderedIds.size} tài liệu thành PDF mới..."
+            val result = repository.mergeDocuments(
+                documentIds = orderedIds,
+                newTitle = newTitle,
+                folderName = folderName,
+                qualityPreset = settings?.pdfQualityPreset ?: PdfQualityPreset.STANDARD,
+                onProgress = { cur, tot ->
+                    busyMessage.value = "Đang ghép trang $cur/$tot..."
+                }
+            )
+            busyMessage.value = null
+            result.onSuccess { merged ->
+                clearSelection()
+                val autoOcrEnabled = settings?.autoOcrAfterImport ?: true
+                val startedAutoOcr = if (autoOcrEnabled) {
+                    ocrRepository?.enqueueBackgroundOcr(merged.id, OcrMode.MLKIT_OFFLINE) == true
+                } else {
+                    false
+                }
+                val suffix = if (startedAutoOcr) " • Đang OCR nền..." else ""
+                _events.emit(
+                    LibraryEvent.ShowMessage(
+                        "Đã gộp thành \"${merged.title}\" (${merged.pageCount} trang)$suffix"
+                    )
+                )
+                _events.emit(LibraryEvent.OpenDocument(merged.id))
+            }.onFailure { err ->
+                _events.emit(LibraryEvent.ShowMessage(err.message ?: "Không thể gộp các tài liệu đã chọn."))
+            }
+        }
+    }
+
+    fun uploadSelectedToCloud(provider: CloudProviderType, qualityPreset: PdfQualityPreset) {
+        val selectedDocs = uiState.value.selectedDocuments
+        if (selectedDocs.isEmpty()) return
+        val coordinator = postScanSaveCoordinator ?: run {
+            notifyMessage("Dịch vụ Cloud chưa sẵn sàng.")
+            return
+        }
+        viewModelScope.launch {
+            busyMessage.value = "Đang chuẩn bị đẩy ${selectedDocs.size} tài liệu lên ${provider.displayName}..."
+            var queued = 0
+            var firstError: String? = null
+            selectedDocs.forEachIndexed { idx, doc ->
+                busyMessage.value = "Đang xếp hàng ${idx + 1}/${selectedDocs.size}: ${doc.title}"
+                val res = coordinator.uploadExistingOrCompressedToCloud(
+                    doc = doc,
+                    provider = provider,
+                    qualityPreset = qualityPreset,
+                    onProgress = { msg -> busyMessage.value = "(${idx + 1}/${selectedDocs.size}) $msg" }
+                )
+                res.onSuccess { queued++ }
+                    .onFailure { err -> if (firstError == null) firstError = err.message }
+            }
+            busyMessage.value = null
+            clearSelection()
+            val message = when {
+                queued > 0 && firstError == null ->
+                    "Đã đưa $queued/${selectedDocs.size} tài liệu vào hàng đợi tải lên ${provider.displayName}"
+                queued > 0 ->
+                    "Đã xếp hàng $queued/${selectedDocs.size} tài liệu lên ${provider.displayName} (lỗi: $firstError)"
+                else -> firstError ?: "Không thể đẩy tài liệu lên ${provider.displayName}."
+            }
+            _events.emit(LibraryEvent.ShowMessage(message))
+        }
+    }
+    // endregion
 
     fun dismissPostScanDraftAndOpen() {
         val draft = postScanDraft.value ?: return

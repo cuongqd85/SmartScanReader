@@ -101,6 +101,30 @@ Rules:
             appendLine(pageText.trim().take(3500))
         }
     }
+
+    fun summarizeDocumentPrompt(
+        documentText: String,
+        languageCode: String,
+        title: String = ""
+    ): String = buildString {
+        appendLine("You are an expert Vietnamese & English document analyst and executive assistant.")
+        if (languageCode.equals("VI", ignoreCase = true)) {
+            appendLine("Summarize the following Vietnamese document (official letter, decision, report, contract, or notes) clearly in Vietnamese.")
+            appendLine("Highlight: (1) 1-2 sentence overview, (2) 3-5 crisp bullet points covering key decisions, entities, numbers/amounts, deadlines, or action items if present.")
+        } else {
+            appendLine("Summarize the following English document clearly in Vietnamese so a Vietnamese reader can grasp the core ideas immediately.")
+            appendLine("Highlight: (1) 1-2 sentence main thesis, (2) 3-5 crisp bullet points of key takeaways or arguments.")
+        }
+        appendLine("Use plain text with '-' bullet lines inside JSON (no markdown headers or bold stars).")
+        appendLine("Return ONLY valid JSON: {\"summary\":\"...\"}.")
+        if (title.isNotBlank()) {
+            appendLine()
+            appendLine("Document title: ${title.trim()}")
+        }
+        appendLine()
+        appendLine("Document content:")
+        appendLine(documentText.trim().take(14_000))
+    }
 }
 
 /**
@@ -224,6 +248,28 @@ object AiJsonUtils {
             suggestedFolder = raw.suggestedFolder.trim(),
             oneLineSummary = raw.oneLineSummary.trim()
         )
+    }
+
+    fun parseSummaryPayload(rawText: String, json: Json = defaultJson()): String {
+        val unwrapped = unwrapJsonText(rawText)
+        if (unwrapped.isEmpty()) {
+            throw IllegalStateException("AI trả về nội dung tóm tắt trống.")
+        }
+        val summary = runCatching {
+            val obj = json.decodeFromString<kotlinx.serialization.json.JsonObject>(unwrapped)
+            val content = obj["summary"]
+            if (content is kotlinx.serialization.json.JsonPrimitive) {
+                content.content
+            } else {
+                ""
+            }
+        }.getOrElse {
+            unwrapped
+        }.trim()
+        if (summary.isEmpty()) {
+            throw IllegalStateException("AI trả về nội dung tóm tắt trống.")
+        }
+        return summary
     }
 
     fun mapHttpErrorMessage(

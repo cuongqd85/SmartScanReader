@@ -25,6 +25,9 @@ class AiServiceGatewayTest {
         },
         private val onSpeech: (ResolvedAiProvider) -> Result<SynthesizedAudio> = {
             Result.success(SynthesizedAudio(WavEncoder.pcmToWav(ByteArray(64))))
+        },
+        private val onSummarize: (ResolvedAiProvider, String, String) -> Result<String> = { p, _, lang ->
+            Result.success("Tóm tắt (${p.config.type.shortLabel}/$lang)")
         }
     ) : AiProviderClient {
         val calls = mutableListOf<String>()
@@ -71,6 +74,16 @@ class AiServiceGatewayTest {
             pageText: String,
             jpegBytes: ByteArray?
         ): Result<AiDocumentNamingPayload> = Result.success(AiDocumentNamingPayload(shortSummary = "Test"))
+
+        override suspend fun summarizeDocument(
+            provider: ResolvedAiProvider,
+            documentText: String,
+            languageCode: String,
+            title: String
+        ): Result<String> {
+            calls.add("sum:${provider.config.id}")
+            return onSummarize(provider, documentText, languageCode)
+        }
 
         override suspend fun synthesizeSpeech(
             provider: ResolvedAiProvider,
@@ -251,5 +264,57 @@ class AiServiceGatewayTest {
         val legacyRes = legacyGateway.translateSentence("Book", "Book").getOrThrow()
         assertEquals(AiProviderType.GEMINI, legacyRes.providerType)
         assertEquals(AppSettings.LEGACY_GEMINI_PROVIDER_ID, legacyRes.providerId)
+    }
+
+    @Test
+    fun summarizeDocumentParsesJsonAndFallbacksOn429() = runTest {
+        assertEquals(
+            "Nội dung chính:\n- Ý 1",
+            AiJsonUtils.parseSummaryPayload("""```json {"summary":"Nội dung chính:\n- Ý 1"} ```""")
+        )
+        assertEquals(
+            "Bản tóm tắt dạng văn bản thuần",
+            AiJsonUtils.parseSummaryPayload("Bản tóm tắt dạng văn bản thuần")
+        )
+        assertTrue(AiPrompts.summarizeDocumentPrompt("Nội dung", "VI", "QĐ 125").contains("Vietnamese document"))
+        assertTrue(AiPrompts.summarizeDocumentPrompt("Content", "EN", "Guide").contains("English document"))
+
+        val cipher = SoftwareAesSecretCipher()
+        val p1 = AiProviderConfig(
+            id = "g1",
+            type = AiProviderType.GEMINI,
+            displayName = "Gemini",
+            baseUrl = AiProviderType.GEMINI.defaultBaseUrl,
+            encryptedApiKey = cipher.encrypt("k1"),
+            selectedModel = "gemini-old",
+            priority = 0
+        )
+        val p2 = AiProviderConfig(
+            id = "gr1",
+            type = AiProviderType.GROQ,
+            displayName = "Groq",
+            baseUrl = AiProviderType.GROQ.defaultBaseUrl,
+            encryptedApiKey = cipher.encrypt("k2"),
+            selectedModel = "llama-3.3-70b-versatile",
+            priority = 1
+        )
+        val fake = FakeClient(
+            onSummarize = { p, _, lang ->
+                if (p.config.id == "g1") Result.failure(AiRequestException(429, AiProviderType.GEMINI, "Quota"))
+                else Result.success("Tóm tắt bởi ${p.config.displayName} ($lang)")
+            }
+        )
+        val gateway = AiServiceGateway(
+            settingsProvider = {
+                AppSettings(aiProviders = listOf(p1, p2), aiTaskRouting = AiTaskRouting(autoFallbackEnabled = true))
+            },
+            secretCipher = cipher,
+            clientFactory = { fake }
+        )
+
+        val res = gateway.summarizeDocument("Nội dung công văn số 125...", "VI", "261221_QD_125").getOrThrow()
+        assertEquals("Tóm tắt bởi Groq (VI)", res.value)
+        assertTrue(res.usedFallback)
+        assertEquals(listOf("sum:g1", "sum:gr1"), fake.calls)
     }
 }

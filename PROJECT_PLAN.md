@@ -26,7 +26,7 @@
 - [x] **Đợt 9 (v1.4.0):** Bộ Icon cá nhân **MrC PDF Study (#03 mặc định)** + các mẫu chuyển đổi trong App (`<activity-alias>` + `<monochrome>`), Credit **`Nguyen Hoang Cuong`** & Hiển thị giờ nâng cấp (`HH'h'mm, dd/MM/yy`), Tự làm nét văn bản (`PageFilter.SHARP_TEXT` + Unsharp Mask + Auto-Deskew), Cảnh báo ảnh mờ (`ImageQualityAnalyzer`) + Chụp lại/thay thế 1 trang, Nhận ảnh/PDF trực tiếp qua Share Intent (`ACTION_SEND` / `ACTION_SEND_MULTIPLE` / `ACTION_VIEW`), & Room Migration `v1 → v2`.
 - [x] **Đợt 10 (v1.5.0):** Kiến trúc **Đa AI Provider mở** (`Gemini`, `OpenRouter`, `OpenAI`, `Claude`, `Groq`, `Mistral`, `DeepSeek`, `Custom OpenAI-Compatible`), Model động không cố định + Auto-Fallback `404`/`429`, Mã hóa API Key bằng **Android Keystore (AES-256-GCM)**, **Import/Export bộ API** (tùy chọn mật khẩu AES-256) + **Hướng dẫn lấy Key cho người mới**, & Chuẩn hóa đặt tên **`261221_QD_125_Phe duyet du an`** (tự tóm tắt hồ sơ phi văn bản).
 - [x] **Đợt 11 (v1.6.0):** **Đề xuất lưu tùy chọn sau khi Scan/Import/Share (`PostScanSaveSheet`)**, tối ưu mức nén PDF (`PdfQualityPreset`), và tích hợp lưu trữ ngoài 2 lớp: **Lớp 1 SAF** (lưu ngay thư mục máy / app Cloud hệ thống) + **Lớp 2 OAuth 2.0 PKCE & REST API trực tiếp** cho **Google Drive, OneDrive, Dropbox** kèm hàng đợi upload nền.
-- [ ] **Đợt 12 (v1.7.0):** Thao tác hàng loạt trong Thư viện (đẩy Cloud, chuyển thư mục, gộp PDF, xóa), Tối ưu ngữ cảnh Hồ sơ Tiếng Việt (tóm tắt AI 1 chạm) song song Học Tiếng Anh, Nâng cấp Backup/Restore Schema v2, Kiểm thử E2E tổng thể trên AVD & phát hành Release `v1.7.0`.
+- [x] **Đợt 12 (v1.7.0):** Thao tác hàng loạt trong Thư viện (đẩy Cloud, chuyển thư mục, gộp PDF, xóa), Tối ưu ngữ cảnh Hồ sơ Tiếng Việt (tóm tắt AI 1 chạm) song song Học Tiếng Anh, Tối ưu xử lý ảnh nhiều trang song song (`Semaphore(2)`), Nâng cấp Backup/Restore Schema v2 (tương thích ngược v1, metadata `Nguyen Hoang Cuong`), Unit Tests + Lint + Release R8/ProGuard verification & hoàn thiện tài liệu `v1.7.0`.
 
 ---
 
@@ -47,7 +47,11 @@ app/src/main/java/com/smartscan/reader/
 │   └── repository/              # DocumentRepository, OcrRepository, TranslationRepository, VocabRepository
 ├── domain/
 │   ├── scanner/                 # DocumentScannerHelper, ImageFilterProcessor, PdfBuilder, PdfImportHelper
-│   ├── ocr/                     # MlKitOcrEngine, HybridOcrCoordinator, TextNormalizer, SentenceSplitter
+│   ├── ai/                      # AiProviderModels, AiPrompts, AiServiceGateway, AiConfigPortability, AiDocumentNamingService (v1.5)
+│   ├── cloud/                   # OAuthPkceHelper, SafStorageConnector, GoogleDrive/OneDrive/DropboxConnector, CloudUploadManager (v1.6)
+│   ├── branding/                # AppIconOption, AppIconManager (v1.4)
+│   ├── share/                   # IncomingShareHandler (v1.4)
+│   ├── ocr/                     # MlKitOcrEngine, HybridOcrCoordinator, TextNormalizer, SentenceSplitter, DocumentLanguageDetector (v1.7)
 │   ├── translate/               # MlKitTranslator, HybridTranslationService
 │   ├── tts/                     # EnglishTtsManager, AiVoiceTtsManager (v1.2)
 │   ├── update/                  # AppVersionComparator, AppUpdateChecker, AppUpdateDownloader (v1.1)

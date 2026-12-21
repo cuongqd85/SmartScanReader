@@ -124,6 +124,23 @@ class GeminiNativeAdapter(
             .mapGeminiErrors()
     }
 
+    override suspend fun summarizeDocument(
+        provider: ResolvedAiProvider,
+        documentText: String,
+        languageCode: String,
+        title: String
+    ): Result<String> {
+        return clientFor(provider)
+            .summarizeDocument(
+                apiKey = provider.apiKey,
+                model = provider.effectiveModel,
+                documentText = documentText,
+                languageCode = languageCode,
+                title = title
+            )
+            .mapGeminiErrors()
+    }
+
     override suspend fun synthesizeSpeech(
         provider: ResolvedAiProvider,
         text: String,

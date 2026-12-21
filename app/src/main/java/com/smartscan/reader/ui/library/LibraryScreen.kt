@@ -3,11 +3,15 @@ package com.smartscan.reader.ui.library
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,12 +35,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallMerge
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DocumentScanner
@@ -45,9 +54,11 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -66,8 +77,11 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -95,7 +109,11 @@ import com.smartscan.reader.data.local.entity.CloudSyncStatus
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.local.entity.SourceType
 import com.smartscan.reader.data.repository.OcrProgress
+import com.smartscan.reader.domain.cloud.CloudAccountConfig
+import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
+import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.search.ContentSearchHit
 import com.smartscan.reader.ui.common.BusyProgressDialog
 import com.smartscan.reader.ui.common.ConfirmDeleteDialog
@@ -123,8 +141,16 @@ fun LibraryScreen(
     var renameTarget by remember { mutableStateOf<DocumentEntity?>(null) }
     var folderTarget by remember { mutableStateOf<DocumentEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<DocumentEntity?>(null) }
+    var showBatchFolderDialog by remember { mutableStateOf(false) }
+    var showBatchDeleteDialog by remember { mutableStateOf(false) }
+    var showBatchMergeDialog by remember { mutableStateOf(false) }
+    var showBatchCloudDialog by remember { mutableStateOf(false) }
     var headerMenuExpanded by remember { mutableStateOf(false) }
     var pendingSafCreate by remember { mutableStateOf<Pair<PreparedPdfExport, String>?>(null) }
+
+    BackHandler(enabled = state.isSelectionMode) {
+        viewModel.clearSelection()
+    }
 
     val safCreateLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
@@ -222,87 +248,156 @@ fun LibraryScreen(
             }
     }
 
+    val selectedIdSet = remember(state.selectedDocumentIds) { state.selectedDocumentIds.toSet() }
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
+            if (state.isSelectionMode) {
+                val allVisibleSelected = state.documents.isNotEmpty() &&
+                    state.documents.all { it.id in selectedIdSet }
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(onClick = viewModel::clearSelection) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Thoát chọn nhiều")
+                        }
+                    },
+                    title = {
                         Text(
-                            text = "SmartScan Reader",
+                            text = "Đã chọn ${state.selectedCount}",
                             style = MaterialTheme.typography.titleLarge
                         )
-                        if (state.totalDocumentCount > 0) {
-                            Text(
-                                text = "${state.totalDocumentCount} tài liệu",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                },
-                actions = {
-                    IconButton(onClick = startImportPdf) {
-                        Icon(
-                            imageVector = Icons.Rounded.UploadFile,
-                            contentDescription = "Import PDF"
-                        )
-                    }
-                    IconButton(onClick = viewModel::toggleViewMode) {
-                        Icon(
-                            imageVector = if (state.isGridView) {
-                                Icons.AutoMirrored.Rounded.ViewList
-                            } else {
-                                Icons.Rounded.GridView
-                            },
-                            contentDescription = if (state.isGridView) "Xem danh sách" else "Xem lưới"
-                        )
-                    }
-                    Box {
-                        IconButton(onClick = { headerMenuExpanded = true }) {
-                            Icon(
-                                imageVector = Icons.Rounded.MoreVert,
-                                contentDescription = "Tùy chọn thư viện"
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = headerMenuExpanded,
-                            onDismissRequest = { headerMenuExpanded = false }
+                    },
+                    actions = {
+                        TextButton(
+                            onClick = {
+                                if (allVisibleSelected) {
+                                    viewModel.clearSelection()
+                                } else {
+                                    viewModel.selectAllVisible()
+                                }
+                            }
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("Tạo tài liệu mẫu (English)") },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.AutoStories, contentDescription = null)
-                                },
-                                onClick = {
-                                    headerMenuExpanded = false
-                                    viewModel.createSampleDocument()
-                                }
+                            Text(if (allVisibleSelected) "Bỏ chọn" else "Chọn tất cả")
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    )
+                )
+            } else {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                text = "SmartScan Reader",
+                                style = MaterialTheme.typography.titleLarge
                             )
-                            DropdownMenuItem(
-                                text = { Text("Import file PDF") },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.UploadFile, contentDescription = null)
-                                },
-                                onClick = {
-                                    headerMenuExpanded = false
-                                    startImportPdf()
-                                }
+                            if (state.totalDocumentCount > 0) {
+                                Text(
+                                    text = "${state.totalDocumentCount} tài liệu",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        if (state.documents.isNotEmpty()) {
+                            IconButton(onClick = { viewModel.enterSelectionMode() }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Checklist,
+                                    contentDescription = "Chọn nhiều"
+                                )
+                            }
+                        }
+                        IconButton(onClick = startImportPdf) {
+                            Icon(
+                                imageVector = Icons.Rounded.UploadFile,
+                                contentDescription = "Import PDF"
                             )
                         }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background
+                        IconButton(onClick = viewModel::toggleViewMode) {
+                            Icon(
+                                imageVector = if (state.isGridView) {
+                                    Icons.AutoMirrored.Rounded.ViewList
+                                } else {
+                                    Icons.Rounded.GridView
+                                },
+                                contentDescription = if (state.isGridView) "Xem danh sách" else "Xem lưới"
+                            )
+                        }
+                        Box {
+                            IconButton(onClick = { headerMenuExpanded = true }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "Tùy chọn thư viện"
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = headerMenuExpanded,
+                                onDismissRequest = { headerMenuExpanded = false }
+                            ) {
+                                if (state.documents.isNotEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Chọn nhiều tài liệu") },
+                                        leadingIcon = {
+                                            Icon(Icons.Rounded.Checklist, contentDescription = null)
+                                        },
+                                        onClick = {
+                                            headerMenuExpanded = false
+                                            viewModel.enterSelectionMode()
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("Tạo tài liệu mẫu (English)") },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.AutoStories, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        headerMenuExpanded = false
+                                        viewModel.createSampleDocument()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Import file PDF") },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.UploadFile, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        headerMenuExpanded = false
+                                        startImportPdf()
+                                    }
+                                )
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background
+                    )
                 )
-            )
+            }
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = startScan,
-                icon = { Icon(Icons.Rounded.DocumentScanner, contentDescription = null) },
-                text = { Text("Quét") }
-            )
+            if (!state.isSelectionMode) {
+                ExtendedFloatingActionButton(
+                    onClick = startScan,
+                    icon = { Icon(Icons.Rounded.DocumentScanner, contentDescription = null) },
+                    text = { Text("Quét") }
+                )
+            }
+        },
+        bottomBar = {
+            if (state.isSelectionMode) {
+                BatchSelectionActionBar(
+                    selectedCount = state.selectedCount,
+                    onPushCloud = { showBatchCloudDialog = true },
+                    onMoveFolder = { showBatchFolderDialog = true },
+                    onMergePdf = { showBatchMergeDialog = true },
+                    onDelete = { showBatchDeleteDialog = true }
+                )
+            }
         }
     ) { innerPadding ->
         Column(
@@ -400,9 +495,16 @@ fun LibraryScreen(
                         contentHits = state.contentHits,
                         isSearchingContent = state.isSearchingContent,
                         activeDocumentOcr = state.activeDocumentOcr,
+                        isSelectionMode = state.isSelectionMode,
+                        selectedIds = selectedIdSet,
                         onOpenDocument = { docId, pageIdx ->
-                            onOpenDocument(docId, false, pageIdx)
+                            if (state.isSelectionMode) {
+                                viewModel.toggleDocumentSelection(docId)
+                            } else {
+                                onOpenDocument(docId, false, pageIdx)
+                            }
                         },
+                        onLongPressDocument = { doc -> viewModel.enterSelectionMode(doc.id) },
                         onRename = { renameTarget = it },
                         onMoveFolder = { folderTarget = it },
                         onShare = shareDocument,
@@ -441,10 +543,20 @@ fun LibraryScreen(
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(state.documents, key = { it.id }) { doc ->
+                            val isSelected = doc.id in selectedIdSet
                             DocumentGridCard(
                                 document = doc,
                                 ocrProgress = state.activeDocumentOcr[doc.id],
-                                onClick = { onOpenDocument(doc.id, false, 0) },
+                                isSelectionMode = state.isSelectionMode,
+                                isSelected = isSelected,
+                                onClick = {
+                                    if (state.isSelectionMode) {
+                                        viewModel.toggleDocumentSelection(doc.id)
+                                    } else {
+                                        onOpenDocument(doc.id, false, 0)
+                                    }
+                                },
+                                onLongClick = { viewModel.enterSelectionMode(doc.id) },
                                 onRename = { renameTarget = doc },
                                 onMoveFolder = { folderTarget = doc },
                                 onShare = { shareDocument(doc) },
@@ -467,10 +579,20 @@ fun LibraryScreen(
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(state.documents, key = { it.id }) { doc ->
+                            val isSelected = doc.id in selectedIdSet
                             DocumentListCard(
                                 document = doc,
                                 ocrProgress = state.activeDocumentOcr[doc.id],
-                                onClick = { onOpenDocument(doc.id, false, 0) },
+                                isSelectionMode = state.isSelectionMode,
+                                isSelected = isSelected,
+                                onClick = {
+                                    if (state.isSelectionMode) {
+                                        viewModel.toggleDocumentSelection(doc.id)
+                                    } else {
+                                        onOpenDocument(doc.id, false, 0)
+                                    }
+                                },
+                                onLongClick = { viewModel.enterSelectionMode(doc.id) },
                                 onRename = { renameTarget = doc },
                                 onMoveFolder = { folderTarget = doc },
                                 onShare = { shareDocument(doc) },
@@ -533,6 +655,59 @@ fun LibraryScreen(
                 viewModel.deleteDocument(target.id)
             },
             onDismiss = { deleteTarget = null }
+        )
+    }
+
+    if (showBatchFolderDialog && state.selectedCount > 0) {
+        MoveFolderDialog(
+            currentFolder = "",
+            existingFolders = state.folders,
+            onConfirm = { newFolder ->
+                showBatchFolderDialog = false
+                viewModel.moveSelectedToFolder(newFolder)
+            },
+            onDismiss = { showBatchFolderDialog = false }
+        )
+    }
+
+    if (showBatchDeleteDialog && state.selectedCount > 0) {
+        ConfirmDeleteDialog(
+            title = "Xóa ${state.selectedCount} tài liệu?",
+            message = "Toàn bộ ${state.selectedCount} tài liệu đã chọn và các trang ảnh cục bộ sẽ bị xóa vĩnh viễn.",
+            confirmLabel = "Xóa ${state.selectedCount}",
+            onConfirm = {
+                showBatchDeleteDialog = false
+                viewModel.deleteSelectedDocuments()
+            },
+            onDismiss = { showBatchDeleteDialog = false }
+        )
+    }
+
+    if (showBatchMergeDialog && state.selectedCount >= 2) {
+        MergeDocumentsDialog(
+            selectedDocs = state.selectedDocuments,
+            existingFolders = state.folders,
+            defaultFolder = state.selectedFolder
+                ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
+                .orEmpty(),
+            onConfirm = { newTitle, folder ->
+                showBatchMergeDialog = false
+                viewModel.mergeSelectedDocuments(newTitle, folder)
+            },
+            onDismiss = { showBatchMergeDialog = false }
+        )
+    }
+
+    if (showBatchCloudDialog && state.selectedCount > 0) {
+        BatchCloudUploadDialog(
+            selectedCount = state.selectedCount,
+            cloudAccounts = state.settings.cloudAccounts,
+            defaultPreset = state.settings.pdfQualityPreset,
+            onConfirm = { provider, preset ->
+                showBatchCloudDialog = false
+                viewModel.uploadSelectedToCloud(provider, preset)
+            },
+            onDismiss = { showBatchCloudDialog = false }
         )
     }
 }
@@ -607,11 +782,15 @@ private fun EmptyLibraryState(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DocumentGridCard(
     document: DocumentEntity,
     ocrProgress: OcrProgress? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     onRename: () -> Unit,
     onMoveFolder: () -> Unit,
     onShare: () -> Unit,
@@ -623,11 +802,19 @@ private fun DocumentGridCard(
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            ),
+        border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLowest
+            }
         ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 3.dp else 1.dp)
     ) {
         Column {
             Box(
@@ -647,13 +834,22 @@ private fun DocumentGridCard(
                         .align(Alignment.TopStart)
                         .padding(8.dp)
                 )
-                ocrProgress?.let { progress ->
-                    OcrProgressBadge(
-                        progress = progress,
+                if (isSelectionMode) {
+                    SelectionCheckBadge(
+                        isSelected = isSelected,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(8.dp)
                     )
+                } else {
+                    ocrProgress?.let { progress ->
+                        OcrProgressBadge(
+                            progress = progress,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp)
+                        )
+                    }
                 }
                 if (document.cloudSyncStatus != CloudSyncStatus.LOCAL_ONLY) {
                     CloudSyncBadge(
@@ -694,48 +890,54 @@ private fun DocumentGridCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Box {
-                    IconButton(
-                        onClick = { menuExpanded = true },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MoreVert,
-                            contentDescription = "Tùy chọn",
-                            modifier = Modifier.size(18.dp)
+                if (!isSelectionMode) {
+                    Box {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "Tùy chọn",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        DocumentActionMenu(
+                            expanded = menuExpanded,
+                            onDismiss = { menuExpanded = false },
+                            onRename = {
+                                menuExpanded = false
+                                onRename()
+                            },
+                            onMoveFolder = {
+                                menuExpanded = false
+                                onMoveFolder()
+                            },
+                            onShare = {
+                                menuExpanded = false
+                                onShare()
+                            },
+                            onDelete = {
+                                menuExpanded = false
+                                onDelete()
+                            }
                         )
                     }
-                    DocumentActionMenu(
-                        expanded = menuExpanded,
-                        onDismiss = { menuExpanded = false },
-                        onRename = {
-                            menuExpanded = false
-                            onRename()
-                        },
-                        onMoveFolder = {
-                            menuExpanded = false
-                            onMoveFolder()
-                        },
-                        onShare = {
-                            menuExpanded = false
-                            onShare()
-                        },
-                        onDelete = {
-                            menuExpanded = false
-                            onDelete()
-                        }
-                    )
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DocumentListCard(
     document: DocumentEntity,
     ocrProgress: OcrProgress? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     onRename: () -> Unit,
     onMoveFolder: () -> Unit,
     onShare: () -> Unit,
@@ -747,11 +949,19 @@ private fun DocumentListCard(
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            ),
+        border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLowest
+            }
         ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 3.dp else 1.dp)
     ) {
         Row(
             modifier = Modifier
@@ -759,6 +969,24 @@ private fun DocumentListCard(
                 .padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (isSelectionMode) {
+                Icon(
+                    imageVector = if (isSelected) {
+                        Icons.Rounded.CheckCircle
+                    } else {
+                        Icons.Rounded.RadioButtonUnchecked
+                    },
+                    contentDescription = if (isSelected) "Đã chọn" else "Chưa chọn",
+                    tint = if (isSelected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier
+                        .padding(end = 10.dp)
+                        .size(22.dp)
+                )
+            }
             Box(
                 modifier = Modifier
                     .width(58.dp)
@@ -811,30 +1039,32 @@ private fun DocumentListCard(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Box {
-                IconButton(onClick = { menuExpanded = true }) {
-                    Icon(Icons.Rounded.MoreVert, contentDescription = "Tùy chọn")
-                }
-                DocumentActionMenu(
-                    expanded = menuExpanded,
-                    onDismiss = { menuExpanded = false },
-                    onRename = {
-                        menuExpanded = false
-                        onRename()
-                    },
-                    onMoveFolder = {
-                        menuExpanded = false
-                        onMoveFolder()
-                    },
-                    onShare = {
-                        menuExpanded = false
-                        onShare()
-                    },
-                    onDelete = {
-                        menuExpanded = false
-                        onDelete()
+            if (!isSelectionMode) {
+                Box {
+                    IconButton(onClick = { menuExpanded = true }) {
+                        Icon(Icons.Rounded.MoreVert, contentDescription = "Tùy chọn")
                     }
-                )
+                    DocumentActionMenu(
+                        expanded = menuExpanded,
+                        onDismiss = { menuExpanded = false },
+                        onRename = {
+                            menuExpanded = false
+                            onRename()
+                        },
+                        onMoveFolder = {
+                            menuExpanded = false
+                            onMoveFolder()
+                        },
+                        onShare = {
+                            menuExpanded = false
+                            onShare()
+                        },
+                        onDelete = {
+                            menuExpanded = false
+                            onDelete()
+                        }
+                    )
+                }
             }
         }
     }
@@ -916,7 +1146,10 @@ private fun SearchResultsList(
     contentHits: List<ContentSearchHit>,
     isSearchingContent: Boolean,
     activeDocumentOcr: Map<String, OcrProgress>,
+    isSelectionMode: Boolean = false,
+    selectedIds: Set<String> = emptySet(),
     onOpenDocument: (documentId: String, initialPageIndex: Int) -> Unit,
+    onLongPressDocument: (DocumentEntity) -> Unit = {},
     onRename: (DocumentEntity) -> Unit,
     onMoveFolder: (DocumentEntity) -> Unit,
     onShare: (DocumentEntity) -> Unit,
@@ -963,7 +1196,10 @@ private fun SearchResultsList(
                 DocumentListCard(
                     document = doc,
                     ocrProgress = activeDocumentOcr[doc.id],
+                    isSelectionMode = isSelectionMode,
+                    isSelected = doc.id in selectedIds,
                     onClick = { onOpenDocument(doc.id, 0) },
+                    onLongClick = { onLongPressDocument(doc) },
                     onRename = { onRename(doc) },
                     onMoveFolder = { onMoveFolder(doc) },
                     onShare = { onShare(doc) },
@@ -1255,6 +1491,298 @@ private fun DocumentActionMenu(
             onClick = onDelete
         )
     }
+}
+
+@Composable
+private fun SelectionCheckBadge(
+    isSelected: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        color = if (isSelected) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+        },
+        shape = RoundedCornerShape(50)
+    ) {
+        Icon(
+            imageVector = if (isSelected) {
+                Icons.Rounded.CheckCircle
+            } else {
+                Icons.Rounded.RadioButtonUnchecked
+            },
+            contentDescription = if (isSelected) "Đã chọn" else "Chưa chọn",
+            tint = if (isSelected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier
+                .padding(2.dp)
+                .size(20.dp)
+        )
+    }
+}
+
+@Composable
+private fun BatchSelectionActionBar(
+    selectedCount: Int,
+    onPushCloud: () -> Unit,
+    onMoveFolder: () -> Unit,
+    onMergePdf: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 4.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BatchActionItem(
+                icon = Icons.Rounded.CloudUpload,
+                label = "Cloud",
+                enabled = selectedCount > 0,
+                onClick = onPushCloud
+            )
+            BatchActionItem(
+                icon = Icons.AutoMirrored.Rounded.DriveFileMove,
+                label = "Thư mục",
+                enabled = selectedCount > 0,
+                onClick = onMoveFolder
+            )
+            BatchActionItem(
+                icon = Icons.AutoMirrored.Rounded.CallMerge,
+                label = "Gộp PDF",
+                enabled = selectedCount >= 2,
+                onClick = onMergePdf
+            )
+            BatchActionItem(
+                icon = Icons.Rounded.DeleteOutline,
+                label = "Xóa",
+                enabled = selectedCount > 0,
+                isDestructive = true,
+                onClick = onDelete
+            )
+        }
+    }
+}
+
+@Composable
+private fun BatchActionItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    enabled: Boolean,
+    isDestructive: Boolean = false,
+    onClick: () -> Unit
+) {
+    val contentColor = when {
+        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+        isDestructive -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = contentColor,
+            modifier = Modifier.size(22.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor,
+            maxLines = 1
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MergeDocumentsDialog(
+    selectedDocs: List<DocumentEntity>,
+    existingFolders: List<String>,
+    defaultFolder: String,
+    onConfirm: (newTitle: String, folderName: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val todayPrefix = remember { SmartTitleGenerator.formatYyMmDd(System.currentTimeMillis()) }
+    var title by remember(selectedDocs.size) {
+        mutableStateOf("${todayPrefix}_Gop ${selectedDocs.size} tai lieu")
+    }
+    var folder by remember(defaultFolder) { mutableStateOf(defaultFolder) }
+    val totalPages = remember(selectedDocs) { selectedDocs.sumOf { it.pageCount } }
+    val suggestedFolders = remember(existingFolders) {
+        (listOf("Công việc", "Học tập") + existingFolders)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Gộp thành 1 PDF mới") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Ghép ${selectedDocs.size} tài liệu ($totalPages trang) theo thứ tự chọn. Các tài liệu gốc sẽ được giữ nguyên.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Tên tài liệu PDF mới") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = folder,
+                    onValueChange = { folder = it },
+                    label = { Text("Thư mục lưu (tùy chọn)") },
+                    placeholder = { Text("Để trống để lưu vào Chung") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FilterChip(
+                        selected = folder.isBlank(),
+                        onClick = { folder = "" },
+                        label = { Text("Chung", style = MaterialTheme.typography.labelSmall) }
+                    )
+                    suggestedFolders.forEach { name ->
+                        FilterChip(
+                            selected = folder.equals(name, ignoreCase = true),
+                            onClick = { folder = name },
+                            label = { Text(name, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                Text(
+                    text = "Thứ tự ghép trang:",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                selectedDocs.forEachIndexed { idx, doc ->
+                    Text(
+                        text = "${idx + 1}. ${doc.title} (${doc.pageCount} trang)",
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(title.trim(), folder.trim()) },
+                enabled = title.trim().isNotEmpty()
+            ) {
+                Text("Gộp PDF")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Hủy")
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BatchCloudUploadDialog(
+    selectedCount: Int,
+    cloudAccounts: List<CloudAccountConfig>,
+    defaultPreset: PdfQualityPreset,
+    onConfirm: (CloudProviderType, PdfQualityPreset) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val connected = remember(cloudAccounts) { cloudAccounts.filter { it.isConnected } }
+    var selectedPreset by remember(defaultPreset) { mutableStateOf(defaultPreset) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Đẩy $selectedCount tài liệu lên Cloud") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (connected.isEmpty()) {
+                    Text(
+                        text = "Chưa có tài khoản Google Drive, OneDrive hoặc Dropbox nào được liên kết. Hãy vào Cài đặt → Liên kết Cloud & Nơi lưu mặc định để kết nối.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        text = "Mức nén PDF trước khi tải lên:",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        PdfQualityPreset.entries.forEach { preset ->
+                            FilterChip(
+                                selected = selectedPreset == preset,
+                                onClick = { selectedPreset = preset },
+                                label = { Text(preset.shortLabel, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Chọn dịch vụ Cloud đích:",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    connected.forEach { account ->
+                        OutlinedButton(
+                            onClick = { onConfirm(account.provider, selectedPreset) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudUpload,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "${account.provider.displayName} (${account.displayFolderLabel})",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Đóng")
+            }
+        }
+    )
 }
 
 private fun buildMetaLine(document: DocumentEntity): String {

@@ -193,10 +193,11 @@ class AppContainer(application: Application) {
             vocabDao = database.vocabDao(),
             translationDao = database.translationDao(),
             settingsProvider = { settingsDataStore.getSettings() },
-            settingsApplier = { backup, restoreApiKey ->
-                BackupRestoreManager.applySettingsBackup(settingsDataStore, backup, restoreApiKey)
+            settingsApplier = { backup, restoreSecrets ->
+                BackupRestoreManager.applySettingsBackup(settingsDataStore, backup, restoreSecrets)
             },
-            documentExists = { docId -> database.documentDao().getDocumentById(docId) != null }
+            documentExists = { docId -> database.documentDao().getDocumentById(docId) != null },
+            secretDecryptor = { encrypted -> settingsDataStore.decryptApiKey(encrypted) }
         )
     }
 

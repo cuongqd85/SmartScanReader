@@ -1,86 +1,108 @@
 # SmartScan Reader
 
-Ứng dụng Android cá nhân kết hợp **Document Scanner chất lượng cao (tốt hơn CamScanner, không quảng cáo, không watermark)** với **Trình đọc & Học tiếng Anh thông minh**.
+> **Designed & Crafted by Nguyen Hoang Cuong** *(Personal Edition)*
 
-## Tính năng chính (`v1.3.0`)
+Ứng dụng Android cá nhân kết hợp **Document Scanner chất lượng cao (không quảng cáo, không watermark)** với **Trình đọc, Tóm tắt AI & Học tiếng Anh thông minh**.
 
-1. **Scan tài liệu chuẩn máy scan phẳng & Quản lý trang nâng cao:**
-   - Tự động nhận diện 4 góc, căn chỉnh phối cảnh (Google ML Kit Document Scanner API).
-   - Tự động khử bóng đổ, chống lóa ánh sáng, lọc màu (Gốc / Magic Color / Đen trắng / Thang xám), xoay 90°, xóa trang.
-   - **Tự đặt tên thông minh sau khi Scan (`v1.1.0`):** Tự đọc dòng tiêu đề trang 1 kèm ngày tháng (`dd-MM-yyyy`).
-   - **Sắp xếp lại thứ tự trang (`v1.3.0`):** Di chuyển trang lên/xuống hoặc nhảy tới vị trí bất kỳ, tự cập nhật ảnh bìa (Trang 1) và tái tạo `document.pdf`.
-   - **Tối ưu Import PDF (`v1.3.0`):** Lưu trang import dạng JPEG chất lượng cao (`92%`), giảm ~60% dung lượng mà vẫn sắc nét cho OCR.
-2. **OCR thông minh, Tự động OCR nền & Tìm kiếm toàn văn:**
-   - **Offline mặc định:** Google ML Kit Text Recognition v2 (nhanh, miễn phí, lưu bounding box từng đoạn).
-   - **AI Pro (tùy chọn BYOK Gemini API):** Hỗ trợ **tải danh sách Gemini Model động (`GET /v1beta/models`)** (`v1.1.0`), tự chuyển model Flash khả dụng khi model cũ ngừng hỗ trợ.
-   - **Tự động OCR nền sau Scan / Import (`v1.2.0`):** Tùy chọn bật/tắt, hiển thị tiến trình thời gian thực và chống chạy trùng.
-   - **Tìm kiếm toàn văn Full-Text Search (`v1.2.0`):** Tìm trực tiếp trong nội dung OCR & bản dịch, hiển thị đoạn trích nổi bật và chạm vào để nhảy thẳng tới đúng trang.
-3. **Đọc & Học tiếng Anh trực tiếp trên tài liệu:**
-   - Chạm **1 câu** để dịch theo ngữ cảnh, tra nghĩa từng từ, copy câu/bản dịch/song ngữ và phân tích ngữ pháp/từ vựng khó.
-   - Bật **song ngữ Anh – Việt** từng khổ hoặc toàn trang, **cache bản dịch cục bộ (Room)** và **Offline Fallback (ML Kit Translate)**.
-   - **Chế độ "Nghe trực tiếp (Read-Along)" (`v1.1.0`):** Giữ nguyên toàn màn hình trang gốc, chạm khổ nào nghe ngay khổ đó kèm phụ đề song ngữ nổi & tự chuyển khổ (`Auto-next`).
-   - **Luyện Shadowing / Lặp câu A–B Repeat (`v1.2.0`):** Chọn lặp `1x / 2x / 3x / ∞` và khoảng nghỉ đọc theo (`0.8s / 1.5s / 2.5s`).
-   - **Sửa triệt để TTS trên Android 11–16 / HyperOS (`v1.1.0`):** Khai báo `<queries>` `TTS_SERVICE`, chọn TTS engine trực tiếp trong app và mở nhanh cài đặt/tải giọng tiếng Anh.
-   - **Giọng đọc AI tự nhiên có cache cục bộ (`v1.2.0`):** Ưu tiên giọng AI qua Gemini API (cache `.wav` phát lại offline) và tự fallback mượt về TTS trên máy.
-   - **Sổ tay Từ vựng (Flashcard):** Ôn tập 2 mặt kèm lịch ôn lặp lại ngắt quãng và xuất **CSV / Anki** (UTF-8 BOM).
-4. **Cá nhân hóa giao diện & Sao lưu dữ liệu (`v1.3.0`):**
-   - Tùy chọn **Giao diện Sáng / Tối / Theo hệ thống**.
-   - **Chế độ Giấy vàng Sepia (`#FBF4E4`)** dịu mắt cho `Reader`, có nút chuyển nhanh ngay trên thanh công cụ đọc.
-   - **Sao lưu & Khôi phục (`.zip` qua SAF):** Xuất/nhập toàn bộ từ vựng Flashcard + lịch ôn tập, cache bản dịch và cấu hình ứng dụng (**mặc định không xuất Gemini API Key** để bảo mật). Khôi phục theo cơ chế **gộp thông minh** không ghi đè mất từ hiện có.
-5. **Interactive PDF & Xuất nâng cao:**
-   - Chạm trực tiếp vùng chữ trên trang ảnh PDF để dịch/copy/nghe.
-   - Xuất **PDF gốc**, **Searchable PDF**, **PDF Song ngữ Anh – Việt** và **File văn bản (`.txt`)**.
-6. **Tự động cập nhật trực tiếp trong App (`v1.1.0`):**
-   - Kiểm tra phiên bản mới từ GitHub Releases (tự động giãn cách 12 giờ hoặc bấm thủ công trong **Cài đặt**).
-   - Tự chọn đúng APK theo kiến trúc ABI (`arm64-v8a` ~31 MB hoặc `universal`), kiểm tra SHA-256 và **cập nhật đè giữ nguyên toàn bộ tài liệu & từ vựng**.
+---
+
+## Tính năng chính (`v1.7.0`)
+
+### 1. Scan tài liệu, Làm nét thông minh & Quản lý trang nâng cao (`v0.1.0`–`v1.4.0`, `v1.6.0`–`v1.7.0`)
+- **ML Kit Document Scanner API:** Tự bắt 4 góc, căn chỉnh phối cảnh, khử bóng đổ và lóa sáng.
+- **Bộ lọc `SHARP_TEXT` ("Sắc nét văn bản" — `v1.4.0`):** Unsharp Mask (USM) thuần Kotlin có ngưỡng chống nhiễu + khử bóng nhẹ + **Auto-Deskew** góc nghiêng nhỏ `±6°` + nút giữ-để-so-sánh **Trước / Sau**.
+- **Cảnh báo ảnh kém nét (`ImageQualityAnalyzer` — `v1.4.0`):** Đo độ nét Laplacian + Sobel cục bộ (< 30 ms/trang), cảnh báo thiếu sáng/chói lóa/độ phân giải thấp kèm nút **Chụp lại / Thay thế 1 trang** (`replacePage`) hoặc **Tự làm nét**.
+- **Nhận ảnh / PDF trực tiếp qua Share Intent (`v1.4.0`):** Hỗ trợ `ACTION_SEND`, `ACTION_SEND_MULTIPLE` và `ACTION_VIEW` (`application/pdf`) kèm màn hình xem trước/sắp xếp/xoay `IncomingShareSheet`.
+- **Quản lý trang & Tối ưu dung lượng (`v1.3.0`, `v1.6.0`, `v1.7.0`):**
+  - Sắp xếp lại thứ tự trang, tự nén Import PDF dạng JPEG 92%.
+  - **Mức nén PDF (`PdfQualityPreset` — `v1.6.0`):** `Nhẹ` (max 1400 px), `Cân bằng` (max 1800 px), `Cao` (max 2480 px).
+  - **Xử lý song song giới hạn 2 luồng (`Semaphore(2)` — `v1.7.0`):** Tăng tốc lọc ảnh/kiểm tra chất lượng/ghép trang nhiều trang mà không gây tràn bộ nhớ (OOM).
+- **Thao tác hàng loạt trong Thư viện (`LibraryScreen` Multi-Select — `v1.7.0`):**
+  - Nhấn giữ 1 tài liệu hoặc bấm nút **Chọn nhiều** để chọn nhiều tài liệu theo thứ tự.
+  - Thanh thao tác nhanh: **Đẩy lên Cloud** | **Chuyển thư mục** | **Gộp thành 1 PDF mới** (`mergeDocuments`, giữ nguyên tài liệu gốc) | **Xóa hàng loạt**.
+
+### 2. Kiến trúc Đa AI Provider mở, Mã hóa Keystore & Đặt tên `YYMMDD` (`v1.5.0`)
+- **8 nhóm AI Provider:** `Google Gemini`, `OpenRouter`, `OpenAI`, `Anthropic (Claude)`, `Groq`, `Mistral AI`, `DeepSeek`, và `Custom OpenAI-Compatible` (Ollama / Local Server).
+- **Model động & Auto-Fallback:** Tải danh sách model trực tiếp từ API (`GET /models`), lọc theo **Vision / Text / Audio**, cho phép gõ tự do Model ID và tự động chuyển sang provider dự phòng khi gặp lỗi `404` / `429` / mạng.
+- **Bảo mật Android Keystore (`AES-256-GCM`):** Toàn bộ API Key và OAuth Token được mã hóa khi lưu trong DataStore và loại trừ khỏi Android Auto Backup.
+- **Import / Export bộ API:** Xuất/nhập file `.json` hoặc chuỗi JSON, tùy chọn mã hóa bằng mật khẩu **AES-256-GCM (PBKDF2WithHmacSHA256)** kèm **Hướng dẫn lấy Key cho người mới**.
+- **Chuẩn hóa đặt tên thông minh `YYMMDD`:**
+  - Văn bản hành chính: `261221_QD_125_Phe duyet du an` (tự lọc quốc hiệu/tiêu ngữ, ưu tiên ngày ban hành trên văn bản).
+  - Hồ sơ phi văn bản (hóa đơn, bản vẽ, ảnh chụp): `261221_Hoa don dien luc thang 12` (AI tự tóm tắt khi có key).
+
+### 3. Hồ sơ Tiếng Việt, Học Tiếng Anh & Tóm tắt AI 1 chạm (`v0.2.0`–`v1.3.0`, `v1.7.0`)
+- **Tự nhận diện ngôn ngữ chính (`DocumentLanguageDetector` — `v1.7.0`):**
+  - **Hồ sơ Tiếng Việt (`VI`):** Ưu tiên nút **Tóm tắt nhanh bằng AI** 1 chạm (lưu vào `documents.aiSummary`, hiển thị ngay đầu `Reader` & `Ảnh/PDF`, hỗ trợ Copy nhanh), **Copy trang**, và **Searchable PDF / Cloud**; vẫn giữ đầy đủ Dịch/Song ngữ khi cần.
+  - **Hồ sơ Tiếng Anh (`EN`):** Giữ trọn trải nghiệm học tiếng Anh (**Dịch theo ngữ cảnh**, **Song ngữ Anh – Việt**, **Phân tích ngữ pháp/từ vựng**, **Read-Along nghe trực tiếp trên trang**, **Shadowing A–B Repeat**, **TTS Engine selector & Giọng đọc AI cache offline**, **Sổ tay Flashcard & xuất CSV/Anki**) + thêm nút **Tóm tắt** tiện tra cứu.
+- **Tìm kiếm toàn văn (Full-Text Search — `v1.2.0`):** Tìm cả tên/thư mục lẫn nội dung OCR & bản dịch, nhảy thẳng tới đúng trang.
+- **Interactive PDF Overlay & Xuất nâng cao:** Xuất `PDF gốc`, `Searchable PDF`, `PDF Song ngữ Anh – Việt`, và `.txt`.
+
+### 4. Đề xuất nơi lưu & Cloud 2 lớp (`v1.6.0`)
+- **`PostScanSaveSheet`:** Sau khi Scan / Import / Share, cho phép sửa nhanh tên (kèm chip gợi ý từ AI), chọn thư mục trong App, định dạng xuất, mức nén PDF và đích lưu bổ sung.
+- **Lớp 1 — SAF (`SafStorageConnector`):** Lưu thẳng vào thư mục máy đã chọn sẵn hoặc qua bộ chọn tệp (`ACTION_CREATE_DOCUMENT`) vào ứng dụng Google Drive / OneDrive / Dropbox trên máy mà **không cần cấu hình OAuth**.
+- **Lớp 2 — OAuth 2.0 PKCE + REST API (`GoogleDriveConnector`, `OneDriveConnector`, `DropboxConnector`):** Liên kết tài khoản trực tiếp, chọn thư mục đích mặc định, hàng đợi tải lên nền tự thử lại khi có mạng và huy hiệu trạng thái đồng bộ trên từng thẻ tài liệu.
+
+### 5. Cá nhân hóa, Icon cá nhân & Sao lưu Schema v2 (`v1.3.0`–`v1.4.0`, `v1.7.0`)
+- **Bộ Icon cá nhân `MrC PDF Study #03` mặc định** + 4 mẫu chuyển đổi ngay trong Cài đặt (`Obsidian Crimson`, `Pearl Ruby`, `Emerald Champagne`, `Sapphire Scarlet`) hỗ trợ Adaptive Icon & Monochrome Themed Icon (Android 13+).
+- **Giao diện Sáng / Tối / Hệ thống** và **Giấy vàng Sepia (`#FBF4E4`)** cho Reader.
+- **Credit `Nguyen Hoang Cuong`** & nhãn thời gian build theo giờ Việt Nam (`HH'h'mm, dd/MM/yy`).
+- **Sao lưu & Khôi phục `.zip` (Schema v2 — `v1.7.0`):**
+  - Tương thích ngược đọc được file backup **v1** cũ.
+  - Sao lưu từ vựng Flashcard, lịch ôn tập, cache bản dịch, App Icon, cài đặt tự làm nét, quy tắc đặt tên `YYMMDD`, mức nén PDF, danh sách cấu hình AI Provider & thư mục đích Cloud/SAF.
+  - Gắn metadata `author = "Nguyen Hoang Cuong"`.
+  - **Mặc định KHÔNG xuất API Key / OAuth Token** trừ khi người dùng bật tùy chọn nhạy cảm rõ ràng kèm cảnh báo.
+- **Tự động cập nhật trong App (`v1.1.0`):** Kiểm tra GitHub Releases (giãn cách 12 giờ hoặc thủ công), tự chọn APK đúng ABI (`arm64-v8a` / `universal`), kiểm tra SHA-256 và cập nhật đè giữ nguyên dữ liệu.
+
+---
+
+## Hướng dẫn cấu hình nhanh Đa AI & Cloud
+
+### Cấu hình AI Provider
+1. Mở **Cài đặt** → **Nhà cung cấp AI (Đa API & Dự phòng)** → bấm **Thêm Provider**.
+2. Chọn hãng (khuyên dùng cho người mới: **Google Gemini** hoặc **OpenRouter / Groq**).
+3. Bấm **`? Hướng dẫn lấy Key`** để xem hướng dẫn 3–4 bước và mở thẳng trang tạo Key.
+4. Dán API Key → bấm **Tải danh sách Model** để lấy danh sách model đang hoạt động và chọn model phù hợp (**Vision / Text / Audio**).
+5. Có thể thêm nhiều hãng song song: khi hãng chính lỗi `404` / `429` hoặc mất quota, `AiServiceGateway` sẽ tự chuyển sang hãng dự phòng theo thứ tự ưu tiên.
+6. Dùng nút **Xuất API / Nhập API** để chuyển cấu hình sang máy khác (khuyên đặt mật khẩu mã hóa **AES-256-GCM**).
+
+### Cấu hình Lưu trữ ngoài & Cloud
+- **Cách nhanh (không cần OAuth):** Mở **Cài đặt** → **Liên kết Cloud & Nơi lưu mặc định** → chọn **Thư mục lưu mặc định trên máy (SAF)**, hoặc chọn **Lưu qua bộ chọn tệp** sau khi quét để lưu trực tiếp vào app Drive / OneDrive / Dropbox đã cài trên điện thoại.
+- **Cách trực tiếp (OAuth 2.0 PKCE):**
+  - Bấm biểu tượng **`?`** trên từng thẻ **Google Drive / OneDrive / Dropbox** trong Cài đặt để xem hướng dẫn từng bước và Redirect URI (`com.smartscan.reader:/oauth2redirect/<provider>`).
+  - Nhập Client ID trực tiếp trong app (BYOK) hoặc khai báo trong `local.properties` trước khi build:
+    ```properties
+    SMARTSCAN_GDRIVE_CLIENT_ID=<your-google-client-id>
+    SMARTSCAN_ONEDRIVE_CLIENT_ID=<your-azure-client-id>
+    SMARTSCAN_DROPBOX_CLIENT_ID=<your-dropbox-app-key>
+    ```
+
+---
 
 ## Yêu cầu môi trường build
 
-- Android Studio / JDK 17+ (Gradle 9.1.0, AGP 9.0.1, Kotlin 2.3.20, `compileSdk = 36`, `minSdk = 26`).
-- Build & chạy unit tests:
+- JDK 17+ (`Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), Gradle 9.1.0, AGP 9.0.1, Kotlin 2.3.20, `compileSdk = 36`, `minSdk = 26`.
+- **Lưu ý Room `exportSchema = true`:** Chạy tuần tự Debug rồi Release (không chạy `kspDebugKotlin` và `kspReleaseKotlin` song song):
   ```powershell
-  $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+  $env:JAVA_HOME = if (Test-Path "C:\Program Files\Android\Android Studio\jbr") {
+      "C:\Program Files\Android\Android Studio\jbr"
+  } else {
+      "$env:LOCALAPPDATA\Android\jdk-17"
+  }
   .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest
-  ```
-- Build bản Release (bật R8/ProGuard, `shrinkResources`, ABI splits & ký số từ `local.properties` / env):
-  ```powershell
   .\gradlew.bat :app:assembleRelease
   ```
+- *Bảo mật:* Không bao giờ commit `local.properties`, keystore (`.jks`), API key hoặc OAuth token lên Git.
 
-## Cài đặt & Cập nhật trên điện thoại Android
+## Cài đặt & Cập nhật
 
-### Cài mới lần đầu
-1. Tải file APK đã ký mới nhất từ mục [**Releases**](https://github.com/cuongqd85/SmartScanReader/releases):
-   - Điện thoại đời mới (64-bit): chọn **`app-arm64-v8a-release.apk`** (gọn nhẹ ~31 MB).
-   - Thiết bị khác / máy ảo: chọn **`app-universal-release.apk`**.
-2. Cho phép **"Cài đặt ứng dụng không rõ nguồn gốc"** khi Android hỏi.
-3. Mở **SmartScan Reader** (hỗ trợ Android 8.0 / API 26 trở lên).
+- Tải APK từ mục [**Releases**](https://github.com/cuongqd85/SmartScanReader/releases) (`app-arm64-v8a-release.apk` cho máy 64-bit hoặc `app-universal-release.apk`).
+- Từ `v1.1.0+`, mở **Cài đặt → Cập nhật ứng dụng → Kiểm tra cập nhật** để tải và cài đè giữ nguyên toàn bộ tài liệu & từ vựng.
 
-### Cập nhật trực tiếp trong App (từ `v1.1.0+`)
-1. Mở **Cài đặt** → **Cập nhật ứng dụng** → nhấn **Kiểm tra cập nhật** (hoặc chờ thông báo tự động khi mở app).
-2. Nhấn **Tải & Cập nhật**, cấp quyền cài đặt cho SmartScan Reader (chỉ hỏi 1 lần).
-3. Android sẽ cài đè lên bản cũ — **giữ nguyên 100% tài liệu, từ vựng và cài đặt**.
+## Lộ trình & Báo cáo kiểm thử
 
-## Hướng dẫn sử dụng nhanh
+- Kế hoạch tổng thể 12 đợt (`v0.1.0` → `v1.7.0`): [PROJECT_PLAN.md](PROJECT_PLAN.md) & [docs/PHASE_PROMPTS.md](docs/PHASE_PROMPTS.md).
+- Báo cáo kiểm thử mới nhất: [docs/TEST_REPORT_v1.7.0.md](docs/TEST_REPORT_v1.7.0.md) (trước đó: [docs/TEST_REPORT_v1.3.0.md](docs/TEST_REPORT_v1.3.0.md), [docs/TEST_REPORT_v1.0.0.md](docs/TEST_REPORT_v1.0.0.md)).
 
-1. **Quét / Nhập / Tìm kiếm (`Thư viện`):**
-   - Nhấn **Quét** để chụp nhiều trang qua ML Kit Document Scanner (tự đặt tên theo tiêu đề + ngày).
-   - Nhấn icon **Import PDF** để nhập file PDF sẵn có (tự nén JPEG 92% tối ưu bộ nhớ và OCR nền).
-   - Nhập từ khóa vào ô tìm kiếm để tìm cả **tên/thư mục** lẫn **nội dung OCR & bản dịch** (chạm kết quả để nhảy thẳng tới đúng trang).
-2. **Xem PDF, Sắp xếp trang & Read-Along (`Ảnh/PDF`):**
-   - Dùng thanh công cụ đáy để lọc màu (**Gốc / Màu scan / Đen trắng / Xám**), **Xoay**, **Áp hết**, **Sắp xếp** (đổi thứ tự trang) hoặc **Xóa**.
-   - Bật **Overlay** → chọn **`Chi tiết`** (xem BottomSheet) hoặc **`Nghe trực tiếp`** (Read-Along kèm phụ đề nổi & Shadowing).
-3. **Đọc & Học tiếng Anh (`Reader`):**
-   - Dùng nút `<` / `>` chuyển trang, bật **Song ngữ**, **Dịch trang**, lặp **Shadowing**, bật nhanh nền **Sepia**, chỉnh cỡ chữ **A- / A+**, copy nhanh từng khổ/trang.
-   - Chạm **1 câu** để dịch theo ngữ cảnh, tra từng từ, nghe TTS/AI Voice, phân tích ngữ pháp (Gemini) và lưu từ.
-4. **Sổ tay Từ vựng & Flashcard (`Từ vựng`):**
-   - Ôn thẻ lật 2 mặt (**Cần ôn / Tất cả**), nghe phát âm và xuất file **CSV / Anki**.
-5. **Cài đặt (`Cài đặt`):**
-   - Chọn **Giao diện (Hệ thống / Sáng / Tối)** & **Nền Reader (Mặc định / Giấy vàng Sepia)**.
-   - Nhập **Gemini API Key**, bấm **Tải danh sách Model** để chọn model sống từ tài khoản.
-   - Quản lý **TTS Engine**, **Giọng đọc AI**, **Gói dịch Offline Anh – Việt**, **Sao lưu & Khôi phục `.zip`**, và **Cập nhật ứng dụng**.
+---
 
-## Kế hoạch & Báo cáo kiểm thử
-
-- Lộ trình 8 đợt (v0.1.0 → v1.3.0): [PROJECT_PLAN.md](PROJECT_PLAN.md) & [docs/PHASE_PROMPTS.md](docs/PHASE_PROMPTS.md).
-- Báo cáo kiểm thử End-to-End mới nhất: [docs/TEST_REPORT_v1.3.0.md](docs/TEST_REPORT_v1.3.0.md) (trước đó: [docs/TEST_REPORT_v1.0.0.md](docs/TEST_REPORT_v1.0.0.md)).
+© **Nguyen Hoang Cuong** — SmartScan Reader Personal Edition.

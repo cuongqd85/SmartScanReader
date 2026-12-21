@@ -448,6 +448,46 @@ class GeminiClient(
         }
     }
 
+    suspend fun summarizeDocument(
+        apiKey: String,
+        model: String,
+        documentText: String,
+        languageCode: String,
+        title: String = ""
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (documentText.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Nội dung tài liệu cần tóm tắt đang trống."))
+        }
+        val requestPayload = GeminiGenerateRequest(
+            contents = listOf(
+                GeminiContent(
+                    parts = listOf(
+                        GeminiPart(
+                            text = com.smartscan.reader.domain.ai.AiPrompts.summarizeDocumentPrompt(
+                                documentText = documentText,
+                                languageCode = languageCode,
+                                title = title
+                            )
+                        )
+                    )
+                )
+            ),
+            generationConfig = GeminiGenerationConfig(
+                temperature = 0.25,
+                responseMimeType = "application/json",
+                responseSchema = summaryResponseSchema()
+            )
+        )
+        executeGenerateContent(apiKey, model, requestPayload).mapCatching { body ->
+            val raw = extractCandidateJsonText(
+                responseBody = body,
+                json = json,
+                emptyErrorMessage = "Gemini không trả về bản tóm tắt tài liệu."
+            )
+            com.smartscan.reader.domain.ai.AiJsonUtils.parseSummaryPayload(raw, json)
+        }
+    }
+
     suspend fun listAllModelsWithCapabilities(
         apiKey: String
     ): Result<List<com.smartscan.reader.domain.ai.AiModelInfo>> = withContext(Dispatchers.IO) {
@@ -758,6 +798,14 @@ Rules:
                 "translation" to GeminiSchema(type = "STRING")
             ),
             required = listOf("translation")
+        )
+
+        private fun summaryResponseSchema(): GeminiSchema = GeminiSchema(
+            type = "OBJECT",
+            properties = mapOf(
+                "summary" to GeminiSchema(type = "STRING")
+            ),
+            required = listOf("summary")
         )
 
         private fun explainResponseSchema(): GeminiSchema = GeminiSchema(

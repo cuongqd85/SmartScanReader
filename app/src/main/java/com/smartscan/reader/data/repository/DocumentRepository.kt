@@ -7,6 +7,7 @@ import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SourceType
 import com.smartscan.reader.domain.scanner.DefaultPageQualityAnalyzer
+import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageQualityResult
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
@@ -19,6 +20,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 class DocumentRepository(
     private val documentDao: DocumentDao,
@@ -73,9 +75,9 @@ class DocumentRepository(
             val total = pageStreamProviders.size
 
             try {
-                val pages = mutableListOf<PageEntity>()
-                pageStreamProviders.forEachIndexed { index, openStream ->
-                    onProgress(index + 1, total)
+                // Ghi ảnh gốc tuần tự theo đúng thứ tự ID/stream để tránh race trên ContentResolver,
+                // sau đó xử lý lọc ảnh + căn thẳng + đo độ nét song song giới hạn 2 luồng (Semaphore(2)).
+                val staged = pageStreamProviders.mapIndexed { index, openStream ->
                     val pageId = idGenerator()
                     val originalFile = File(originalsDir, "$pageId.jpg")
                     openStream()?.use { input ->
@@ -84,7 +86,14 @@ class DocumentRepository(
                             output.flush()
                         }
                     } ?: error("Không thể đọc ảnh trang ${index + 1}")
+                    Triple(index, pageId, originalFile)
+                }
 
+                val completedCount = AtomicInteger(0)
+                val pages = ImageFilterProcessor.mapConcurrentlyBounded(
+                    items = staged,
+                    maxConcurrency = ImageFilterProcessor.MAX_PARALLEL_PAGES
+                ) { _, (index, pageId, originalFile) ->
                     if (autoDeskew) {
                         imageProcessor.autoDeskewIfNeeded(originalFile)
                     }
@@ -98,8 +107,9 @@ class DocumentRepository(
                     } else {
                         imageProcessor.renderFilteredPage(originalFile, displayFile, initialFilter)
                     }
+                    onProgress(completedCount.incrementAndGet(), total)
 
-                    pages += PageEntity(
+                    PageEntity(
                         id = pageId,
                         documentId = documentId,
                         pageIndex = index,
@@ -218,8 +228,7 @@ class DocumentRepository(
             val newPages = mutableListOf<PageEntity>()
 
             try {
-                pageStreamProviders.forEachIndexed { idx, openStream ->
-                    onProgress(idx + 1, pageStreamProviders.size)
+                val staged = pageStreamProviders.mapIndexed { idx, openStream ->
                     val pageId = idGenerator()
                     val originalFile = File(originalsDir, "$pageId.jpg")
                     openStream()?.use { input ->
@@ -228,7 +237,15 @@ class DocumentRepository(
                             output.flush()
                         }
                     } ?: error("Không thể đọc ảnh trang mới ${idx + 1}")
+                    Triple(idx, pageId, originalFile)
+                }
 
+                val completedCount = AtomicInteger(0)
+                val totalNew = staged.size
+                val processedPages = ImageFilterProcessor.mapConcurrentlyBounded(
+                    items = staged,
+                    maxConcurrency = ImageFilterProcessor.MAX_PARALLEL_PAGES
+                ) { _, (idx, pageId, originalFile) ->
                     if (autoDeskew) {
                         imageProcessor.autoDeskewIfNeeded(originalFile)
                     }
@@ -241,7 +258,8 @@ class DocumentRepository(
                     } else {
                         imageProcessor.renderFilteredPage(originalFile, displayFile, initialFilter)
                     }
-                    newPages += PageEntity(
+                    onProgress(completedCount.incrementAndGet(), totalNew)
+                    PageEntity(
                         id = pageId,
                         documentId = documentId,
                         pageIndex = startIndex + idx,
@@ -255,6 +273,7 @@ class DocumentRepository(
                         qualityIssues = quality?.serializedIssues.orEmpty()
                     )
                 }
+                newPages.addAll(processedPages)
 
                 val allPages = existingPages + newPages
                 pdfBuilder.buildPdf(allPages.map { File(it.imagePath) }, pdfFile).getOrThrow()
@@ -425,15 +444,118 @@ class DocumentRepository(
         runCatching {
             val pages = documentDao.getPagesByDocument(documentId)
             require(pages.isNotEmpty()) { "Tài liệu chưa có trang nào" }
-            pages.forEachIndexed { index, page ->
-                onProgress(index + 1, pages.size)
-                if (page.filterType != filter.name) {
-                    renderPageWithFilter(page, filter)
-                }
-            }
-            rebuildDocumentPdf(documentId).getOrThrow()
+            applyFilterToPagesInternal(
+                documentId = documentId,
+                targetPages = pages,
+                filter = filter,
+                reanalyzeQuality = false,
+                forceReapply = false,
+                onProgress = onProgress
+            )
             Unit
         }
+    }
+
+    suspend fun applyFilterToPages(
+        documentId: String,
+        pageIds: Set<String>,
+        filter: PageFilter,
+        reanalyzeQuality: Boolean = false,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<Int> = withContext(ioDispatcher) {
+        runCatching {
+            val pages = documentDao.getPagesByDocument(documentId)
+                .filter { it.id in pageIds }
+            if (pages.isEmpty()) return@runCatching 0
+            applyFilterToPagesInternal(
+                documentId = documentId,
+                targetPages = pages,
+                filter = filter,
+                reanalyzeQuality = reanalyzeQuality,
+                forceReapply = reanalyzeQuality,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    private suspend fun applyFilterToPagesInternal(
+        documentId: String,
+        targetPages: List<PageEntity>,
+        filter: PageFilter,
+        reanalyzeQuality: Boolean,
+        forceReapply: Boolean,
+        onProgress: (current: Int, total: Int) -> Unit
+    ): Int {
+        val total = targetPages.size
+        val completedCount = AtomicInteger(0)
+        val stamp = clock()
+        val pagesDir = File(documentDirectory(documentId), "pages").apply { mkdirs() }
+
+        // Render ảnh lọc + phân tích độ nét song song giới hạn 2 luồng (Semaphore(2)) để tránh OOM,
+        // sau đó ghi Room tuần tự để đảm bảo không xảy ra race condition.
+        val rendered = ImageFilterProcessor.mapConcurrentlyBounded(
+            items = targetPages,
+            maxConcurrency = ImageFilterProcessor.MAX_PARALLEL_PAGES
+        ) { _, page ->
+            val outcome = if (!forceReapply && page.filterType == filter.name) {
+                null
+            } else {
+                val originalPath = page.originalImagePath.ifEmpty { page.imagePath }
+                val originalFile = File(originalPath)
+                require(originalFile.exists()) { "Không tìm thấy ảnh gốc của trang ${page.pageIndex + 1}" }
+                val ext = if (filter == PageFilter.ORIGINAL && originalFile.extension.equals("png", true)) {
+                    "png"
+                } else {
+                    "jpg"
+                }
+                val newDisplayFile = File(pagesDir, "${page.id}_${filter.name.lowercase()}_$stamp.$ext")
+                val size = imageProcessor.renderFilteredPage(originalFile, newDisplayFile, filter)
+                val quality = if (reanalyzeQuality) qualityAnalyzer.analyzeFile(newDisplayFile) else null
+                Triple(
+                    page.copy(
+                        imagePath = newDisplayFile.absolutePath,
+                        originalImagePath = originalPath,
+                        filterType = filter.name,
+                        imageWidth = size.width,
+                        imageHeight = size.height,
+                        qualityScore = quality?.score ?: page.qualityScore,
+                        qualityIssues = quality?.serializedIssues ?: page.qualityIssues
+                    ),
+                    File(page.imagePath),
+                    originalFile
+                )
+            }
+            onProgress(completedCount.incrementAndGet(), total)
+            outcome
+        }
+
+        var updatedCount = 0
+        rendered.filterNotNull().forEach { (updatedPage, oldDisplayFile, originalFile) ->
+            documentDao.updatePageImageAndFilter(
+                pageId = updatedPage.id,
+                imagePath = updatedPage.imagePath,
+                originalImagePath = updatedPage.originalImagePath,
+                filterType = updatedPage.filterType,
+                rotationDegrees = updatedPage.rotationDegrees,
+                width = updatedPage.imageWidth,
+                height = updatedPage.imageHeight
+            )
+            if (reanalyzeQuality && updatedPage.qualityScore >= 0) {
+                documentDao.updatePageQuality(
+                    pageId = updatedPage.id,
+                    qualityScore = updatedPage.qualityScore,
+                    qualityIssues = updatedPage.qualityIssues
+                )
+            }
+            if (oldDisplayFile.absolutePath != originalFile.absolutePath &&
+                oldDisplayFile.absolutePath != updatedPage.imagePath
+            ) {
+                oldDisplayFile.delete()
+            }
+            updatedCount++
+        }
+        rebuildDocumentPdf(documentId).getOrThrow()
+        return updatedCount
     }
 
     private suspend fun renderPageWithFilter(
@@ -667,6 +789,119 @@ class DocumentRepository(
                 outputFile = outputFile,
                 qualityPreset = qualityPreset
             ).getOrThrow()
+        }
+    }
+
+    suspend fun mergeDocuments(
+        documentIds: List<String>,
+        newTitle: String,
+        folderName: String = "",
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<DocumentEntity> = withContext(ioDispatcher) {
+        runCatching {
+            val distinctIds = documentIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            require(distinctIds.size >= 2) {
+                "Vui lòng chọn ít nhất 2 tài liệu để gộp thành 1 PDF mới."
+            }
+            val cleanTitle = newTitle.trim().ifEmpty { "Tài liệu gộp (${distinctIds.size})" }
+            val sourceDocs = distinctIds.map { docId ->
+                documentDao.getDocumentById(docId)
+                    ?: error("Không tìm thấy một trong các tài liệu đã chọn.")
+            }
+            val sourcePages = sourceDocs.flatMap { doc ->
+                val pages = documentDao.getPagesByDocument(doc.id).sortedBy { it.pageIndex }
+                require(pages.isNotEmpty()) {
+                    "Tài liệu \"${doc.title}\" chưa có trang ảnh nào để gộp."
+                }
+                pages
+            }
+            require(sourcePages.isNotEmpty()) { "Không có trang nào để gộp." }
+
+            val mergedDocId = idGenerator()
+            val mergedDir = documentDirectory(mergedDocId)
+            val pagesDir = File(mergedDir, "pages").apply { mkdirs() }
+            val originalsDir = File(pagesDir, "originals").apply { mkdirs() }
+            val pdfFile = File(mergedDir, "document.pdf")
+            val now = clock()
+            val total = sourcePages.size
+            val preAllocated = sourcePages.mapIndexed { idx, srcPage ->
+                Triple(idx, idGenerator(), srcPage)
+            }
+
+            try {
+                val completed = AtomicInteger(0)
+                val mergedPages = ImageFilterProcessor.mapConcurrentlyBounded(
+                    items = preAllocated,
+                    maxConcurrency = ImageFilterProcessor.MAX_PARALLEL_PAGES
+                ) { _, (idx, newPageId, srcPage) ->
+                    val srcDisplayFile = File(srcPage.imagePath)
+                    require(srcDisplayFile.exists() && srcDisplayFile.length() > 0L) {
+                        "Không tìm thấy tệp ảnh của trang ${srcPage.pageIndex + 1}."
+                    }
+                    val displayExt = srcDisplayFile.extension.lowercase().ifBlank { "jpg" }
+                    val dstDisplayFile = File(pagesDir, "${newPageId}_v$now.$displayExt")
+                    srcDisplayFile.copyTo(dstDisplayFile, overwrite = true)
+
+                    val srcOriginalFile = srcPage.originalImagePath
+                        .takeIf { it.isNotBlank() }
+                        ?.let { File(it) }
+                        ?.takeIf { it.exists() && it.length() > 0L }
+                    val dstOriginalPath = if (srcOriginalFile != null) {
+                        val origExt = srcOriginalFile.extension.lowercase().ifBlank { "jpg" }
+                        val dstOriginalFile = File(originalsDir, "$newPageId.$origExt")
+                        srcOriginalFile.copyTo(dstOriginalFile, overwrite = true)
+                        dstOriginalFile.absolutePath
+                    } else {
+                        dstDisplayFile.absolutePath
+                    }
+
+                    onProgress(completed.incrementAndGet(), total)
+
+                    PageEntity(
+                        id = newPageId,
+                        documentId = mergedDocId,
+                        pageIndex = idx,
+                        imagePath = dstDisplayFile.absolutePath,
+                        originalImagePath = dstOriginalPath,
+                        filterType = srcPage.filterType,
+                        rotationDegrees = srcPage.rotationDegrees,
+                        imageWidth = srcPage.imageWidth,
+                        imageHeight = srcPage.imageHeight,
+                        ocrStatus = OcrStatus.NONE,
+                        ocrSource = OcrSource.NONE,
+                        qualityScore = srcPage.qualityScore,
+                        qualityIssues = srcPage.qualityIssues
+                    )
+                }
+
+                pdfBuilder.buildPdf(
+                    imageFiles = mergedPages.map { File(it.imagePath) },
+                    outputFile = pdfFile,
+                    qualityPreset = qualityPreset
+                ).getOrThrow()
+
+                val mergedDoc = DocumentEntity(
+                    id = mergedDocId,
+                    title = cleanTitle,
+                    pdfPath = pdfFile.absolutePath,
+                    coverImagePath = mergedPages.first().imagePath,
+                    pageCount = mergedPages.size,
+                    sourceType = if (sourceDocs.all { it.sourceType == SourceType.SCAN }) {
+                        SourceType.SCAN
+                    } else {
+                        SourceType.IMPORT
+                    },
+                    folderName = folderName.trim(),
+                    createdAt = now,
+                    updatedAt = now
+                )
+                documentDao.insertDocumentWithPages(mergedDoc, mergedPages)
+                mergedDoc
+            } catch (e: Throwable) {
+                mergedDir.deleteRecursively()
+                throw e
+            }
         }
     }
 

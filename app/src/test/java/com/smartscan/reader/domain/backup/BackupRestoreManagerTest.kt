@@ -8,7 +8,14 @@ import com.smartscan.reader.data.local.dao.TranslationDao
 import com.smartscan.reader.data.local.dao.VocabDao
 import com.smartscan.reader.data.local.entity.TranslationCacheEntity
 import com.smartscan.reader.data.local.entity.VocabEntity
+import com.smartscan.reader.domain.ai.AiProviderConfig
+import com.smartscan.reader.domain.ai.AiProviderType
+import com.smartscan.reader.domain.ai.AiTaskRouting
+import com.smartscan.reader.domain.branding.AppIconOption
+import com.smartscan.reader.domain.cloud.CloudAccountConfig
+import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.VoiceProviderMode
 import kotlinx.coroutines.flow.Flow
@@ -355,5 +362,169 @@ class BackupRestoreManagerTest {
         val name = BackupRestoreManager.buildBackupFileName(1_767_225_600_000L) // 2026-01-01 UTC
         assertTrue(name.startsWith("SmartScanReader_Backup_"))
         assertTrue(name.endsWith(".zip"))
+    }
+
+    @Test
+    fun schemaV2RoundTripsNewSettingsExcludesAllSecretsByDefaultAndSetsAuthor() = runTest {
+        assertEquals(2, BackupRestoreManager.CURRENT_SCHEMA_VERSION)
+        val srcVocab = FakeVocabDao()
+        val srcCache = FakeTranslationDao()
+        val sourceSettings = AppSettings(
+            geminiApiKey = "AIza-LEGACY-SECRET",
+            aiProviders = listOf(
+                AiProviderConfig(
+                    id = "p-or",
+                    type = AiProviderType.OPENROUTER,
+                    displayName = "OpenRouter",
+                    baseUrl = AiProviderType.OPENROUTER.defaultBaseUrl,
+                    encryptedApiKey = "ENC:sk-or-secret-999",
+                    selectedModel = "google/gemini-2.5-flash",
+                    enabled = true,
+                    priority = 0
+                )
+            ),
+            aiTaskRouting = AiTaskRouting(
+                defaultProviderId = "p-or",
+                visionProviderId = "p-or",
+                autoFallbackEnabled = true
+            ),
+            appIconOption = AppIconOption.EMERALD_CHAMPAGNE,
+            autoEnhanceTextOnImport = false,
+            namingStripAccents = false,
+            namingPreferDocumentDate = true,
+            namingUseAiWhenAvailable = true,
+            pdfQualityPreset = PdfQualityPreset.COMPACT,
+            promptSaveDestinationAfterScan = false,
+            safDefaultTreeUri = "content://com.android.externalstorage.documents/tree/primary%3AScans",
+            safDefaultFolderLabel = "Scans",
+            cloudAccounts = listOf(
+                CloudAccountConfig(
+                    provider = CloudProviderType.GOOGLE_DRIVE,
+                    clientId = "gdrive-client-id-123",
+                    encryptedAccessToken = "ENC:oauth-access-token-xyz",
+                    encryptedRefreshToken = "ENC:oauth-refresh-token-xyz",
+                    accountLabel = "cuong@example.com",
+                    defaultFolderId = "folder-abc",
+                    defaultFolderName = "SmartScan Hồ sơ",
+                    enabled = true
+                )
+            )
+        )
+
+        val exporter = BackupRestoreManager(
+            vocabDao = srcVocab,
+            translationDao = srcCache,
+            settingsProvider = { sourceSettings },
+            settingsApplier = { _, _ -> false },
+            secretDecryptor = { stored -> stored.removePrefix("ENC:") },
+            clock = { 500_000L }
+        )
+
+        val safeOut = ByteArrayOutputStream()
+        val safeSummary = exporter.exportToStream(safeOut, includeApiKey = false).getOrThrow()
+        assertEquals(2, safeSummary.schemaVersion)
+        assertEquals("Nguyen Hoang Cuong", safeSummary.author)
+        assertEquals(1, safeSummary.aiProviderCount)
+        assertEquals(1, safeSummary.cloudDestinationCount)
+        assertFalse(safeSummary.includesApiKey)
+
+        val safeEntries = readZipTextEntries(safeOut.toByteArray())
+        val manifestJson = safeEntries.getValue(BackupRestoreManager.ENTRY_MANIFEST)
+        assertTrue(manifestJson.contains("\"version\": 2"))
+        assertTrue(manifestJson.contains("\"author\": \"Nguyen Hoang Cuong\""))
+        safeEntries.values.forEach { content ->
+            assertFalse(content.contains("AIza-LEGACY-SECRET"))
+            assertFalse(content.contains("sk-or-secret-999"))
+            assertFalse(content.contains("oauth-access-token-xyz"))
+            assertFalse(content.contains("oauth-refresh-token-xyz"))
+        }
+
+        // Khôi phục bản không chứa secret -> vẫn khôi phục đầy đủ cấu hình v2 (icon, đặt tên, thư mục Cloud/SAF)
+        var restoredSettings: SettingsBackup? = null
+        var restoreSecretsFlag: Boolean? = null
+        val restorer = BackupRestoreManager(
+            vocabDao = FakeVocabDao(),
+            translationDao = FakeTranslationDao(),
+            settingsProvider = { AppSettings() },
+            settingsApplier = { backup, allowSecrets ->
+                restoredSettings = backup
+                restoreSecretsFlag = allowSecrets
+                false
+            }
+        )
+        val safeRestore = restorer.restoreFromStream(ByteArrayInputStream(safeOut.toByteArray())).getOrThrow()
+        assertEquals(2, safeRestore.sourceSchemaVersion)
+        assertEquals("Nguyen Hoang Cuong", safeRestore.author)
+        assertFalse(safeRestore.apiKeyRestored)
+        assertEquals(false, restoreSecretsFlag)
+        assertEquals(AppIconOption.EMERALD_CHAMPAGNE.name, restoredSettings?.appIconOption)
+        assertEquals(false, restoredSettings?.autoEnhanceTextOnImport)
+        assertEquals(false, restoredSettings?.namingStripAccents)
+        assertEquals(PdfQualityPreset.COMPACT.name, restoredSettings?.pdfQualityPreset)
+        assertEquals(false, restoredSettings?.promptSaveDestinationAfterScan)
+        assertEquals("Scans", restoredSettings?.safDefaultFolderLabel)
+        assertEquals("p-or", restoredSettings?.aiProviders?.firstOrNull()?.id)
+        assertNull(restoredSettings?.aiProviders?.firstOrNull()?.apiKey)
+        assertEquals("SmartScan Hồ sơ", restoredSettings?.cloudDestinations?.firstOrNull()?.defaultFolderName)
+        assertNull(restoredSettings?.cloudDestinations?.firstOrNull()?.accessToken)
+
+        // Xuất kèm secret khi người dùng chủ động bật tùy chọn
+        val secretOut = ByteArrayOutputStream()
+        val secretSummary = exporter.exportToStream(secretOut, includeApiKey = true).getOrThrow()
+        assertTrue(secretSummary.includesApiKey)
+        val secretRestore = restorer.restoreFromStream(ByteArrayInputStream(secretOut.toByteArray())).getOrThrow()
+        assertTrue(secretRestore.settingsRestored)
+        assertEquals(true, restoreSecretsFlag)
+        assertEquals("sk-or-secret-999", restoredSettings?.aiProviders?.firstOrNull()?.apiKey)
+        assertEquals("oauth-access-token-xyz", restoredSettings?.cloudDestinations?.firstOrNull()?.accessToken)
+        assertEquals("oauth-refresh-token-xyz", restoredSettings?.cloudDestinations?.firstOrNull()?.refreshToken)
+    }
+
+    @Test
+    fun restoreSchemaV1BackupRemainsBackwardCompatible() = runTest {
+        val v1ZipOut = ByteArrayOutputStream()
+        ZipOutputStream(v1ZipOut).use { zos ->
+            zos.putNextEntry(ZipEntry(BackupRestoreManager.ENTRY_MANIFEST))
+            zos.write(
+                """{"version":1,"appVersionName":"1.3.0","appVersionCode":8,"exportedAt":1111,"includesApiKey":false,"vocabCount":1,"translationCacheCount":0}"""
+                    .toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry(BackupRestoreManager.ENTRY_VOCAB))
+            zos.write(
+                """[{"id":"old-v1","word":"legacy","meaning":"tương thích cũ","createdAt":500}]"""
+                    .toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry(BackupRestoreManager.ENTRY_SETTINGS))
+            zos.write(
+                """{"geminiModel":"gemini-3-flash-preview","themeMode":"DARK","readerTheme":"SEPIA","ttsSpeed":0.75}"""
+                    .toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+        }
+
+        val targetVocab = FakeVocabDao()
+        var applied: SettingsBackup? = null
+        val manager = BackupRestoreManager(
+            vocabDao = targetVocab,
+            translationDao = FakeTranslationDao(),
+            settingsProvider = { AppSettings() },
+            settingsApplier = { backup, _ ->
+                applied = backup
+                false
+            }
+        )
+
+        val summary = manager.restoreFromStream(ByteArrayInputStream(v1ZipOut.toByteArray())).getOrThrow()
+        assertEquals(1, summary.sourceSchemaVersion)
+        assertEquals(1, summary.vocabAdded)
+        assertNotNull(targetVocab.getById("old-v1"))
+        assertEquals(ThemeMode.DARK.name, applied?.themeMode)
+        assertEquals(ReaderTheme.SEPIA.name, applied?.readerTheme)
+        assertEquals(AppIconOption.DEFAULT_MRC_STUDY.name, applied?.appIconOption)
+        assertEquals(true, applied?.autoEnhanceTextOnImport)
+        assertEquals(true, applied?.namingStripAccents)
+        assertTrue(applied?.aiProviders?.isEmpty() == true)
     }
 }

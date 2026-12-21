@@ -1422,11 +1422,11 @@ fun SettingsScreen(
                 }
             }
 
-            // 4b. Sao lưu & Khôi phục dữ liệu (.zip)
+            // 4b. Sao lưu & Khôi phục dữ liệu (.zip Schema v2)
             SettingsCard(
                 icon = Icons.Rounded.Backup,
                 title = "Sao lưu & Khôi phục",
-                subtitle = "Xuất/nhập gói .zip gồm từ vựng Flashcard, lịch ôn tập, cache bản dịch và cài đặt"
+                subtitle = "Schema v2 (tương thích ngược v1) • Gồm từ vựng, lịch ôn, cache dịch, App Icon, tự làm nét, quy tắc YYMMDD, danh sách AI Provider & thư mục đích Cloud/SAF"
             ) {
                 val backupBusy = state.backupStatus is BackupStatusMessage.Exporting ||
                     state.backupStatus is BackupStatusMessage.Restoring
@@ -1437,14 +1437,14 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                         Text(
-                            text = "Bao gồm Gemini API Key",
+                            text = "Bao gồm API Key & OAuth Token (nhạy cảm)",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Text(
                             text = if (includeApiKeyInBackup) {
-                                "Cảnh báo: file sao lưu sẽ chứa API Key của bạn — hãy giữ file riêng tư."
+                                "Cảnh báo bảo mật: file .zip sẽ chứa API Key của AI Providers và OAuth Token Cloud — tuyệt đối không chia sẻ công khai!"
                             } else {
-                                "Mặc định tắt để đảm bảo bảo mật khi lưu trữ hoặc chia sẻ file .zip."
+                                "Mặc định tắt để bảo mật. Danh sách hãng AI & thư mục Cloud vẫn được sao lưu mà không lộ key/token."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (includeApiKeyInBackup) {
@@ -1460,6 +1460,13 @@ fun SettingsScreen(
                         enabled = !backupBusy
                     )
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Định dạng: Schema v${BackupRestoreManager.CURRENT_SCHEMA_VERSION} • ${BackupRestoreManager.DEFAULT_AUTHOR}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 Spacer(modifier = Modifier.height(12.dp))
                 Row(

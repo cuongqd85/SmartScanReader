@@ -375,7 +375,8 @@ fun AppNavGraph(
                             bilingualPdfExporter = container.bilingualPdfExporter,
                             safStorageConnector = container.safStorageConnector,
                             cloudUploadManager = container.cloudUploadManager,
-                            postScanSaveCoordinator = container.postScanSaveCoordinator
+                            postScanSaveCoordinator = container.postScanSaveCoordinator,
+                            aiServiceGateway = container.aiServiceGateway
                         )
                     )
                     DocumentDetailScreen(

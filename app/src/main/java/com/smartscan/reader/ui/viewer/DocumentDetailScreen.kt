@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Compare
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
@@ -168,6 +169,7 @@ fun DocumentDetailScreen(
     var showQualityWarningSheet by remember { mutableStateOf(false) }
     var dismissedQualityWarning by remember { mutableStateOf(false) }
     var holdingCompareOriginal by remember { mutableStateOf(false) }
+    var summaryExpanded by remember { mutableStateOf(false) }
     var autoTitleNoticeShown by remember { mutableStateOf(false) }
     var pendingSafCreate by remember { mutableStateOf<PreparedPdfExport?>(null) }
 
@@ -440,6 +442,16 @@ fun DocumentDetailScreen(
                                 },
                                 enabled = pages.isNotEmpty() && state.ocrProgress == null && state.backgroundOcrProgress == null
                             )
+                            DropdownMenuItem(
+                                text = { Text("Tóm tắt tài liệu bằng AI") },
+                                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    viewerMode = ViewerMode.READER
+                                    viewModel.summarizeDocumentWithAi()
+                                },
+                                enabled = pages.isNotEmpty() && !state.isSummarizingDocument
+                            )
                             HorizontalDivider()
                             DropdownMenuItem(
                                 text = { Text("Đổi tên tài liệu") },
@@ -642,6 +654,13 @@ fun DocumentDetailScreen(
                             isOcrBusy = state.ocrProgress != null || state.busyMessage != null,
                             ttsState = state.ttsState,
                             learningState = state.learningState,
+                            detectedLanguage = state.detectedLanguage,
+                            aiSummary = state.document?.aiSummary.orEmpty(),
+                            isSummarizing = state.isSummarizingDocument,
+                            summaryError = state.summaryError,
+                            onSummarizeDocument = { viewModel.summarizeDocumentWithAi() },
+                            onDismissSummaryError = { viewModel.clearSummaryError() },
+                            onOpenExportSheet = { showExportSheet = true },
                             onPreviousPage = {
                                 if (safeCurrentIndex > 0) {
                                     pendingPagerSync = true
@@ -682,6 +701,57 @@ fun DocumentDetailScreen(
                         val currentHasValidBbox = remember(currentPageParagraphEntities) {
                             OverlayCoordinateCalculator.hasAnyValidBbox(currentPageParagraphEntities)
                         }
+                        // Thẻ tóm tắt AI gọn ngay đầu chế độ Ảnh/PDF (nếu đã có tóm tắt)
+                        state.document?.aiSummary?.takeIf { it.isNotBlank() }?.let { summary ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { summaryExpanded = !summaryExpanded }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .size(16.dp)
+                                    )
+                                    Text(
+                                        text = summary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = if (summaryExpanded) 12 else 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            copyPlainText(context, "Tóm tắt AI", summary)
+                                            viewModel.notifyMessage("Đã copy bản tóm tắt AI")
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = "Copy tóm tắt",
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         // Thanh trạng thái trang, cảnh báo mờ, so sánh Trước/Sau & nút Overlay đặt ngoài vùng ảnh.
                         currentPage?.let { page ->
                             val filter = PageFilter.fromName(page.filterType)

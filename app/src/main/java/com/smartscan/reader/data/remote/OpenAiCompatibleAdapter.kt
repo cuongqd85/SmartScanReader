@@ -204,6 +204,21 @@ class OpenAiCompatibleAdapter(
         }
     }
 
+    override suspend fun summarizeDocument(
+        provider: ResolvedAiProvider,
+        documentText: String,
+        languageCode: String,
+        title: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (documentText.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Nội dung tài liệu cần tóm tắt đang trống."))
+        }
+        val content = JsonPrimitive(AiPrompts.summarizeDocumentPrompt(documentText, languageCode, title))
+        executeChatCompletion(provider, content, temperature = 0.25).mapCatching { text ->
+            AiJsonUtils.parseSummaryPayload(text, json)
+        }
+    }
+
     override suspend fun synthesizeSpeech(
         provider: ResolvedAiProvider,
         text: String,

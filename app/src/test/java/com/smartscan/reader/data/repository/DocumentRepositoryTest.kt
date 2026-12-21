@@ -6,6 +6,7 @@ import com.smartscan.reader.data.local.entity.OcrSource
 import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SourceType
+import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageQualityIssue
 import com.smartscan.reader.domain.scanner.ImageQualityLevel
 import com.smartscan.reader.domain.scanner.ImageQualityResult
@@ -14,11 +15,13 @@ import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfWriterBackend
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runTest
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -628,5 +631,122 @@ class DocumentRepositoryTest {
         assertTrue(res.isFailure)
         assertEquals(p1.imagePath, repo.getPages(doc.id).first().imagePath)
         assertTrue(File(p1.imagePath).exists())
+    }
+
+    @Test
+    fun mergeDocumentsCopiesPagesInOrderAndKeepsOriginalsIntact() = runTest {
+        val dao = FakeDocumentDao()
+        val pdfBuilds = intArrayOf(0)
+        val repo = createRepo(dao = dao, pdfBuildCount = pdfBuilds)
+
+        val docA = repo.saveScannedDocument(
+            title = "Công văn A",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("A-p1".toByteArray()) },
+                { ByteArrayInputStream("A-p2".toByteArray()) }
+            ),
+            folderName = "Công việc"
+        ).getOrThrow()
+        val docB = repo.saveScannedDocument(
+            title = "Báo cáo B",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("B-p1".toByteArray()) }
+            ),
+            folderName = "Báo cáo"
+        ).getOrThrow()
+
+        // Đánh dấu OCR DONE ở docA để xác minh bản gộp reset OCR cleanly
+        val docAPages = repo.getPages(docA.id)
+        dao.upsertPage(docAPages[0].copy(ocrStatus = OcrStatus.DONE, ocrSource = OcrSource.MLKIT))
+
+        val merged = repo.mergeDocuments(
+            documentIds = listOf(docB.id, docA.id, docB.id), // trùng ID phải tự dedupe giữ thứ tự [B, A]
+            newTitle = "261221_Gop Bao cao va Cong van",
+            folderName = "Tổng hợp"
+        ).getOrThrow()
+
+        assertEquals("261221_Gop Bao cao va Cong van", merged.title)
+        assertEquals("Tổng hợp", merged.folderName)
+        assertEquals(3, merged.pageCount)
+        assertTrue(File(merged.pdfPath).exists())
+        assertEquals("PDF_PAGES=3", File(merged.pdfPath).readText())
+
+        val mergedPages = repo.getPages(merged.id)
+        assertEquals(listOf(0, 1, 2), mergedPages.map { it.pageIndex })
+        assertEquals("B-p1", File(mergedPages[0].imagePath).readText())
+        assertEquals("A-p1", File(mergedPages[1].imagePath).readText())
+        assertEquals("A-p2", File(mergedPages[2].imagePath).readText())
+        assertEquals(OcrStatus.NONE, mergedPages[1].ocrStatus)
+        assertEquals(OcrSource.NONE, mergedPages[1].ocrSource)
+        assertEquals(mergedPages[0].imagePath, merged.coverImagePath)
+
+        // Xác minh tài liệu gốc giữ nguyên 100%
+        assertEquals(2, repo.getDocumentById(docA.id)?.pageCount)
+        assertEquals(1, repo.getDocumentById(docB.id)?.pageCount)
+        assertTrue(File(repo.getPages(docA.id)[0].imagePath).exists())
+        assertTrue(File(repo.getPages(docB.id)[0].imagePath).exists())
+        assertNotEquals(mergedPages[0].imagePath, repo.getPages(docB.id)[0].imagePath)
+    }
+
+    @Test
+    fun mergeDocumentsValidatesInputAndCleansUpOnPdfFailure() = runTest {
+        val dao = FakeDocumentDao()
+        var failBuild = false
+        val docsRoot = tempFolder.newFolder("docs_merge_fail_${System.nanoTime()}")
+        val pdfBackend = object : PdfWriterBackend {
+            override fun writePdf(imageFiles: List<File>, outputTempFile: File, marginPt: Float): Int {
+                if (failBuild) throw IllegalStateException("disk full")
+                outputTempFile.writeText("PDF=${imageFiles.size}")
+                return imageFiles.size
+            }
+        }
+        val repo = DocumentRepository(
+            documentDao = dao,
+            documentsRootDir = docsRoot,
+            pdfBuilder = PdfBuilder(pdfBackend),
+            imageProcessor = FakeImageProcessor(),
+            clock = { 9_000L },
+            idGenerator = generateSequence(1) { it + 1 }.map { "m-$it" }.iterator()::next
+        )
+
+        val d1 = repo.saveScannedDocument(
+            title = "Doc 1",
+            pageStreamProviders = listOf({ ByteArrayInputStream("p1".toByteArray()) })
+        ).getOrThrow()
+        val d2 = repo.saveScannedDocument(
+            title = "Doc 2",
+            pageStreamProviders = listOf({ ByteArrayInputStream("p2".toByteArray()) })
+        ).getOrThrow()
+
+        assertTrue(repo.mergeDocuments(listOf(d1.id), "Too few").isFailure)
+        assertTrue(repo.mergeDocuments(listOf(d1.id, d1.id), "Duplicate only").isFailure)
+        assertTrue(repo.mergeDocuments(listOf(d1.id, "missing"), "Missing doc").isFailure)
+
+        failBuild = true
+        val failRes = repo.mergeDocuments(listOf(d1.id, d2.id), "Should fail")
+        assertTrue(failRes.isFailure)
+        // Chỉ còn đúng 2 thư mục tài liệu gốc, không rò rỉ thư mục tạm
+        assertEquals(2, docsRoot.listFiles()?.count { it.isDirectory })
+    }
+
+    @Test
+    fun mapConcurrentlyBoundedCapsConcurrencyAtTwoAndPreservesOrder() = runTest {
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val items = (1..8).toList()
+
+        val result = ImageFilterProcessor.mapConcurrentlyBounded(
+            items = items,
+            maxConcurrency = ImageFilterProcessor.MAX_PARALLEL_PAGES
+        ) { idx, value ->
+            val current = active.incrementAndGet()
+            maxActive.accumulateAndGet(current, ::maxOf)
+            delay(25L)
+            active.decrementAndGet()
+            "$idx:$value"
+        }
+
+        assertEquals(items.mapIndexed { idx, v -> "$idx:$v" }, result)
+        assertTrue("Max concurrent workers must not exceed 2, was ${maxActive.get()}", maxActive.get() <= 2)
     }
 }

@@ -10,7 +10,14 @@ import com.smartscan.reader.data.local.dao.TranslationDao
 import com.smartscan.reader.data.local.dao.VocabDao
 import com.smartscan.reader.data.local.entity.TranslationCacheEntity
 import com.smartscan.reader.data.local.entity.VocabEntity
+import com.smartscan.reader.domain.ai.AiProviderConfig
+import com.smartscan.reader.domain.ai.AiProviderType
+import com.smartscan.reader.domain.ai.AiTaskRouting
+import com.smartscan.reader.domain.branding.AppIconOption
+import com.smartscan.reader.domain.cloud.CloudAccountConfig
+import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.VoiceProviderMode
 import kotlinx.coroutines.Dispatchers
@@ -31,10 +38,14 @@ import java.util.zip.ZipOutputStream
 @Serializable
 data class BackupManifest(
     val version: Int = BackupRestoreManager.CURRENT_SCHEMA_VERSION,
+    val author: String = BackupRestoreManager.DEFAULT_AUTHOR,
     val appVersionName: String = "",
     val appVersionCode: Int = 0,
     val exportedAt: Long = 0L,
     val includesApiKey: Boolean = false,
+    val includesSecrets: Boolean = false,
+    val includesAiProviders: Boolean = false,
+    val includesCloudDestinations: Boolean = false,
     val vocabCount: Int = 0,
     val translationCacheCount: Int = 0
 )
@@ -64,6 +75,44 @@ data class TranslationCacheBackupItem(
 )
 
 @Serializable
+data class AiProviderBackupItem(
+    val id: String,
+    val type: String,
+    val displayName: String,
+    val baseUrl: String,
+    val selectedModel: String = "",
+    val audioModel: String = "",
+    val enabled: Boolean = true,
+    val priority: Int = 0,
+    val customHeaders: Map<String, String> = emptyMap(),
+    /** Mặc định null — chỉ xuất API Key dạng plaintext khi người dùng bật tùy chọn rõ ràng. */
+    val apiKey: String? = null
+)
+
+@Serializable
+data class AiTaskRoutingBackup(
+    val defaultProviderId: String = "",
+    val visionProviderId: String = "",
+    val textProviderId: String = "",
+    val audioProviderId: String = "",
+    val autoFallbackEnabled: Boolean = true
+)
+
+@Serializable
+data class CloudDestinationBackupItem(
+    val provider: String,
+    val clientId: String = "",
+    val accountLabel: String = "",
+    val defaultFolderId: String = "",
+    val defaultFolderName: String = "",
+    val enabled: Boolean = false,
+    /** Mặc định null — chỉ xuất OAuth Token khi người dùng bật tùy chọn rõ ràng. */
+    val accessToken: String? = null,
+    val refreshToken: String? = null,
+    val tokenExpiresAtMs: Long = 0L
+)
+
+@Serializable
 data class SettingsBackup(
     val geminiApiKey: String? = null,
     val geminiModel: String = SettingsDataStore.DEFAULT_GEMINI_MODEL,
@@ -80,24 +129,43 @@ data class SettingsBackup(
     val readerFontSizeSp: Float = SettingsDataStore.DEFAULT_READER_FONT_SIZE_SP,
     val autoNameAfterScan: Boolean = true,
     val autoOcrAfterImport: Boolean = true,
-    val autoCheckUpdates: Boolean = true
+    val autoCheckUpdates: Boolean = true,
+    // --- Schema v2 additions (all defaulted for 100% v1 backward compatibility) ---
+    val appIconOption: String = AppIconOption.DEFAULT_MRC_STUDY.name,
+    val autoEnhanceTextOnImport: Boolean = true,
+    val namingStripAccents: Boolean = true,
+    val namingPreferDocumentDate: Boolean = true,
+    val namingUseAiWhenAvailable: Boolean = true,
+    val pdfQualityPreset: String = PdfQualityPreset.STANDARD.name,
+    val promptSaveDestinationAfterScan: Boolean = true,
+    val safDefaultTreeUri: String = "",
+    val safDefaultFolderLabel: String = "",
+    val aiProviders: List<AiProviderBackupItem> = emptyList(),
+    val aiTaskRouting: AiTaskRoutingBackup? = null,
+    val cloudDestinations: List<CloudDestinationBackupItem> = emptyList()
 )
 
 data class BackupSummary(
+    val schemaVersion: Int,
     val vocabCount: Int,
     val translationCacheCount: Int,
+    val aiProviderCount: Int,
+    val cloudDestinationCount: Int,
     val includesApiKey: Boolean,
-    val exportedAt: Long
+    val exportedAt: Long,
+    val author: String = BackupRestoreManager.DEFAULT_AUTHOR
 )
 
 data class RestoreSummary(
+    val sourceSchemaVersion: Int,
     val vocabAdded: Int,
     val vocabSkipped: Int,
     val translationCacheAdded: Int,
     val translationCacheSkipped: Int,
     val settingsRestored: Boolean,
     val apiKeyRestored: Boolean,
-    val exportedAt: Long
+    val exportedAt: Long,
+    val author: String = ""
 ) {
     fun toDisplayMessage(): String {
         val parts = mutableListOf<String>()
@@ -112,7 +180,11 @@ data class RestoreSummary(
             parts += "$translationCacheAdded bản dịch cache mới"
         }
         if (settingsRestored) {
-            parts += if (apiKeyRestored) "cài đặt (kèm API Key)" else "cài đặt"
+            parts += if (apiKeyRestored) {
+                "cài đặt v$sourceSchemaVersion (kèm API Key/Token)"
+            } else {
+                "cài đặt v$sourceSchemaVersion"
+            }
         }
         return "Đã khôi phục: ${parts.joinToString(", ")}."
     }
@@ -124,6 +196,7 @@ class BackupRestoreManager(
     private val settingsProvider: suspend () -> AppSettings,
     private val settingsApplier: suspend (SettingsBackup, Boolean) -> Boolean,
     private val documentExists: suspend (String) -> Boolean = { false },
+    private val secretDecryptor: (String) -> String = { it },
     private val appVersionName: String = BuildConfig.VERSION_NAME,
     private val appVersionCode: Int = BuildConfig.VERSION_CODE,
     private val clock: () -> Long = System::currentTimeMillis,
@@ -138,15 +211,30 @@ class BackupRestoreManager(
             val vocabItems = vocabDao.getAll().map { it.toBackupItem() }
             val cacheItems = translationDao.getAll().map { it.toBackupItem() }
             val currentSettings = settingsProvider()
-            val effectiveIncludeApiKey = includeApiKey && currentSettings.geminiApiKey.isNotBlank()
-            val settingsBackup = currentSettings.toBackup(includeApiKey = effectiveIncludeApiKey)
+
+            val settingsBackup = currentSettings.toBackup(
+                includeSecrets = includeApiKey,
+                secretDecryptor = secretDecryptor
+            )
+            val hasExportedSecret = includeApiKey && (
+                !settingsBackup.geminiApiKey.isNullOrBlank() ||
+                    settingsBackup.aiProviders.any { !it.apiKey.isNullOrBlank() } ||
+                    settingsBackup.cloudDestinations.any {
+                        !it.accessToken.isNullOrBlank() || !it.refreshToken.isNullOrBlank()
+                    }
+                )
 
             val manifest = BackupManifest(
                 version = CURRENT_SCHEMA_VERSION,
+                author = DEFAULT_AUTHOR,
                 appVersionName = appVersionName,
                 appVersionCode = appVersionCode,
                 exportedAt = now,
-                includesApiKey = effectiveIncludeApiKey,
+                includesApiKey = hasExportedSecret,
+                includesSecrets = hasExportedSecret,
+                includesAiProviders = settingsBackup.aiProviders.isNotEmpty(),
+                includesCloudDestinations = settingsBackup.cloudDestinations.isNotEmpty() ||
+                    settingsBackup.safDefaultTreeUri.isNotBlank(),
                 vocabCount = vocabItems.size,
                 translationCacheCount = cacheItems.size
             )
@@ -160,10 +248,14 @@ class BackupRestoreManager(
             }
 
             BackupSummary(
+                schemaVersion = CURRENT_SCHEMA_VERSION,
                 vocabCount = vocabItems.size,
                 translationCacheCount = cacheItems.size,
-                includesApiKey = effectiveIncludeApiKey,
-                exportedAt = now
+                aiProviderCount = settingsBackup.aiProviders.size,
+                cloudDestinationCount = settingsBackup.cloudDestinations.size,
+                includesApiKey = hasExportedSecret,
+                exportedAt = now,
+                author = DEFAULT_AUTHOR
             )
         }
     }
@@ -268,19 +360,27 @@ class BackupRestoreManager(
             var settingsRestored = false
             var apiKeyRestored = false
             if (restoreSettings && settingsBackup != null) {
-                val canRestoreKey = manifest.includesApiKey && !settingsBackup.geminiApiKey.isNullOrBlank()
-                apiKeyRestored = settingsApplier(settingsBackup, canRestoreKey)
+                val manifestAllowsSecrets = manifest.includesSecrets || manifest.includesApiKey
+                val backupHasAnySecret = !settingsBackup.geminiApiKey.isNullOrBlank() ||
+                    settingsBackup.aiProviders.any { !it.apiKey.isNullOrBlank() } ||
+                    settingsBackup.cloudDestinations.any {
+                        !it.accessToken.isNullOrBlank() || !it.refreshToken.isNullOrBlank()
+                    }
+                val canRestoreSecrets = manifestAllowsSecrets && backupHasAnySecret
+                apiKeyRestored = settingsApplier(settingsBackup, canRestoreSecrets)
                 settingsRestored = true
             }
 
             RestoreSummary(
+                sourceSchemaVersion = manifest.version,
                 vocabAdded = vocabAdded,
                 vocabSkipped = vocabSkipped,
                 translationCacheAdded = cacheAdded,
                 translationCacheSkipped = cacheSkipped,
                 settingsRestored = settingsRestored,
                 apiKeyRestored = apiKeyRestored,
-                exportedAt = manifest.exportedAt
+                exportedAt = manifest.exportedAt,
+                author = manifest.author
             )
         }
     }
@@ -338,7 +438,8 @@ class BackupRestoreManager(
     }
 
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 1
+        const val CURRENT_SCHEMA_VERSION = 2
+        const val DEFAULT_AUTHOR = "Nguyen Hoang Cuong"
         const val ENTRY_MANIFEST = "manifest.json"
         const val ENTRY_VOCAB = "vocab.json"
         const val ENTRY_TRANSLATION_CACHE = "translation_cache.json"
@@ -379,30 +480,97 @@ class BackupRestoreManager(
                 updatedAt = updatedAt
             )
 
-        fun AppSettings.toBackup(includeApiKey: Boolean): SettingsBackup = SettingsBackup(
-            geminiApiKey = if (includeApiKey && geminiApiKey.isNotBlank()) geminiApiKey else null,
-            geminiModel = geminiModel,
-            defaultOcrMode = defaultOcrMode.name,
-            defaultPageFilter = defaultPageFilter.name,
-            themeMode = themeMode.name,
-            readerTheme = readerTheme.name,
-            ttsSpeed = ttsSpeed,
-            ttsAccent = ttsAccent.name,
-            preferredTtsEngine = preferredTtsEngine,
-            voiceProviderMode = voiceProviderMode.name,
-            aiVoiceModel = aiVoiceModel,
-            aiVoiceEndpoint = aiVoiceEndpoint,
-            readerFontSizeSp = readerFontSizeSp,
-            autoNameAfterScan = autoNameAfterScan,
-            autoOcrAfterImport = autoOcrAfterImport,
-            autoCheckUpdates = autoCheckUpdates
-        )
+        fun AppSettings.toBackup(
+            includeSecrets: Boolean = false,
+            secretDecryptor: (String) -> String = { it }
+        ): SettingsBackup {
+            val mappedProviders = aiProviders.map { cfg ->
+                val exportedKey = if (includeSecrets && cfg.encryptedApiKey.isNotBlank()) {
+                    secretDecryptor(cfg.encryptedApiKey).trim().takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+                AiProviderBackupItem(
+                    id = cfg.id,
+                    type = cfg.type.name,
+                    displayName = cfg.displayName,
+                    baseUrl = cfg.baseUrl,
+                    selectedModel = cfg.selectedModel,
+                    audioModel = cfg.audioModel,
+                    enabled = cfg.enabled,
+                    priority = cfg.priority,
+                    customHeaders = cfg.customHeaders,
+                    apiKey = exportedKey
+                )
+            }
+            val mappedCloudDestinations = cloudAccounts.map { acc ->
+                val exportedAccess = if (includeSecrets && acc.encryptedAccessToken.isNotBlank()) {
+                    secretDecryptor(acc.encryptedAccessToken).trim().takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+                val exportedRefresh = if (includeSecrets && acc.encryptedRefreshToken.isNotBlank()) {
+                    secretDecryptor(acc.encryptedRefreshToken).trim().takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+                CloudDestinationBackupItem(
+                    provider = acc.provider.name,
+                    clientId = acc.clientId,
+                    accountLabel = acc.accountLabel,
+                    defaultFolderId = acc.defaultFolderId,
+                    defaultFolderName = acc.defaultFolderName,
+                    enabled = if (includeSecrets) acc.enabled else false,
+                    accessToken = exportedAccess,
+                    refreshToken = exportedRefresh,
+                    tokenExpiresAtMs = if (includeSecrets) acc.tokenExpiresAtMs else 0L
+                )
+            }
+
+            return SettingsBackup(
+                geminiApiKey = if (includeSecrets && geminiApiKey.isNotBlank()) geminiApiKey else null,
+                geminiModel = geminiModel,
+                defaultOcrMode = defaultOcrMode.name,
+                defaultPageFilter = defaultPageFilter.name,
+                themeMode = themeMode.name,
+                readerTheme = readerTheme.name,
+                ttsSpeed = ttsSpeed,
+                ttsAccent = ttsAccent.name,
+                preferredTtsEngine = preferredTtsEngine,
+                voiceProviderMode = voiceProviderMode.name,
+                aiVoiceModel = aiVoiceModel,
+                aiVoiceEndpoint = aiVoiceEndpoint,
+                readerFontSizeSp = readerFontSizeSp,
+                autoNameAfterScan = autoNameAfterScan,
+                autoOcrAfterImport = autoOcrAfterImport,
+                autoCheckUpdates = autoCheckUpdates,
+                appIconOption = appIconOption.name,
+                autoEnhanceTextOnImport = autoEnhanceTextOnImport,
+                namingStripAccents = namingStripAccents,
+                namingPreferDocumentDate = namingPreferDocumentDate,
+                namingUseAiWhenAvailable = namingUseAiWhenAvailable,
+                pdfQualityPreset = pdfQualityPreset.name,
+                promptSaveDestinationAfterScan = promptSaveDestinationAfterScan,
+                safDefaultTreeUri = safDefaultTreeUri,
+                safDefaultFolderLabel = safDefaultFolderLabel,
+                aiProviders = mappedProviders,
+                aiTaskRouting = AiTaskRoutingBackup(
+                    defaultProviderId = aiTaskRouting.defaultProviderId,
+                    visionProviderId = aiTaskRouting.visionProviderId,
+                    textProviderId = aiTaskRouting.textProviderId,
+                    audioProviderId = aiTaskRouting.audioProviderId,
+                    autoFallbackEnabled = aiTaskRouting.autoFallbackEnabled
+                ),
+                cloudDestinations = mappedCloudDestinations
+            )
+        }
 
         suspend fun applySettingsBackup(
             dataStore: SettingsDataStore,
             backup: SettingsBackup,
-            restoreApiKey: Boolean
+            restoreSecrets: Boolean
         ): Boolean {
+            val current = dataStore.getSettings()
             dataStore.setGeminiModel(backup.geminiModel)
             dataStore.setDefaultOcrMode(OcrMode.fromName(backup.defaultOcrMode))
             dataStore.setDefaultPageFilter(PageFilter.fromName(backup.defaultPageFilter))
@@ -417,13 +585,108 @@ class BackupRestoreManager(
             dataStore.setAutoNameAfterScan(backup.autoNameAfterScan)
             dataStore.setAutoOcrAfterImport(backup.autoOcrAfterImport)
             dataStore.setAutoCheckUpdates(backup.autoCheckUpdates)
-            val key = backup.geminiApiKey?.trim().orEmpty()
-            return if (restoreApiKey && key.isNotEmpty()) {
-                dataStore.setGeminiApiKey(key)
-                true
-            } else {
-                false
+
+            // Schema v2 fields (with safe defaults when restoring a v1 backup)
+            dataStore.setAppIconOption(AppIconOption.fromName(backup.appIconOption))
+            dataStore.setAutoEnhanceTextOnImport(backup.autoEnhanceTextOnImport)
+            dataStore.setNamingStripAccents(backup.namingStripAccents)
+            dataStore.setNamingPreferDocumentDate(backup.namingPreferDocumentDate)
+            dataStore.setNamingUseAiWhenAvailable(backup.namingUseAiWhenAvailable)
+            dataStore.setPdfQualityPreset(PdfQualityPreset.fromName(backup.pdfQualityPreset))
+            dataStore.setPromptSaveDestinationAfterScan(backup.promptSaveDestinationAfterScan)
+            if (backup.safDefaultTreeUri.isNotBlank() || backup.safDefaultFolderLabel.isNotBlank()) {
+                dataStore.setSafDefaultFolder(backup.safDefaultTreeUri, backup.safDefaultFolderLabel)
             }
+
+            var restoredAnySecret = false
+
+            if (backup.aiProviders.isNotEmpty()) {
+                val existingById = current.aiProviders.associateBy { it.id }
+                val merged = backup.aiProviders.mapIndexed { idx, item ->
+                    val existing = existingById[item.id]
+                    val incomingKey = item.apiKey?.trim().orEmpty()
+                    val encryptedKey = when {
+                        restoreSecrets && incomingKey.isNotEmpty() -> {
+                            restoredAnySecret = true
+                            dataStore.encryptApiKey(incomingKey)
+                        }
+                        else -> existing?.encryptedApiKey.orEmpty()
+                    }
+                    AiProviderConfig(
+                        id = item.id.ifBlank { "restored-$idx" },
+                        type = AiProviderType.fromName(item.type),
+                        displayName = item.displayName,
+                        baseUrl = item.baseUrl,
+                        encryptedApiKey = encryptedKey,
+                        selectedModel = item.selectedModel,
+                        audioModel = item.audioModel,
+                        enabled = item.enabled,
+                        priority = item.priority,
+                        customHeaders = item.customHeaders
+                    )
+                }.toMutableList()
+                // Giữ lại các provider cục bộ chưa có trong bản backup (gộp thông minh)
+                val restoredIds = merged.map { it.id }.toSet()
+                current.aiProviders
+                    .filterNot { it.id in restoredIds }
+                    .forEach { merged.add(it) }
+                dataStore.setAiProviders(merged.sortedBy { it.priority })
+            }
+
+            backup.aiTaskRouting?.let { routing ->
+                dataStore.setAiTaskRouting(
+                    AiTaskRouting(
+                        defaultProviderId = routing.defaultProviderId,
+                        visionProviderId = routing.visionProviderId,
+                        textProviderId = routing.textProviderId,
+                        audioProviderId = routing.audioProviderId,
+                        autoFallbackEnabled = routing.autoFallbackEnabled
+                    )
+                )
+            }
+
+            if (backup.cloudDestinations.isNotEmpty()) {
+                val existingByProvider = current.cloudAccounts.associateBy { it.provider }.toMutableMap()
+                backup.cloudDestinations.forEach { item ->
+                    val provider = CloudProviderType.fromId(item.provider) ?: return@forEach
+                    val existing = existingByProvider[provider] ?: CloudAccountConfig(provider = provider)
+                    val incomingAccess = item.accessToken?.trim().orEmpty()
+                    val incomingRefresh = item.refreshToken?.trim().orEmpty()
+                    val useIncomingTokens = restoreSecrets && (incomingAccess.isNotEmpty() || incomingRefresh.isNotEmpty())
+                    if (useIncomingTokens) restoredAnySecret = true
+
+                    existingByProvider[provider] = existing.copy(
+                        clientId = item.clientId.ifBlank { existing.clientId },
+                        accountLabel = if (useIncomingTokens) {
+                            item.accountLabel.ifBlank { existing.accountLabel }
+                        } else {
+                            existing.accountLabel.ifBlank { item.accountLabel }
+                        },
+                        defaultFolderId = item.defaultFolderId.ifBlank { existing.defaultFolderId },
+                        defaultFolderName = item.defaultFolderName.ifBlank { existing.defaultFolderName },
+                        encryptedAccessToken = if (useIncomingTokens && incomingAccess.isNotEmpty()) {
+                            dataStore.encryptApiKey(incomingAccess)
+                        } else {
+                            existing.encryptedAccessToken
+                        },
+                        encryptedRefreshToken = if (useIncomingTokens && incomingRefresh.isNotEmpty()) {
+                            dataStore.encryptApiKey(incomingRefresh)
+                        } else {
+                            existing.encryptedRefreshToken
+                        },
+                        tokenExpiresAtMs = if (useIncomingTokens) item.tokenExpiresAtMs else existing.tokenExpiresAtMs,
+                        enabled = if (useIncomingTokens) item.enabled else existing.enabled
+                    )
+                }
+                dataStore.setCloudAccounts(existingByProvider.values.toList())
+            }
+
+            val legacyKey = backup.geminiApiKey?.trim().orEmpty()
+            if (restoreSecrets && legacyKey.isNotEmpty()) {
+                dataStore.setGeminiApiKey(legacyKey)
+                restoredAnySecret = true
+            }
+            return restoredAnySecret
         }
     }
 }

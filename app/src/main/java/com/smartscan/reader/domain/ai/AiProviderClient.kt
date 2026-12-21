@@ -101,6 +101,15 @@ interface AiProviderClient {
         jpegBytes: ByteArray?
     ): Result<AiDocumentNamingPayload>
 
+    suspend fun summarizeDocument(
+        provider: ResolvedAiProvider,
+        documentText: String,
+        languageCode: String,
+        title: String = ""
+    ): Result<String> = Result.failure(
+        UnsupportedOperationException("${provider.config.displayName} chưa hỗ trợ tóm tắt tài liệu.")
+    )
+
     suspend fun synthesizeSpeech(
         provider: ResolvedAiProvider,
         text: String,

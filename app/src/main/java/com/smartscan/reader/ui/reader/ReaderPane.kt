@@ -25,10 +25,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
 import androidx.compose.material.icons.automirrored.rounded.NavigateNext
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.GTranslate
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Stop
@@ -67,6 +70,7 @@ import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.ParagraphWithSentences
+import com.smartscan.reader.domain.ocr.DocumentLanguage
 import com.smartscan.reader.domain.tts.RepeatCount
 import com.smartscan.reader.domain.tts.TtsPlaybackState
 import com.smartscan.reader.ui.theme.SepiaReaderColors
@@ -86,6 +90,13 @@ fun ReaderPane(
     isOcrBusy: Boolean,
     ttsState: TtsPlaybackState,
     learningState: ReaderLearningState,
+    detectedLanguage: DocumentLanguage = DocumentLanguage.UNKNOWN,
+    aiSummary: String = "",
+    isSummarizing: Boolean = false,
+    summaryError: String? = null,
+    onSummarizeDocument: () -> Unit = {},
+    onDismissSummaryError: () -> Unit = {},
+    onOpenExportSheet: () -> Unit = {},
     onPreviousPage: () -> Unit,
     onNextPage: () -> Unit,
     onFontSizeChange: (Float) -> Unit,
@@ -111,6 +122,7 @@ fun ReaderPane(
     val fullPageText = remember(paragraphs) { OcrRepository.buildPageText(paragraphs) }
     val activeSheet = learningState.sentenceSheet
     val isSepia = readerTheme == ReaderTheme.SEPIA
+    val isVietnameseDoc = detectedLanguage == DocumentLanguage.VI
     val baseColorScheme = MaterialTheme.colorScheme
     val activeColorScheme = if (isSepia) SepiaReaderColors else baseColorScheme
 
@@ -161,6 +173,55 @@ fun ReaderPane(
 
                 Spacer(modifier = Modifier.width(4.dp))
 
+                if (isVietnameseDoc) {
+                    // Hồ sơ Tiếng Việt: ưu tiên Tóm tắt AI 1 chạm, Copy, Xuất Searchable PDF / Cloud
+                    FilterChip(
+                        selected = aiSummary.isNotBlank() || isSummarizing,
+                        onClick = onSummarizeDocument,
+                        enabled = !isSummarizing && (paragraphs.isNotEmpty() || aiSummary.isNotBlank()),
+                        leadingIcon = {
+                            if (isSummarizing) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        },
+                        label = { Text(if (isSummarizing) "Đang tóm tắt..." else "Tóm tắt AI") }
+                    )
+                    TextButton(
+                        onClick = {
+                            copyTextToClipboard(context, "Trang ${pageIndex + 1}", fullPageText)
+                            onNotify("Đã copy toàn bộ trang ${pageIndex + 1}")
+                        },
+                        enabled = fullPageText.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Copy trang")
+                    }
+                    TextButton(
+                        onClick = onOpenExportSheet,
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudUpload,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("PDF / Cloud")
+                    }
+                }
+
                 FilterChip(
                     selected = learningState.bilingualMode,
                     onClick = onToggleBilingualMode,
@@ -195,6 +256,29 @@ fun ReaderPane(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Dịch trang")
+                    }
+                }
+
+                if (!isVietnameseDoc) {
+                    // Hồ sơ Tiếng Anh / mặc định: giữ trọn trải nghiệm học tiếng Anh + thêm nút Tóm tắt tiện tra cứu
+                    TextButton(
+                        onClick = onSummarizeDocument,
+                        enabled = !isSummarizing && paragraphs.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        if (isSummarizing) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Đang tóm tắt...")
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Tóm tắt")
+                        }
                     }
                 }
 
@@ -260,21 +344,23 @@ fun ReaderPane(
                     Text("A+")
                 }
 
-                TextButton(
-                    onClick = {
-                        copyTextToClipboard(context, "Trang ${pageIndex + 1}", fullPageText)
-                        onNotify("Đã copy toàn bộ trang ${pageIndex + 1}")
-                    },
-                    enabled = fullPageText.isNotBlank(),
-                    contentPadding = PaddingValues(horizontal = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Copy trang")
+                if (!isVietnameseDoc) {
+                    TextButton(
+                        onClick = {
+                            copyTextToClipboard(context, "Trang ${pageIndex + 1}", fullPageText)
+                            onNotify("Đã copy toàn bộ trang ${pageIndex + 1}")
+                        },
+                        enabled = fullPageText.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Copy trang")
+                    }
                 }
 
                 Box {
@@ -409,21 +495,48 @@ fun ReaderPane(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 val sourceLabel = OcrSource.displayLabel(page.ocrSource)
+                                val langTag = when (detectedLanguage) {
+                                    DocumentLanguage.VI -> " • VI"
+                                    DocumentLanguage.EN -> " • EN"
+                                    DocumentLanguage.UNKNOWN -> ""
+                                }
                                 Surface(
                                     color = MaterialTheme.colorScheme.secondaryContainer,
                                     shape = RoundedCornerShape(20.dp)
                                 ) {
                                     Text(
-                                        text = "$sourceLabel • ${paragraphs.size} khổ",
+                                        text = "$sourceLabel$langTag • ${paragraphs.size} khổ",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                     )
                                 }
                                 Text(
-                                    text = "Chạm câu để dịch, nghe & học từ",
+                                    text = if (isVietnameseDoc) {
+                                        "Hồ sơ Tiếng Việt • Chạm khổ để copy"
+                                    } else {
+                                        "Chạm câu để dịch, nghe & học từ"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        if (aiSummary.isNotBlank() || isSummarizing || !summaryError.isNullOrBlank() || isVietnameseDoc) {
+                            item(key = "ai_summary_card") {
+                                AiSummaryHeaderCard(
+                                    detectedLanguage = detectedLanguage,
+                                    summary = aiSummary,
+                                    isSummarizing = isSummarizing,
+                                    errorMessage = summaryError,
+                                    hasAiProvider = hasGeminiApiKey,
+                                    onSummarize = onSummarizeDocument,
+                                    onCopySummary = {
+                                        copyTextToClipboard(context, "Tóm tắt AI", aiSummary)
+                                        onNotify("Đã copy bản tóm tắt AI")
+                                    },
+                                    onDismissError = onDismissSummaryError
                                 )
                             }
                         }
@@ -575,6 +688,160 @@ private fun ReaderEmptyState(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("OCR toàn bộ ($totalPages trang)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiSummaryHeaderCard(
+    detectedLanguage: DocumentLanguage,
+    summary: String,
+    isSummarizing: Boolean,
+    errorMessage: String?,
+    hasAiProvider: Boolean,
+    onSummarize: () -> Unit,
+    onCopySummary: () -> Unit,
+    onDismissError: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        ),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (detectedLanguage == DocumentLanguage.VI) {
+                            "Tóm tắt nhanh hồ sơ Tiếng Việt"
+                        } else {
+                            "Tóm tắt tài liệu bằng AI"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+                if (summary.isNotBlank()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(onClick = onCopySummary, modifier = Modifier.size(32.dp)) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy tóm tắt",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onSummarize,
+                            enabled = !isSummarizing,
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Tóm tắt lại",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            when {
+                isSummarizing -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = "AI đang đọc và tóm tắt nội dung tài liệu...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+
+                !errorMessage.isNullOrBlank() -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = onDismissError, modifier = Modifier.size(28.dp)) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Đóng lỗi",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onSummarize,
+                        enabled = !isSummarizing,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text("Thử lại", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                summary.isNotBlank() -> {
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                else -> {
+                    Text(
+                        text = if (hasAiProvider) {
+                            "Nhấn 1 chạm để AI rút gọn ý chính, số hiệu và mốc thời gian quan trọng."
+                        } else {
+                            "Thêm API Key trong Cài đặt để bật tóm tắt nhanh bằng AI (Gemini / OpenRouter / Groq...)."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = onSummarize,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Tóm tắt nhanh bằng AI")
                     }
                 }
             }

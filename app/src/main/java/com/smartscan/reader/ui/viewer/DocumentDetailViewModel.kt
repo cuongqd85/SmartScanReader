@@ -18,6 +18,7 @@ import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.ParagraphWithSentences
 import com.smartscan.reader.data.repository.TranslationRepository
 import com.smartscan.reader.data.repository.VocabRepository
+import com.smartscan.reader.domain.ai.AiServiceGateway
 import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.cloud.CloudUploadManager
 import com.smartscan.reader.domain.cloud.SafStorageConnector
@@ -25,6 +26,8 @@ import com.smartscan.reader.domain.export.BilingualPdfExporter
 import com.smartscan.reader.domain.export.ExportFormat
 import com.smartscan.reader.domain.export.PlainTextExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
+import com.smartscan.reader.domain.ocr.DocumentLanguage
+import com.smartscan.reader.domain.ocr.DocumentLanguageDetector
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.scanner.ScanResultData
@@ -110,7 +113,10 @@ data class DocumentDetailUiState(
     val overlayInteractionMode: OverlayInteractionMode = OverlayInteractionMode.DETAILS,
     val overlayParagraphId: String? = null,
     val readAlongState: ReadAlongState = ReadAlongState(),
-    val ttsErrorDialogMessage: String? = null
+    val ttsErrorDialogMessage: String? = null,
+    val detectedLanguage: DocumentLanguage = DocumentLanguage.UNKNOWN,
+    val isSummarizingDocument: Boolean = false,
+    val summaryError: String? = null
 )
 
 sealed interface DocumentDetailEvent {
@@ -140,6 +146,7 @@ class DocumentDetailViewModel(
     private val safStorageConnector: SafStorageConnector? = null,
     private val cloudUploadManager: CloudUploadManager? = null,
     private val postScanSaveCoordinator: PostScanSaveCoordinator? = null,
+    private val aiServiceGateway: AiServiceGateway? = null,
     initialPageIndex: Int = 0
 ) : ViewModel() {
 
@@ -152,6 +159,8 @@ class DocumentDetailViewModel(
     private val overlayParagraphId = MutableStateFlow<String?>(null)
     private val readAlongState = MutableStateFlow(ReadAlongState())
     private val ttsErrorDialogMessage = MutableStateFlow<String?>(null)
+    private val isSummarizingDocument = MutableStateFlow(false)
+    private val summaryError = MutableStateFlow<String?>(null)
     private var readAlongManuallyStopped = false
 
     private var activeOcrJob: Job? = null
@@ -256,14 +265,28 @@ class DocumentDetailViewModel(
         Quint(busy, progress, tts, learning, meta)
     }
 
+    private val summaryUiFlow = combine(
+        isSummarizingDocument,
+        summaryError
+    ) { busy, err ->
+        busy to err
+    }
+
     val uiState: StateFlow<DocumentDetailUiState> = combine(
         baseStateFlow,
         currentPageParagraphsFlow,
         overlayStatusFlow,
-        ocrRepository.activeDocumentOcr
-    ) { base, paragraphs, status, activeOcrMap ->
+        ocrRepository.activeDocumentOcr,
+        summaryUiFlow
+    ) { base, paragraphs, status, activeOcrMap, summaryState ->
         val meta = status.fifth
         val bgProgress = activeOcrMap[documentId]?.takeIf { it.isBackground }
+        val textSample = if (paragraphs.isNotEmpty()) {
+            OcrRepository.buildPageText(paragraphs)
+        } else {
+            listOfNotNull(base.document?.title, base.document?.aiSummary).joinToString(" ")
+        }
+        val detectedLang = DocumentLanguageDetector.detect(textSample)
         base.copy(
             currentPageParagraphs = paragraphs,
             busyMessage = status.first,
@@ -275,7 +298,10 @@ class DocumentDetailViewModel(
             overlayInteractionMode = meta.second,
             overlayParagraphId = meta.third,
             readAlongState = meta.fourth,
-            ttsErrorDialogMessage = meta.fifth
+            ttsErrorDialogMessage = meta.fifth,
+            detectedLanguage = detectedLang,
+            isSummarizingDocument = summaryState.first,
+            summaryError = summaryState.second
         )
     }.stateIn(
         scope = viewModelScope,
@@ -1162,26 +1188,94 @@ class DocumentDetailViewModel(
         }
     }
 
+    fun clearSummaryError() {
+        summaryError.value = null
+    }
+
+    fun summarizeDocumentWithAi() {
+        if (isSummarizingDocument.value) return
+        val doc = uiState.value.document ?: return
+        val gateway = aiServiceGateway ?: run {
+            summaryError.value = "Dịch vụ AI chưa sẵn sàng."
+            return
+        }
+        if (!uiState.value.settings.hasAnyTextAiProvider) {
+            val msg = "Chưa cấu hình AI Provider hỗ trợ tóm tắt. Hãy vào Cài đặt để thêm API Key (Gemini / OpenRouter / Groq / OpenAI...)."
+            summaryError.value = msg
+            notifyMessage(msg)
+            return
+        }
+        isSummarizingDocument.value = true
+        summaryError.value = null
+        viewModelScope.launch {
+            try {
+                val fullDocText = withContext(Dispatchers.IO) {
+                    val exportPages = ocrRepository.getDocumentExportPages(documentId)
+                    exportPages.mapNotNull { page ->
+                        OcrRepository.buildPageText(page.paragraphs)
+                            .takeIf { it.isNotBlank() }
+                            ?.let { text -> "[Trang ${page.page.pageIndex + 1}]\n$text" }
+                    }.joinToString("\n\n")
+                }.ifBlank {
+                    OcrRepository.buildPageText(uiState.value.currentPageParagraphs)
+                }
+
+                if (fullDocText.isBlank()) {
+                    val msg = "Tài liệu chưa có văn bản OCR. Hãy chạy OCR trước khi tóm tắt bằng AI."
+                    summaryError.value = msg
+                    _events.emit(DocumentDetailEvent.ShowMessage(msg))
+                    return@launch
+                }
+
+                val lang = DocumentLanguageDetector.detect(fullDocText)
+                gateway.summarizeDocument(
+                    documentText = fullDocText,
+                    languageCode = lang.code,
+                    title = doc.title
+                ).onSuccess { res ->
+                    repository.updateDocumentAiMetadata(
+                        documentId = doc.id,
+                        docCategory = doc.docCategory,
+                        aiSummary = res.value
+                    )
+                    val fallbackNote = if (res.usedFallback) " (qua dự phòng)" else ""
+                    _events.emit(
+                        DocumentDetailEvent.ShowMessage(
+                            "Đã tóm tắt tài liệu bằng ${res.providerName}$fallbackNote"
+                        )
+                    )
+                }.onFailure { err ->
+                    val msg = err.message ?: "Không thể tóm tắt tài liệu bằng AI."
+                    summaryError.value = msg
+                    _events.emit(DocumentDetailEvent.ShowMessage(msg))
+                }
+            } finally {
+                isSummarizingDocument.value = false
+            }
+        }
+    }
+
     fun autoSharpenPages(targets: List<PageEntity>) {
         if (targets.isEmpty() || busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang tự làm nét ${targets.size} trang..."
-            var improved = 0
-            targets.forEachIndexed { idx, page ->
-                busyMessage.value = "Đang làm nét trang ${idx + 1}/${targets.size}..."
-                val res = repository.applyPageFilter(
-                    pageId = page.id,
-                    filter = PageFilter.SHARP_TEXT,
-                    rebuildPdfNow = false,
-                    reanalyzeQuality = true
-                )
-                if (res.isSuccess) improved++
-            }
-            if (improved > 0) {
-                repository.rebuildDocumentPdf(documentId)
-            }
+            val res = repository.applyFilterToPages(
+                documentId = documentId,
+                pageIds = targets.map { it.id }.toSet(),
+                filter = PageFilter.SHARP_TEXT,
+                reanalyzeQuality = true,
+                onProgress = { cur, total ->
+                    busyMessage.value = "Đang làm nét trang $cur/$total..."
+                }
+            )
             busyMessage.value = null
-            _events.emit(DocumentDetailEvent.ShowMessage("Đã tự làm nét $improved/${targets.size} trang"))
+            res.onSuccess { improved ->
+                _events.emit(DocumentDetailEvent.ShowMessage("Đã tự làm nét $improved/${targets.size} trang"))
+            }.onFailure { err ->
+                _events.emit(
+                    DocumentDetailEvent.ShowMessage("Lỗi làm nét trang: ${err.message ?: "Không rõ"}")
+                )
+            }
         }
     }
 
@@ -1414,6 +1508,7 @@ class DocumentDetailViewModel(
             safStorageConnector: SafStorageConnector? = null,
             cloudUploadManager: CloudUploadManager? = null,
             postScanSaveCoordinator: PostScanSaveCoordinator? = null,
+            aiServiceGateway: AiServiceGateway? = null,
             initialPageIndex: Int = 0
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -1432,6 +1527,7 @@ class DocumentDetailViewModel(
                     safStorageConnector = safStorageConnector,
                     cloudUploadManager = cloudUploadManager,
                     postScanSaveCoordinator = postScanSaveCoordinator,
+                    aiServiceGateway = aiServiceGateway,
                     initialPageIndex = initialPageIndex
                 ) as T
             }

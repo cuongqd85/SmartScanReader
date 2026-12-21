@@ -7,6 +7,11 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -23,6 +28,30 @@ import kotlin.math.sin
 object ImageFilterProcessor {
 
     private const val DEFAULT_MAX_DIMENSION = 2200
+    const val MAX_PARALLEL_PAGES = 2
+
+    /**
+     * Xử lý danh sách trang ảnh song song có giới hạn luồng (mặc định `Semaphore(2)`)
+     * để tăng tốc lọc/kiểm tra chất lượng nhiều trang mà không gây tràn bộ nhớ (OOM).
+     * Kết quả luôn giữ nguyên thứ tự gốc của `items`.
+     */
+    suspend fun <T, R> mapConcurrentlyBounded(
+        items: List<T>,
+        maxConcurrency: Int = MAX_PARALLEL_PAGES,
+        transform: suspend (index: Int, item: T) -> R
+    ): List<R> {
+        if (items.isEmpty()) return emptyList()
+        val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
+        return coroutineScope {
+            items.mapIndexed { index, item ->
+                async {
+                    semaphore.withPermit {
+                        transform(index, item)
+                    }
+                }
+            }.awaitAll()
+        }
+    }
 
     fun applyFilterPixels(
         source: IntArray,

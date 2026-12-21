@@ -109,6 +109,19 @@ class AiServiceGateway(
         }
     }
 
+    suspend fun summarizeDocument(
+        documentText: String,
+        languageCode: String,
+        title: String = ""
+    ): Result<AiGatewayResult<String>> {
+        if (documentText.isBlank()) {
+            return Result.failure(IllegalArgumentException("Tài liệu chưa có nội dung chữ để tóm tắt."))
+        }
+        return executeWithFallback(AiTaskType.TEXT_TRANSLATE_NAME) { client, provider ->
+            client.summarizeDocument(provider, documentText, languageCode, title)
+        }
+    }
+
     suspend fun synthesizeSpeech(
         text: String,
         voiceName: String,

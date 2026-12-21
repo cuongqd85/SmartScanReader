@@ -539,12 +539,21 @@ class SettingsViewModel(
                 }
             }
             result.onSuccess { summary ->
-                val keyNote = if (summary.includesApiKey) " (kèm API Key)" else " (không kèm API Key)"
-                val msg = "Đã xuất sao lưu: ${summary.vocabCount} từ vựng, ${summary.translationCacheCount} bản dịch cache và cài đặt$keyNote."
+                val keyNote = if (summary.includesApiKey) {
+                    " (kèm API Key/OAuth Token)"
+                } else {
+                    " (không kèm API Key/Token)"
+                }
+                val extras = buildList {
+                    if (summary.aiProviderCount > 0) add("${summary.aiProviderCount} hãng AI")
+                    if (summary.cloudDestinationCount > 0) add("${summary.cloudDestinationCount} cấu hình Cloud")
+                }.joinToString(", ")
+                val extraSuffix = if (extras.isNotEmpty()) ", $extras" else ""
+                val msg = "Đã xuất sao lưu Schema v${summary.schemaVersion}: ${summary.vocabCount} từ vựng, ${summary.translationCacheCount} bản dịch cache$extraSuffix và cài đặt$keyNote."
                 _uiState.update {
                     it.copy(
                         backupStatus = BackupStatusMessage.Success(msg),
-                        statusMessage = "Đã xuất file sao lưu .zip thành công"
+                        statusMessage = "Đã xuất file sao lưu .zip (v${summary.schemaVersion}) thành công"
                     )
                 }
             }.onFailure { err ->
