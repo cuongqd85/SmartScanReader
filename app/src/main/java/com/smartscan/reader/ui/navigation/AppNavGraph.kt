@@ -387,6 +387,7 @@ fun AppNavGraph(
             defaultAutoEnhance = appSettings.autoEnhanceTextOnImport,
             isBusy = sessionState.shareBusyMessage != null,
             onRotateItem = sessionViewModel::rotateShareImage,
+            onCropItem = sessionViewModel::cropShareImage,
             onMoveItem = sessionViewModel::moveShareItem,
             onRemoveItem = sessionViewModel::removeShareImageItem,
             onRemovePdfItem = sessionViewModel::removeSharePdfItem,

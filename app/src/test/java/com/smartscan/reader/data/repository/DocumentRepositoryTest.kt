@@ -6,12 +6,17 @@ import com.smartscan.reader.data.local.entity.OcrSource
 import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SourceType
+import com.smartscan.reader.domain.scanner.BookReadingDirection
+import com.smartscan.reader.domain.scanner.BookSplitOptions
+import com.smartscan.reader.domain.scanner.IdCardComposeOptions
 import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageQualityIssue
 import com.smartscan.reader.domain.scanner.ImageQualityLevel
 import com.smartscan.reader.domain.scanner.ImageQualityResult
 import com.smartscan.reader.domain.scanner.ImageSize
+import com.smartscan.reader.domain.scanner.NormalizedPoint
+import com.smartscan.reader.domain.scanner.NormalizedQuad
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.PageRangeParser
@@ -329,6 +334,48 @@ class DocumentRepositoryTest {
             outputFile.parentFile?.mkdirs()
             outputFile.writeText("${baseFile.readText()}+STAMP(${stampFile.readText()})")
             return ImageSize(1000, 1400)
+        }
+
+        override fun warpPerspectiveFile(
+            sourceFile: File,
+            quad: NormalizedQuad,
+            outputFile: File,
+            maxDimension: Int,
+            rotationQuarterTurns: Int
+        ): ImageSize {
+            lastMaxDimension = maxDimension
+            outputFile.parentFile?.mkdirs()
+            outputFile.writeText("WARP(rot=$rotationQuarterTurns):${sourceFile.readText()}")
+            return ImageSize(900, 1300)
+        }
+
+        override fun splitBookSpread(
+            sourceFile: File,
+            firstOutFile: File,
+            secondOutFile: File,
+            options: BookSplitOptions
+        ): Pair<ImageSize, ImageSize> {
+            firstOutFile.parentFile?.mkdirs()
+            secondOutFile.parentFile?.mkdirs()
+            val dirTag = options.readingDirection.name
+            val srcText = sourceFile.readText()
+            firstOutFile.writeText("SPLIT_1($dirTag,r=${options.splitRatio}):$srcText")
+            secondOutFile.writeText("SPLIT_2($dirTag,r=${options.splitRatio}):$srcText")
+            return ImageSize(800, 1200) to ImageSize(800, 1200)
+        }
+
+        override fun composeIdCard(
+            frontFile: File,
+            backFile: File,
+            outputFile: File,
+            options: IdCardComposeOptions
+        ): ImageSize {
+            outputFile.parentFile?.mkdirs()
+            outputFile.writeText(
+                "IDCARD(${options.layoutStyle.name},swap=${options.swapFrontAndBack},wm=${options.watermarkEnabled}):" +
+                    "${frontFile.readText()}|${backFile.readText()}"
+            )
+            return ImageSize(1754, 2480)
         }
     }
 
@@ -1141,5 +1188,176 @@ class DocumentRepositoryTest {
         assertTrue(res.isSuccess)
         assertEquals(opts, capturedOptions)
         assertEquals("OPT:LETTER:BẢN SAO", out.readText())
+    }
+
+    @Test
+    fun splitPageIntoTwoReplacesTargetPageReindexesUpdatesCoverAndRebuildsPdf() = runTest {
+        val dao = FakeDocumentDao()
+        val imgProc = FakeImageProcessor()
+        val pdfBuilds = intArrayOf(0)
+        val repo = createRepo(dao = dao, imageProcessor = imgProc, pdfBuildCount = pdfBuilds)
+
+        val doc = repo.saveScannedDocument(
+            title = "Sách đôi",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("cover".toByteArray()) },
+                { ByteArrayInputStream("spread_mid".toByteArray()) },
+                { ByteArrayInputStream("last".toByteArray()) }
+            ),
+            initialFilter = PageFilter.SHARP_TEXT
+        ).getOrThrow()
+
+        val initialPages = repo.getPages(doc.id)
+        assertEquals(3, initialPages.size)
+        val midPage = initialPages[1]
+        val oldMidDisplay = File(midPage.imagePath)
+        val oldMidOriginal = File(midPage.originalImagePath)
+        assertTrue(oldMidDisplay.exists() && oldMidOriginal.exists())
+
+        val splitRes = repo.splitPageIntoTwo(
+            documentId = doc.id,
+            pageId = midPage.id,
+            options = BookSplitOptions(
+                splitRatio = 0.48f,
+                readingDirection = BookReadingDirection.LEFT_TO_RIGHT,
+                gutterMarginRatio = 0.02f
+            )
+        ).getOrThrow()
+
+        assertEquals(4, splitRes.size)
+        assertEquals(listOf(0, 1, 2, 3), splitRes.map { it.pageIndex })
+        assertEquals(initialPages[0].id, splitRes[0].id)
+        assertEquals(initialPages[2].id, splitRes[3].id)
+        assertTrue(File(splitRes[1].originalImagePath).readText().startsWith("SPLIT_1(LEFT_TO_RIGHT,r=0.48):spread_mid"))
+        assertTrue(File(splitRes[2].originalImagePath).readText().startsWith("SPLIT_2(LEFT_TO_RIGHT,r=0.48):spread_mid"))
+        assertEquals(PageFilter.SHARP_TEXT.name, splitRes[1].filterType)
+        assertEquals(OcrStatus.NONE, splitRes[1].ocrStatus)
+        assertEquals(OcrStatus.NONE, splitRes[2].ocrStatus)
+        assertFalse("Old split page display file should be cleaned up", oldMidDisplay.exists())
+        assertFalse("Old split page original file should be cleaned up", oldMidOriginal.exists())
+        assertEquals(2, pdfBuilds[0])
+        assertEquals("PDF_PAGES=4", File(doc.pdfPath).readText())
+        assertEquals(4, repo.getDocumentById(doc.id)?.pageCount)
+
+        // Tách luôn trang bìa (index 0) -> coverImagePath phải cập nhật sang nửa đầu mới
+        val afterCoverSplit = repo.splitPageIntoTwo(
+            documentId = doc.id,
+            pageId = splitRes[0].id,
+            options = BookSplitOptions(readingDirection = BookReadingDirection.RIGHT_TO_LEFT)
+        ).getOrThrow()
+        assertEquals(5, afterCoverSplit.size)
+        assertEquals(listOf(0, 1, 2, 3, 4), afterCoverSplit.map { it.pageIndex })
+        assertEquals(afterCoverSplit[0].imagePath, repo.getDocumentById(doc.id)?.coverImagePath)
+        assertTrue(File(afterCoverSplit[0].originalImagePath).readText().contains("RIGHT_TO_LEFT"))
+    }
+
+    @Test
+    fun splitPageIntoTwoRollsBackCleanlyWhenPdfRebuildFails() = runTest {
+        val dao = FakeDocumentDao()
+        var failBuild = false
+        val pdfBackend = object : PdfWriterBackend {
+            override fun writePdf(imageFiles: List<File>, outputTempFile: File, marginPt: Float): Int {
+                if (failBuild) throw IllegalStateException("disk full")
+                outputTempFile.writeText("PDF=${imageFiles.size}")
+                return imageFiles.size
+            }
+        }
+        val repo = DocumentRepository(
+            documentDao = dao,
+            documentsRootDir = tempFolder.newFolder("docs_split_fail_${System.nanoTime()}"),
+            pdfBuilder = PdfBuilder(pdfBackend),
+            imageProcessor = FakeImageProcessor(),
+            clock = { 12_000L },
+            idGenerator = generateSequence(1) { it + 1 }.map { "sp-$it" }.iterator()::next
+        )
+        val doc = repo.saveScannedDocument(
+            title = "Safe Split",
+            pageStreamProviders = listOf({ ByteArrayInputStream("double_page".toByteArray()) })
+        ).getOrThrow()
+        val p0 = repo.getPages(doc.id).single()
+
+        failBuild = true
+        val res = repo.splitPageIntoTwo(doc.id, p0.id, BookSplitOptions())
+        assertTrue(res.isFailure)
+        assertEquals(listOf(p0.id), repo.getPages(doc.id).map { it.id })
+        assertTrue(File(p0.imagePath).exists())
+    }
+
+    @Test
+    fun cropPagePerspectiveUpdatesOriginalDisplayResetsOcrAndPreservesBwPng() = runTest {
+        val dao = FakeDocumentDao()
+        val imgProc = FakeImageProcessor()
+        val pdfBuilds = intArrayOf(0)
+        val repo = createRepo(dao = dao, imageProcessor = imgProc, pdfBuildCount = pdfBuilds)
+
+        val doc = repo.saveScannedDocument(
+            title = "Crop Doc",
+            pageStreamProviders = listOf({ ByteArrayInputStream("raw_skewed".toByteArray()) }),
+            initialFilter = PageFilter.BW_DOCUMENT
+        ).getOrThrow()
+        val p0 = repo.getPages(doc.id).single()
+        dao.upsertPage(p0.copy(ocrStatus = OcrStatus.DONE, ocrSource = OcrSource.MLKIT, rotationDegrees = 90))
+        val oldDisplay = File(p0.imagePath)
+        val oldOriginal = File(p0.originalImagePath)
+
+        val cropped = repo.cropPagePerspective(
+            documentId = doc.id,
+            pageId = p0.id,
+            quad = NormalizedQuad(
+                NormalizedPoint(0.1f, 0.1f),
+                NormalizedPoint(0.9f, 0.12f),
+                NormalizedPoint(0.92f, 0.9f),
+                NormalizedPoint(0.08f, 0.88f)
+            ),
+            rotationQuarterTurns = 1,
+            qualityPreset = PdfQualityPreset.HIGH
+        ).getOrThrow()
+
+        assertEquals(OcrStatus.NONE, cropped.ocrStatus)
+        assertEquals(OcrSource.NONE, cropped.ocrSource)
+        assertEquals(0, cropped.rotationDegrees)
+        assertEquals("png", File(cropped.imagePath).extension)
+        assertEquals("WARP(rot=1):raw_skewed", File(cropped.originalImagePath).readText())
+        assertEquals("BW_DOCUMENT:WARP(rot=1):raw_skewed", File(cropped.imagePath).readText())
+        assertEquals(cropped.imagePath, repo.getDocumentById(doc.id)?.coverImagePath)
+        assertFalse(oldDisplay.exists())
+        assertFalse(oldOriginal.exists())
+        assertEquals(2, pdfBuilds[0])
+    }
+
+    @Test
+    fun saveIdCardDocumentAndSaveBookSpreadDocumentCreateExpectedPages() = runTest {
+        val dao = FakeDocumentDao()
+        val repo = createRepo(dao = dao)
+
+        val front = tempFolder.newFile("front.jpg").apply { writeText("FRONT_ID") }
+        val back = tempFolder.newFile("back.jpg").apply { writeText("BACK_ID") }
+
+        val idDoc = repo.saveIdCardDocument(
+            title = "261222_CCCD",
+            frontFile = front,
+            backFile = back,
+            options = IdCardComposeOptions(watermarkEnabled = true, swapFrontAndBack = true)
+        ).getOrThrow()
+
+        assertEquals(1, idDoc.pageCount)
+        val idPage = repo.getPages(idDoc.id).single()
+        assertTrue(File(idPage.originalImagePath).readText().contains("IDCARD(A4_VERTICAL_CR80_ACTUAL,swap=true,wm=true):FRONT_ID|BACK_ID"))
+
+        val s1 = tempFolder.newFile("spread1.jpg").apply { writeText("SPREAD_A") }
+        val s2 = tempFolder.newFile("spread2.jpg").apply { writeText("SPREAD_B") }
+        val bookDoc = repo.saveBookSpreadDocument(
+            title = "Sách tách đôi",
+            spreadFiles = listOf(s1, s2),
+            options = BookSplitOptions(splitRatio = 0.5f, readingDirection = BookReadingDirection.LEFT_TO_RIGHT)
+        ).getOrThrow()
+
+        assertEquals(4, bookDoc.pageCount)
+        val bookPages = repo.getPages(bookDoc.id)
+        assertEquals(listOf(0, 1, 2, 3), bookPages.map { it.pageIndex })
+        assertTrue(File(bookPages[0].originalImagePath).readText().contains("SPLIT_1"))
+        assertTrue(File(bookPages[1].originalImagePath).readText().contains("SPLIT_2"))
+        assertTrue(File(bookPages[2].originalImagePath).readText().contains("SPREAD_B"))
+        assertTrue(File(bookPages[3].originalImagePath).readText().contains("SPREAD_B"))
     }
 }

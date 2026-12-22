@@ -202,6 +202,31 @@ interface DocumentDao {
     }
 
     @Transaction
+    suspend fun replacePageWithTwoPagesAndReindex(
+        documentId: String,
+        oldPageId: String,
+        oldPageIndex: Int,
+        firstNewPage: PageEntity,
+        secondNewPage: PageEntity,
+        pdfPath: String,
+        updatedAt: Long
+    ): List<PageEntity> {
+        deletePageById(oldPageId)
+        shiftPageIndicesFrom(documentId, oldPageIndex + 1, 1)
+        upsertPages(listOf(firstNewPage, secondNewPage))
+        val allPages = getPagesByDocument(documentId)
+        val coverPath = allPages.firstOrNull()?.imagePath.orEmpty()
+        updateDocumentMeta(
+            documentId = documentId,
+            pdfPath = pdfPath,
+            coverImagePath = coverPath,
+            pageCount = allPages.size,
+            updatedAt = updatedAt
+        )
+        return allPages
+    }
+
+    @Transaction
     suspend fun deletePagesAndReindex(
         documentId: String,
         pageIds: Set<String>,

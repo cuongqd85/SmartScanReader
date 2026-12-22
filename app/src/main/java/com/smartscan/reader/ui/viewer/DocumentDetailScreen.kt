@@ -46,10 +46,12 @@ import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Draw
@@ -161,6 +163,8 @@ private sealed interface PendingStampedOverwriteAction {
     data class ApplyFilter(val page: PageEntity, val filter: PageFilter) : PendingStampedOverwriteAction
     data class ApplyFilterAll(val filter: PageFilter, val stampedCount: Int) : PendingStampedOverwriteAction
     data class Rotate(val page: PageEntity, val clockwise: Boolean) : PendingStampedOverwriteAction
+    data class Crop(val page: PageEntity) : PendingStampedOverwriteAction
+    data class BookSplit(val page: PageEntity) : PendingStampedOverwriteAction
 }
 
 private fun PageEntity.isStampedPage(): Boolean = imagePath.contains("_stamped_")
@@ -207,6 +211,14 @@ fun DocumentDetailScreen(
     var adjustmentBaseBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var adjustmentPreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var pendingStampedAction by remember { mutableStateOf<PendingStampedOverwriteAction?>(null) }
+    var cropTargetPage by remember { mutableStateOf<PageEntity?>(null) }
+    var pendingCropQueueIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var bookSplitTargetPage by remember { mutableStateOf<PageEntity?>(null) }
+    var activePageIndex by rememberSaveable(initialPageIndex) {
+        mutableIntStateOf(initialPageIndex.coerceAtLeast(0))
+    }
+    var pendingPagerSync by remember { mutableStateOf(false) }
+    var didApplyInitialPage by rememberSaveable(initialPageIndex) { mutableStateOf(false) }
 
     val safCreateLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
@@ -243,6 +255,14 @@ fun DocumentDetailScreen(
                 }
                 is DocumentDetailEvent.OpenDocument -> {
                     onOpenDocument(event.documentId)
+                }
+                is DocumentDetailEvent.JumpToPage -> {
+                    viewerMode = ViewerMode.PDF
+                    pendingPagerSync = true
+                    activePageIndex = event.pageIndex.coerceAtLeast(0)
+                    if (event.cropPageIds.isNotEmpty()) {
+                        pendingCropQueueIds = event.cropPageIds
+                    }
                 }
                 is DocumentDetailEvent.ShareExportedFile -> {
                     ShareHelper.shareFile(
@@ -287,9 +307,16 @@ fun DocumentDetailScreen(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         val insertIdx = viewModel.pendingInsertIndex
+        val cropAfter = viewModel.pendingCropAfterInsert
         viewModel.pendingInsertIndex = null
+        viewModel.pendingCropAfterInsert = false
         if (!uris.isNullOrEmpty() && insertIdx != null) {
-            viewModel.insertImageUrisAt(context.contentResolver, uris, insertIdx)
+            viewModel.insertImageUrisAt(
+                contentResolver = context.contentResolver,
+                uris = uris,
+                insertIndex = insertIdx,
+                openCropAfterInsert = cropAfter
+            )
         }
     }
 
@@ -376,11 +403,6 @@ fun DocumentDetailScreen(
         pageCount = { pages.size.coerceAtLeast(1) }
     )
     val thumbListState = rememberLazyListState()
-    var activePageIndex by rememberSaveable(initialPageIndex) {
-        mutableIntStateOf(initialPageIndex.coerceAtLeast(0))
-    }
-    var pendingPagerSync by remember { mutableStateOf(false) }
-    var didApplyInitialPage by rememberSaveable(initialPageIndex) { mutableStateOf(false) }
 
     val safeCurrentIndex = if (pages.isNotEmpty()) {
         activePageIndex.coerceIn(0, pages.lastIndex)
@@ -388,6 +410,21 @@ fun DocumentDetailScreen(
         0
     }
     val currentPage = pages.getOrNull(safeCurrentIndex)
+
+    // Mở lần lượt trình cắt 4 góc cho các ảnh vừa chèn từ Thư viện khi người dùng bật tùy chọn cắt nhanh.
+    LaunchedEffect(pendingCropQueueIds, pages, cropTargetPage, state.busyMessage) {
+        if (cropTargetPage == null && state.busyMessage == null && pendingCropQueueIds.isNotEmpty()) {
+            val nextId = pendingCropQueueIds.first()
+            val match = pages.firstOrNull { it.id == nextId }
+            if (match != null) {
+                pendingPagerSync = true
+                activePageIndex = match.pageIndex
+                cropTargetPage = match
+            } else if (pages.isNotEmpty()) {
+                pendingCropQueueIds = pendingCropQueueIds.drop(1)
+            }
+        }
+    }
 
     // Đóng panel chỉnh ảnh thủ công và giải phóng bitmap xem trước khi đổi trang hoặc thoát chế độ chỉnh.
     LaunchedEffect(currentPage?.id, currentPage?.imagePath, showAdjustmentsPanel) {
@@ -630,6 +667,38 @@ fun DocumentDetailScreen(
                                 onClick = {
                                     menuExpanded = false
                                     showSplitDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Cắt 4 góc phối cảnh...") },
+                                leadingIcon = { Icon(Icons.Rounded.Crop, contentDescription = null) },
+                                enabled = currentPage != null,
+                                onClick = {
+                                    menuExpanded = false
+                                    currentPage?.let { target ->
+                                        viewerMode = ViewerMode.PDF
+                                        if (target.isStampedPage()) {
+                                            pendingStampedAction = PendingStampedOverwriteAction.Crop(target)
+                                        } else {
+                                            cropTargetPage = target
+                                        }
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Tách đôi trang sách...") },
+                                leadingIcon = { Icon(Icons.Rounded.AutoStories, contentDescription = null) },
+                                enabled = currentPage != null,
+                                onClick = {
+                                    menuExpanded = false
+                                    currentPage?.let { target ->
+                                        viewerMode = ViewerMode.PDF
+                                        if (target.isStampedPage()) {
+                                            pendingStampedAction = PendingStampedOverwriteAction.BookSplit(target)
+                                        } else {
+                                            bookSplitTargetPage = target
+                                        }
+                                    }
                                 }
                             )
                             DropdownMenuItem(
@@ -1430,6 +1499,27 @@ fun DocumentDetailScreen(
                                         ) {
                                             item {
                                                 TextButton(
+                                                    onClick = {
+                                                        if (page.isStampedPage()) {
+                                                            pendingStampedAction =
+                                                                PendingStampedOverwriteAction.Crop(page)
+                                                        } else {
+                                                            cropTargetPage = page
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Crop,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Cắt góc", maxLines = 1)
+                                                }
+                                            }
+                                            item {
+                                                TextButton(
                                                     onClick = { showAdjustmentsPanel = true },
                                                     contentPadding = PaddingValues(horizontal = 6.dp)
                                                 ) {
@@ -1578,6 +1668,27 @@ fun DocumentDetailScreen(
                                             }
                                             item {
                                                 TextButton(
+                                                    onClick = {
+                                                        if (page.isStampedPage()) {
+                                                            pendingStampedAction =
+                                                                PendingStampedOverwriteAction.BookSplit(page)
+                                                        } else {
+                                                            bookSplitTargetPage = page
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.AutoStories,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Tách sách", maxLines = 1)
+                                                }
+                                            }
+                                            item {
+                                                TextButton(
                                                     onClick = { showSplitDialog = true },
                                                     contentPadding = PaddingValues(horizontal = 6.dp)
                                                 ) {
@@ -1587,7 +1698,7 @@ fun DocumentDetailScreen(
                                                         modifier = Modifier.size(18.dp)
                                                     )
                                                     Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("Tách", maxLines = 1)
+                                                    Text("Tách PDF", maxLines = 1)
                                                 }
                                             }
                                             item {
@@ -1750,11 +1861,12 @@ fun DocumentDetailScreen(
         InsertPagesSheet(
             currentPageIndex = safeCurrentIndex,
             totalPages = pages.size,
-            onSelectSource = { insertIdx, source ->
+            onSelectSource = { insertIdx, source, cropAfterInsert ->
                 showInsertSheet = false
                 when (source) {
                     InsertPageSource.GALLERY_IMAGES -> {
                         viewModel.pendingInsertIndex = insertIdx
+                        viewModel.pendingCropAfterInsert = cropAfterInsert
                         insertGalleryImagesLauncher.launch(arrayOf("image/*"))
                     }
                     InsertPageSource.CAMERA_SCAN -> {
@@ -1768,6 +1880,57 @@ fun DocumentDetailScreen(
             },
             onDismiss = { showInsertSheet = false }
         )
+    }
+
+    cropTargetPage?.let { target ->
+        val srcFile = File(target.originalImagePath.ifEmpty { target.imagePath })
+        if (srcFile.exists() && srcFile.length() > 0L) {
+            val queueTotal = pendingCropQueueIds.size
+            PerspectiveCropDialog(
+                sourceFile = srcFile,
+                title = "Cắt 4 góc • Trang ${target.pageIndex + 1}",
+                subtitle = if (queueTotal > 1) {
+                    "Ảnh vừa chèn (còn $queueTotal trang cần căn góc)"
+                } else {
+                    "Kéo 4 góc hoặc cạnh • Giữ góc để phóng đại kính lúp 2.5×"
+                },
+                autoDetectOnOpen = true,
+                onConfirm = { quad, rotTurns ->
+                    cropTargetPage = null
+                    if (pendingCropQueueIds.firstOrNull() == target.id) {
+                        pendingCropQueueIds = pendingCropQueueIds.drop(1)
+                    }
+                    viewModel.cropPagePerspective(
+                        page = target,
+                        quad = quad,
+                        rotationQuarterTurns = rotTurns
+                    )
+                },
+                onDismiss = {
+                    cropTargetPage = null
+                    pendingCropQueueIds = emptyList()
+                }
+            )
+        } else {
+            cropTargetPage = null
+        }
+    }
+
+    bookSplitTargetPage?.let { target ->
+        val previewFile = File(target.imagePath.ifEmpty { target.originalImagePath })
+        if (previewFile.exists() && previewFile.length() > 0L) {
+            BookSplitDialog(
+                previewImageFile = previewFile,
+                spreadCount = 1,
+                onConfirm = { options ->
+                    bookSplitTargetPage = null
+                    viewModel.splitPageIntoTwo(page = target, options = options)
+                },
+                onDismiss = { bookSplitTargetPage = null }
+            )
+        } else {
+            bookSplitTargetPage = null
+        }
     }
 
     if (showSignatureSheet && currentPage != null) {
@@ -1887,6 +2050,14 @@ fun DocumentDetailScreen(
                 "Trang đã có chữ ký / con dấu" to
                     "Xoay trang ${action.page.pageIndex + 1} sẽ vẽ lại từ ảnh gốc và làm mất chữ ký / con dấu hiện tại. Bạn có chắc muốn tiếp tục?"
             }
+            is PendingStampedOverwriteAction.Crop -> {
+                "Trang đã có chữ ký / con dấu" to
+                    "Cắt 4 góc trang ${action.page.pageIndex + 1} sẽ nắn lại từ ảnh gốc và làm mất chữ ký / con dấu hiện tại. Bạn có chắc muốn tiếp tục?"
+            }
+            is PendingStampedOverwriteAction.BookSplit -> {
+                "Trang đã có chữ ký / con dấu" to
+                    "Tách đôi trang ${action.page.pageIndex + 1} sẽ tách từ ảnh gốc thành 2 trang đơn và làm mất chữ ký / con dấu hiện tại. Bạn có chắc muốn tiếp tục?"
+            }
         }
         AlertDialog(
             onDismissRequest = { pendingStampedAction = null },
@@ -1904,6 +2075,10 @@ fun DocumentDetailScreen(
                                 viewModel.applyFilterToAll(confirmed.filter)
                             is PendingStampedOverwriteAction.Rotate ->
                                 viewModel.rotatePage(confirmed.page, confirmed.clockwise)
+                            is PendingStampedOverwriteAction.Crop ->
+                                cropTargetPage = confirmed.page
+                            is PendingStampedOverwriteAction.BookSplit ->
+                                bookSplitTargetPage = confirmed.page
                         }
                     }
                 ) {

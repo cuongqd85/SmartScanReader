@@ -1,9 +1,15 @@
 package com.smartscan.reader.data.repository
 
+import com.smartscan.reader.domain.scanner.BookSplitHelper
+import com.smartscan.reader.domain.scanner.BookSplitOptions
+import com.smartscan.reader.domain.scanner.IdCardComposeOptions
+import com.smartscan.reader.domain.scanner.IdCardComposer
 import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageSize
+import com.smartscan.reader.domain.scanner.NormalizedQuad
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PerspectiveCropEngine
 import com.smartscan.reader.domain.scanner.StampBitmapRenderer
 import com.smartscan.reader.domain.scanner.StampPlacement
 import java.io.File
@@ -60,6 +66,28 @@ interface PageImageProcessor {
         outputFile: File,
         placement: StampPlacement
     ): ImageSize = error("Chưa hỗ trợ đóng dấu/ký tên trên processor này.")
+
+    fun warpPerspectiveFile(
+        sourceFile: File,
+        quad: NormalizedQuad,
+        outputFile: File,
+        maxDimension: Int = ImageFilterProcessor.DEFAULT_MAX_DIMENSION,
+        rotationQuarterTurns: Int = 0
+    ): ImageSize = error("Chưa hỗ trợ cắt 4 góc phối cảnh trên processor này.")
+
+    fun splitBookSpread(
+        sourceFile: File,
+        firstOutFile: File,
+        secondOutFile: File,
+        options: BookSplitOptions = BookSplitOptions()
+    ): Pair<ImageSize, ImageSize> = error("Chưa hỗ trợ tách đôi trang sách trên processor này.")
+
+    fun composeIdCard(
+        frontFile: File,
+        backFile: File,
+        outputFile: File,
+        options: IdCardComposeOptions = IdCardComposeOptions()
+    ): ImageSize = error("Chưa hỗ trợ ghép CCCD 2 mặt trên processor này.")
 }
 
 object DefaultPageImageProcessor : PageImageProcessor {
@@ -133,6 +161,50 @@ object DefaultPageImageProcessor : PageImageProcessor {
             stampFile = stampFile,
             outputFile = outputFile,
             placement = placement
+        )
+    }
+
+    override fun warpPerspectiveFile(
+        sourceFile: File,
+        quad: NormalizedQuad,
+        outputFile: File,
+        maxDimension: Int,
+        rotationQuarterTurns: Int
+    ): ImageSize {
+        return PerspectiveCropEngine.warpPerspectiveBitmap(
+            sourceFile = sourceFile,
+            quad = quad,
+            outputFile = outputFile,
+            maxDimension = maxDimension,
+            rotationQuarterTurns = rotationQuarterTurns
+        )
+    }
+
+    override fun splitBookSpread(
+        sourceFile: File,
+        firstOutFile: File,
+        secondOutFile: File,
+        options: BookSplitOptions
+    ): Pair<ImageSize, ImageSize> {
+        return BookSplitHelper.splitImageFile(
+            sourceFile = sourceFile,
+            firstOutFile = firstOutFile,
+            secondOutFile = secondOutFile,
+            options = options
+        )
+    }
+
+    override fun composeIdCard(
+        frontFile: File,
+        backFile: File,
+        outputFile: File,
+        options: IdCardComposeOptions
+    ): ImageSize {
+        return IdCardComposer.composeToFile(
+            frontFile = frontFile,
+            backFile = backFile,
+            outputFile = outputFile,
+            options = options
         )
     }
 }

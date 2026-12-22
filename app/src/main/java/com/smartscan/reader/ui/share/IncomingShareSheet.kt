@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.PictureAsPdf
@@ -64,9 +65,11 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.domain.scanner.ImageQualityLevel
+import com.smartscan.reader.domain.scanner.NormalizedQuad
 import com.smartscan.reader.domain.share.IncomingSharePayload
 import com.smartscan.reader.domain.share.SharedImageItem
 import com.smartscan.reader.ui.common.FormatUtils
+import com.smartscan.reader.ui.viewer.PerspectiveCropDialog
 
 private enum class ShareTargetMode(val label: String) {
     NEW_DOCUMENT("Tạo tài liệu mới"),
@@ -81,6 +84,7 @@ fun IncomingShareSheet(
     defaultAutoEnhance: Boolean,
     isBusy: Boolean,
     onRotateItem: (SharedImageItem) -> Unit,
+    onCropItem: (SharedImageItem, NormalizedQuad, Int) -> Unit = { _, _, _ -> },
     onMoveItem: (fromIndex: Int, toIndex: Int) -> Unit,
     onRemoveItem: (String) -> Unit,
     onRemovePdfItem: (String) -> Unit = {},
@@ -93,6 +97,7 @@ fun IncomingShareSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
+    var cropTargetItem by remember { mutableStateOf<SharedImageItem?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = { if (!isBusy) onDismiss() },
@@ -437,6 +442,7 @@ fun IncomingShareSheet(
                                 canRemove = (payload.pdfs.size + payload.images.size) > 1,
                                 isBusy = isBusy,
                                 onMoveItem = onMoveItem,
+                                onCropItemClick = { cropTargetItem = it },
                                 onRotateItem = onRotateItem,
                                 onRemoveItem = onRemoveItem
                             )
@@ -565,6 +571,7 @@ fun IncomingShareSheet(
                                 canRemove = payload.items.size > 1,
                                 isBusy = isBusy,
                                 onMoveItem = onMoveItem,
+                                onCropItemClick = { cropTargetItem = it },
                                 onRotateItem = onRotateItem,
                                 onRemoveItem = onRemoveItem
                             )
@@ -722,6 +729,24 @@ fun IncomingShareSheet(
             }
         }
     }
+
+    cropTargetItem?.let { item ->
+        if (item.file.exists() && item.file.length() > 0L) {
+            PerspectiveCropDialog(
+                sourceFile = item.file,
+                title = "Cắt 4 góc • ${item.displayName}",
+                subtitle = "Nắn thẳng ảnh trước khi gộp thành PDF",
+                autoDetectOnOpen = true,
+                onConfirm = { quad, rotTurns ->
+                    cropTargetItem = null
+                    onCropItem(item, quad, rotTurns)
+                },
+                onDismiss = { cropTargetItem = null }
+            )
+        } else {
+            cropTargetItem = null
+        }
+    }
 }
 
 @Composable
@@ -732,13 +757,14 @@ private fun SharedImageRow(
     canRemove: Boolean,
     isBusy: Boolean,
     onMoveItem: (fromIndex: Int, toIndex: Int) -> Unit,
+    onCropItemClick: (SharedImageItem) -> Unit,
     onRotateItem: (SharedImageItem) -> Unit,
     onRemoveItem: (String) -> Unit
 ) {
     val context = LocalContext.current
     val q = item.quality
     val isWarn = q?.needsAttention == true
-    val cacheKey = "${item.id}_r${item.rotationDegrees}_${item.file.lastModified()}"
+    val cacheKey = "${item.id}_r${item.rotationDegrees}_v${item.editVersion}_${item.file.lastModified()}"
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -828,6 +854,18 @@ private fun SharedImageRow(
                 modifier = Modifier.size(30.dp)
             ) {
                 Icon(Icons.Rounded.ArrowDownward, contentDescription = "Xuống", modifier = Modifier.size(16.dp))
+            }
+            IconButton(
+                onClick = { onCropItemClick(item) },
+                enabled = !isBusy,
+                modifier = Modifier.size(30.dp)
+            ) {
+                Icon(
+                    Icons.Rounded.Crop,
+                    contentDescription = "Cắt góc",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
             }
             IconButton(
                 onClick = { onRotateItem(item) },

@@ -6,15 +6,19 @@ import com.smartscan.reader.data.local.entity.OcrSource
 import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SourceType
+import com.smartscan.reader.domain.scanner.BookSplitOptions
 import com.smartscan.reader.domain.scanner.DefaultPageQualityAnalyzer
+import com.smartscan.reader.domain.scanner.IdCardComposeOptions
 import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageQualityResult
+import com.smartscan.reader.domain.scanner.NormalizedQuad
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfExportOptions
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
+import com.smartscan.reader.domain.scanner.PerspectiveCropEngine
 import com.smartscan.reader.domain.scanner.StampPlacement
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -994,6 +998,362 @@ class DocumentRepository(
                     adjustedFile.delete()
                 }
                 throw e
+            }
+        }
+    }
+
+    /**
+     * Cắt 4 góc phối cảnh (`Matrix.setPolyToPoly`) cho 1 trang trong tài liệu:
+     * cập nhật an toàn cả ảnh gốc đã cắt & ảnh hiển thị theo bộ lọc hiện tại, reset OCR cũ và tái tạo PDF.
+     */
+    suspend fun cropPagePerspective(
+        documentId: String,
+        pageId: String,
+        quad: NormalizedQuad,
+        rotationQuarterTurns: Int = 0,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
+    ): Result<PageEntity> = withContext(ioDispatcher) {
+        runCatching {
+            val orderedQuad = PerspectiveCropEngine.orderCornersClockwise(quad.points)
+            require(PerspectiveCropEngine.isConvex(orderedQuad)) {
+                "Khung 4 góc không hợp lệ (bị lõm hoặc tự cắt)."
+            }
+            val document = documentDao.getDocumentById(documentId)
+                ?: error("Không tìm thấy tài liệu")
+            val allPages = documentDao.getPagesByDocument(documentId).sortedBy { it.pageIndex }
+            val targetIndex = allPages.indexOfFirst { it.id == pageId }
+            require(targetIndex >= 0) { "Không tìm thấy trang cần cắt góc." }
+            val existingPage = allPages[targetIndex]
+
+            val sourceOriginalPath = existingPage.originalImagePath.ifEmpty { existingPage.imagePath }
+            val sourceOriginalFile = File(sourceOriginalPath)
+            require(sourceOriginalFile.exists() && sourceOriginalFile.length() > 0L) {
+                "Không tìm thấy ảnh gốc của trang ${existingPage.pageIndex + 1}."
+            }
+
+            val docDir = documentDirectory(documentId)
+            val pagesDir = File(docDir, "pages").apply { mkdirs() }
+            val originalsDir = File(pagesDir, "originals").apply { mkdirs() }
+            val stamp = clock()
+            val newOriginalFile = File(originalsDir, "${pageId}_crop_$stamp.jpg")
+            val currentFilter = PageFilter.fromName(existingPage.filterType)
+            val filterMaxDim = filterMaxDimensionFor(qualityPreset)
+            val displayExt = displayExtensionForFilter(currentFilter)
+            val candidateDisplayFile = File(
+                pagesDir,
+                "${pageId}_crop_${currentFilter.name.lowercase()}_$stamp.$displayExt"
+            )
+            var finalDisplayFile = newOriginalFile
+
+            try {
+                val warpedSize = imageProcessor.warpPerspectiveFile(
+                    sourceFile = sourceOriginalFile,
+                    quad = orderedQuad,
+                    outputFile = newOriginalFile,
+                    maxDimension = filterMaxDim.coerceAtLeast(ImageFilterProcessor.DEFAULT_MAX_DIMENSION),
+                    rotationQuarterTurns = rotationQuarterTurns
+                )
+                val quality = qualityAnalyzer.analyzeFile(newOriginalFile)
+                val qualityScore = quality?.score ?: ImageQualityResult.UNANALYZED_SCORE
+                val qualityIssues = quality?.serializedIssues.orEmpty()
+
+                val finalSize = if (currentFilter == PageFilter.ORIGINAL) {
+                    finalDisplayFile = newOriginalFile
+                    warpedSize
+                } else {
+                    finalDisplayFile = candidateDisplayFile
+                    imageProcessor.renderFilteredPage(
+                        originalFile = newOriginalFile,
+                        outputFile = candidateDisplayFile,
+                        filter = currentFilter,
+                        maxDimension = filterMaxDim
+                    )
+                }
+
+                val updatedPage = existingPage.copy(
+                    imagePath = finalDisplayFile.absolutePath,
+                    originalImagePath = newOriginalFile.absolutePath,
+                    filterType = currentFilter.name,
+                    rotationDegrees = 0,
+                    imageWidth = finalSize.width,
+                    imageHeight = finalSize.height,
+                    qualityScore = qualityScore,
+                    qualityIssues = qualityIssues,
+                    ocrStatus = OcrStatus.NONE,
+                    ocrSource = OcrSource.NONE
+                )
+
+                val rebuiltPages = allPages.toMutableList().apply { set(targetIndex, updatedPage) }
+                val pdfFile = File(
+                    document.pdfPath.ifEmpty { File(docDir, "document.pdf").absolutePath }
+                )
+                pdfBuilder.buildPdf(
+                    imageFiles = rebuiltPages.map { File(it.imagePath) },
+                    outputFile = pdfFile,
+                    qualityPreset = qualityPreset
+                ).getOrThrow()
+
+                documentDao.replacePageImageAndQuality(
+                    pageId = pageId,
+                    imagePath = updatedPage.imagePath,
+                    originalImagePath = updatedPage.originalImagePath,
+                    filterType = updatedPage.filterType,
+                    rotationDegrees = 0,
+                    width = updatedPage.imageWidth,
+                    height = updatedPage.imageHeight,
+                    qualityScore = updatedPage.qualityScore,
+                    qualityIssues = updatedPage.qualityIssues,
+                    ocrStatus = OcrStatus.NONE,
+                    ocrSource = OcrSource.NONE
+                )
+                documentDao.updateDocumentMeta(
+                    documentId = documentId,
+                    pdfPath = pdfFile.absolutePath,
+                    coverImagePath = rebuiltPages.first().imagePath,
+                    pageCount = rebuiltPages.size,
+                    updatedAt = stamp
+                )
+
+                val oldDisplayFile = File(existingPage.imagePath)
+                if (oldDisplayFile.absolutePath != finalDisplayFile.absolutePath &&
+                    oldDisplayFile.absolutePath != newOriginalFile.absolutePath
+                ) {
+                    oldDisplayFile.delete()
+                }
+                if (existingPage.originalImagePath.isNotBlank()) {
+                    val oldOrigFile = File(existingPage.originalImagePath)
+                    if (oldOrigFile.absolutePath != newOriginalFile.absolutePath &&
+                        oldOrigFile.absolutePath != finalDisplayFile.absolutePath
+                    ) {
+                        oldOrigFile.delete()
+                    }
+                }
+                updatedPage
+            } catch (e: Throwable) {
+                if (candidateDisplayFile.absolutePath != newOriginalFile.absolutePath) {
+                    candidateDisplayFile.delete()
+                }
+                newOriginalFile.delete()
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Tách 1 trang sách đôi đang xem thành 2 trang đơn liên tiếp ngay tại vị trí [pageIndex],
+     * cập nhật lại toàn bộ chỉ số trang & tái tạo PDF.
+     */
+    suspend fun splitPageIntoTwo(
+        documentId: String,
+        pageId: String,
+        options: BookSplitOptions = BookSplitOptions(),
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
+    ): Result<List<PageEntity>> = withContext(ioDispatcher) {
+        runCatching {
+            val document = documentDao.getDocumentById(documentId)
+                ?: error("Không tìm thấy tài liệu")
+            val allPages = documentDao.getPagesByDocument(documentId).sortedBy { it.pageIndex }
+            val targetIndex = allPages.indexOfFirst { it.id == pageId }
+            require(targetIndex >= 0) { "Không tìm thấy trang cần tách đôi." }
+            val existingPage = allPages[targetIndex]
+
+            val sourceOriginalPath = existingPage.originalImagePath.ifEmpty { existingPage.imagePath }
+            val sourceOriginalFile = File(sourceOriginalPath)
+            require(sourceOriginalFile.exists() && sourceOriginalFile.length() > 0L) {
+                "Không tìm thấy ảnh gốc của trang ${existingPage.pageIndex + 1}."
+            }
+
+            val docDir = documentDirectory(documentId)
+            val pagesDir = File(docDir, "pages").apply { mkdirs() }
+            val originalsDir = File(pagesDir, "originals").apply { mkdirs() }
+            val stamp = clock()
+            val currentFilter = PageFilter.fromName(existingPage.filterType)
+            val filterMaxDim = filterMaxDimensionFor(qualityPreset)
+            val displayExt = displayExtensionForFilter(currentFilter)
+
+            val firstPageId = idGenerator()
+            val secondPageId = idGenerator()
+            val firstOriginalFile = File(originalsDir, "$firstPageId.jpg")
+            val secondOriginalFile = File(originalsDir, "$secondPageId.jpg")
+            val createdFiles = mutableListOf<File>(firstOriginalFile, secondOriginalFile)
+
+            try {
+                val (firstRawSize, secondRawSize) = imageProcessor.splitBookSpread(
+                    sourceFile = sourceOriginalFile,
+                    firstOutFile = firstOriginalFile,
+                    secondOutFile = secondOriginalFile,
+                    options = options.clamped()
+                )
+
+                fun buildSplitPageEntity(
+                    newPageId: String,
+                    newIndex: Int,
+                    origFile: File,
+                    rawSize: com.smartscan.reader.domain.scanner.ImageSize
+                ): PageEntity {
+                    val quality = qualityAnalyzer.analyzeFile(origFile)
+                    val displayFile: File
+                    val finalSize = if (currentFilter == PageFilter.ORIGINAL) {
+                        displayFile = origFile
+                        rawSize
+                    } else {
+                        val out = File(pagesDir, "${newPageId}_${currentFilter.name.lowercase()}_$stamp.$displayExt")
+                        createdFiles.add(out)
+                        displayFile = out
+                        imageProcessor.renderFilteredPage(origFile, out, currentFilter, filterMaxDim)
+                    }
+                    return PageEntity(
+                        id = newPageId,
+                        documentId = documentId,
+                        pageIndex = newIndex,
+                        imagePath = displayFile.absolutePath,
+                        originalImagePath = origFile.absolutePath,
+                        filterType = currentFilter.name,
+                        rotationDegrees = 0,
+                        imageWidth = finalSize.width,
+                        imageHeight = finalSize.height,
+                        ocrStatus = OcrStatus.NONE,
+                        ocrSource = OcrSource.NONE,
+                        qualityScore = quality?.score ?: ImageQualityResult.UNANALYZED_SCORE,
+                        qualityIssues = quality?.serializedIssues.orEmpty()
+                    )
+                }
+
+                val firstPage = buildSplitPageEntity(firstPageId, targetIndex, firstOriginalFile, firstRawSize)
+                val secondPage = buildSplitPageEntity(secondPageId, targetIndex + 1, secondOriginalFile, secondRawSize)
+
+                val combinedPages = buildList {
+                    addAll(allPages.take(targetIndex))
+                    add(firstPage)
+                    add(secondPage)
+                    addAll(allPages.drop(targetIndex + 1))
+                }
+                val pdfFile = File(
+                    document.pdfPath.ifEmpty { File(docDir, "document.pdf").absolutePath }
+                )
+                // Tái tạo PDF trước khi ghi Room để nếu lỗi đĩa thì không hỏng dữ liệu cũ.
+                pdfBuilder.buildPdf(
+                    imageFiles = combinedPages.map { File(it.imagePath) },
+                    outputFile = pdfFile,
+                    qualityPreset = qualityPreset
+                ).getOrThrow()
+
+                val updatedPages = documentDao.replacePageWithTwoPagesAndReindex(
+                    documentId = documentId,
+                    oldPageId = existingPage.id,
+                    oldPageIndex = existingPage.pageIndex,
+                    firstNewPage = firstPage,
+                    secondNewPage = secondPage,
+                    pdfPath = pdfFile.absolutePath,
+                    updatedAt = stamp
+                )
+
+                val keepPaths = setOf(
+                    firstPage.imagePath,
+                    firstPage.originalImagePath,
+                    secondPage.imagePath,
+                    secondPage.originalImagePath
+                )
+                if (existingPage.imagePath !in keepPaths) {
+                    File(existingPage.imagePath).delete()
+                }
+                if (existingPage.originalImagePath.isNotBlank() && existingPage.originalImagePath !in keepPaths) {
+                    File(existingPage.originalImagePath).delete()
+                }
+                updatedPages
+            } catch (e: Throwable) {
+                createdFiles.forEach { if (it.exists()) it.delete() }
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Lưu tài liệu mới từ danh sách ảnh trang sách đôi (mỗi ảnh đôi tự tách thành 2 trang đơn liên tiếp).
+     */
+    suspend fun saveBookSpreadDocument(
+        title: String,
+        spreadFiles: List<File>,
+        options: BookSplitOptions = BookSplitOptions(),
+        folderName: String = "",
+        initialFilter: PageFilter = PageFilter.ORIGINAL,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<DocumentEntity> = withContext(ioDispatcher) {
+        runCatching {
+            require(spreadFiles.isNotEmpty()) { "Cần ít nhất 1 ảnh trang sách đôi để tách." }
+            val tempDir = File(documentsRootDir, ".tmp_book_split_${clock()}_${idGenerator().take(6)}")
+                .apply { mkdirs() }
+            try {
+                val splitSingleFiles = mutableListOf<File>()
+                val totalSpreads = spreadFiles.size
+                spreadFiles.forEachIndexed { idx, spread ->
+                    onProgress(idx + 1, totalSpreads)
+                    val firstHalf = File(tempDir, "spread_${idx}_1.jpg")
+                    val secondHalf = File(tempDir, "spread_${idx}_2.jpg")
+                    imageProcessor.splitBookSpread(
+                        sourceFile = spread,
+                        firstOutFile = firstHalf,
+                        secondOutFile = secondHalf,
+                        options = options.clamped()
+                    )
+                    splitSingleFiles.add(firstHalf)
+                    splitSingleFiles.add(secondHalf)
+                }
+
+                saveScannedDocument(
+                    title = title,
+                    pageStreamProviders = splitSingleFiles.map { f -> { f.inputStream() } },
+                    pdfStreamProvider = null,
+                    folderName = folderName,
+                    initialFilter = initialFilter,
+                    // Mỗi nửa trang đã được auto-deskew theo options.autoDeskewEachHalf.
+                    autoDeskew = false,
+                    qualityPreset = qualityPreset,
+                    onProgress = onProgress
+                ).getOrThrow()
+            } finally {
+                tempDir.deleteRecursively()
+            }
+        }
+    }
+
+    /**
+     * Ghép Mặt trước & Mặt sau CCCD / Thẻ nhựa lên 1 trang A4 dọc chuẩn CR-80 và lưu thành tài liệu PDF 1 trang.
+     */
+    suspend fun saveIdCardDocument(
+        title: String,
+        frontFile: File,
+        backFile: File,
+        options: IdCardComposeOptions = IdCardComposeOptions(),
+        folderName: String = "",
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.HIGH
+    ): Result<DocumentEntity> = withContext(ioDispatcher) {
+        runCatching {
+            require(frontFile.exists() && frontFile.length() > 0L) { "Thiếu ảnh Mặt trước." }
+            require(backFile.exists() && backFile.length() > 0L) { "Thiếu ảnh Mặt sau." }
+            val tempDir = File(documentsRootDir, ".tmp_id_card_${clock()}_${idGenerator().take(6)}")
+                .apply { mkdirs() }
+            try {
+                val composedFile = File(tempDir, "id_card_a4.jpg")
+                imageProcessor.composeIdCard(
+                    frontFile = frontFile,
+                    backFile = backFile,
+                    outputFile = composedFile,
+                    options = options
+                )
+                saveScannedDocument(
+                    title = title,
+                    pageStreamProviders = listOf { composedFile.inputStream() },
+                    pdfStreamProvider = null,
+                    folderName = folderName,
+                    // Bộ lọc + Watermark đã được vẽ hoàn chỉnh trên trang A4 ghép.
+                    initialFilter = PageFilter.ORIGINAL,
+                    autoDeskew = false,
+                    qualityPreset = qualityPreset
+                ).getOrThrow()
+            } finally {
+                tempDir.deleteRecursively()
             }
         }
     }

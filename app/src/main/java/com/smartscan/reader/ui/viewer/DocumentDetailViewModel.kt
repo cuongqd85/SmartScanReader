@@ -32,7 +32,9 @@ import com.smartscan.reader.domain.export.PlainTextExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.ocr.DocumentLanguage
 import com.smartscan.reader.domain.ocr.DocumentLanguageDetector
+import com.smartscan.reader.domain.scanner.BookSplitOptions
 import com.smartscan.reader.domain.scanner.ImageAdjustments
+import com.smartscan.reader.domain.scanner.NormalizedQuad
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfExportOptions
 import com.smartscan.reader.domain.scanner.PdfImportHelper
@@ -131,6 +133,10 @@ data class DocumentDetailUiState(
 sealed interface DocumentDetailEvent {
     data class ShowMessage(val message: String) : DocumentDetailEvent
     data class OpenDocument(val documentId: String) : DocumentDetailEvent
+    data class JumpToPage(
+        val pageIndex: Int,
+        val cropPageIds: List<String> = emptyList()
+    ) : DocumentDetailEvent
     data class ShareExportedFile(
         val filePath: String,
         val mimeType: String,
@@ -184,6 +190,7 @@ class DocumentDetailViewModel(
 
     var pagePendingReplace: PageEntity? = null
     var pendingInsertIndex: Int? = null
+    var pendingCropAfterInsert: Boolean = false
     var pendingSafCreate: PreparedPdfExport? = null
 
     private val _events = Channel<DocumentDetailEvent>(Channel.BUFFERED)
@@ -1635,6 +1642,95 @@ class DocumentDetailViewModel(
         }
     }
 
+    fun cropPagePerspective(
+        page: PageEntity,
+        quad: NormalizedQuad,
+        rotationQuarterTurns: Int = 0
+    ) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang cắt 4 góc phối cảnh trang ${page.pageIndex + 1}..."
+            val settings = settingsDataStore.getSettings()
+            repository.cropPagePerspective(
+                documentId = documentId,
+                pageId = page.id,
+                quad = quad,
+                rotationQuarterTurns = rotationQuarterTurns,
+                qualityPreset = settings.pdfQualityPreset
+            ).onSuccess {
+                // Xóa OCR cũ để tránh tọa độ bounding box & Overlay bị lệch sau khi nắn phối cảnh.
+                val hadOcr = page.ocrStatus == OcrStatus.DONE ||
+                    ocrRepository.getPageParagraphs(page.id).isNotEmpty()
+                if (hadOcr) {
+                    ocrRepository.clearPageOcr(page.id)
+                }
+                if (selectedPageIndex.value == page.pageIndex) {
+                    overlayParagraphId.value = null
+                    overlayEnabled.value = false
+                    readAlongManuallyStopped = true
+                    readAlongState.update { it.copy(activeParagraphId = null, lastSentenceId = null) }
+                    dismissSentenceSheet()
+                    ttsManager.stop()
+                }
+                val ocrNote = if (hadOcr) " (đã xóa OCR cũ để tránh lệch vùng chữ)" else ""
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã cắt 4 góc trang ${page.pageIndex + 1} và cập nhật PDF$ocrNote"
+                    )
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Không thể cắt 4 góc trang: ${err.message ?: "Không rõ"}"
+                    )
+                )
+            }
+            busyMessage.value = null
+        }
+    }
+
+    fun splitPageIntoTwo(
+        page: PageEntity,
+        options: BookSplitOptions
+    ) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang tách đôi trang ${page.pageIndex + 1}..."
+            val settings = settingsDataStore.getSettings()
+            repository.splitPageIntoTwo(
+                documentId = documentId,
+                pageId = page.id,
+                options = options,
+                qualityPreset = settings.pdfQualityPreset
+            ).onSuccess { allPages ->
+                if (selectedPageIndex.value == page.pageIndex) {
+                    overlayParagraphId.value = null
+                    overlayEnabled.value = false
+                    readAlongManuallyStopped = true
+                    readAlongState.update { it.copy(activeParagraphId = null, lastSentenceId = null) }
+                    dismissSentenceSheet()
+                    ttsManager.stop()
+                }
+                if (settings.autoOcrAfterImport) {
+                    ocrRepository.enqueueBackgroundOcr(documentId, OcrMode.MLKIT_OFFLINE, skipAlreadyDone = true)
+                }
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã tách trang ${page.pageIndex + 1} thành 2 trang đơn (tổng ${allPages.size} trang)"
+                    )
+                )
+                _events.send(DocumentDetailEvent.JumpToPage(pageIndex = page.pageIndex))
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Không thể tách đôi trang sách: ${err.message ?: "Không rõ"}"
+                    )
+                )
+            }
+            busyMessage.value = null
+        }
+    }
+
     fun deletePage(page: PageEntity) {
         if (busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
@@ -1712,11 +1808,13 @@ class DocumentDetailViewModel(
     fun insertImageUrisAt(
         contentResolver: ContentResolver,
         uris: List<Uri>,
-        insertIndex: Int
+        insertIndex: Int,
+        openCropAfterInsert: Boolean = false
     ) {
         if (uris.isEmpty() || busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang chèn ${uris.size} ảnh..."
+            val existingIds = uiState.value.pages.map { it.id }.toSet()
             val settings = settingsDataStore.getSettings()
             val targetFilter = if (settings.autoEnhanceTextOnImport) {
                 PageFilter.SHARP_TEXT
@@ -1738,12 +1836,21 @@ class DocumentDetailViewModel(
             )
             busyMessage.value = null
             result.onSuccess { allPages ->
-                if (settings.autoOcrAfterImport) {
+                val insertedPages = allPages.filter { it.id !in existingIds }
+                val targetIndex = insertedPages.firstOrNull()?.pageIndex
+                    ?: insertIndex.coerceIn(0, (allPages.size - 1).coerceAtLeast(0))
+                if (settings.autoOcrAfterImport && !openCropAfterInsert) {
                     ocrRepository.enqueueBackgroundOcr(documentId, OcrMode.MLKIT_OFFLINE, skipAlreadyDone = true)
                 }
                 _events.send(
                     DocumentDetailEvent.ShowMessage(
-                        "Đã chèn ${uris.size} trang vào vị trí ${insertIndex + 1} (tổng ${allPages.size} trang)"
+                        "Đã chèn ${uris.size} trang vào vị trí ${targetIndex + 1} (tổng ${allPages.size} trang)"
+                    )
+                )
+                _events.send(
+                    DocumentDetailEvent.JumpToPage(
+                        pageIndex = targetIndex,
+                        cropPageIds = if (openCropAfterInsert) insertedPages.map { it.id } else emptyList()
                     )
                 )
             }.onFailure { err ->

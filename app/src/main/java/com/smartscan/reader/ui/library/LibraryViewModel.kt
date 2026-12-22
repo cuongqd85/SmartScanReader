@@ -17,6 +17,8 @@ import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.cloud.CloudUploadManager
 import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
+import com.smartscan.reader.domain.scanner.BookSplitOptions
+import com.smartscan.reader.domain.scanner.IdCardComposeOptions
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
@@ -394,6 +396,163 @@ class LibraryViewModel(
             }.onFailure { err ->
                 busyMessage.value = null
                 _events.send(LibraryEvent.ShowMessage("Lỗi khi lưu bản quét: ${err.message ?: "Không rõ"}"))
+            }
+        }
+    }
+
+    fun saveComposedIdCard(
+        title: String,
+        frontFile: File,
+        backFile: File,
+        options: IdCardComposeOptions,
+        draftDirToClean: File? = null
+    ) {
+        if (busyMessage.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang ghép 2 mặt CCCD chuẩn CR-80 lên khổ A4..."
+            try {
+                val settings = settingsDataStore?.getSettings()
+                val targetFolder = selectedFolder.value
+                    ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
+                    .orEmpty()
+                val result = repository.saveIdCardDocument(
+                    title = title,
+                    frontFile = frontFile,
+                    backFile = backFile,
+                    options = options,
+                    folderName = targetFolder,
+                    qualityPreset = PdfQualityPreset.HIGH
+                )
+                busyMessage.value = null
+                result.onSuccess { doc ->
+                    val autoOcrEnabled = settings?.autoOcrAfterImport ?: true
+                    val startedAutoOcr = if (autoOcrEnabled) {
+                        ocrRepository?.enqueueBackgroundOcr(doc.id, OcrMode.MLKIT_OFFLINE) == true
+                    } else {
+                        false
+                    }
+                    val promptSave = settings?.promptSaveDestinationAfterScan ?: true
+                    if (promptSave && postScanSaveCoordinator != null) {
+                        postScanDraft.value = PostScanSaveDraft(
+                            document = doc,
+                            initialQualityPreset = PdfQualityPreset.HIGH
+                        )
+                    } else {
+                        val suffix = if (startedAutoOcr) " • Đang OCR nền..." else ""
+                        _events.send(
+                            LibraryEvent.ShowMessage("Đã lưu \"${doc.title}\" (A4 2 mặt chuẩn CR-80)$suffix")
+                        )
+                        _events.send(LibraryEvent.OpenDocument(doc.id))
+                    }
+                }.onFailure { err ->
+                    _events.send(
+                        LibraryEvent.ShowMessage("Không thể ghép CCCD 2 mặt: ${err.message ?: "Không rõ"}")
+                    )
+                }
+            } finally {
+                busyMessage.value = null
+                if (draftDirToClean != null) {
+                    withContext(Dispatchers.IO) { runCatching { draftDirToClean.deleteRecursively() } }
+                }
+            }
+        }
+    }
+
+    fun saveBookSpreadFiles(
+        spreadFiles: List<File>,
+        options: BookSplitOptions,
+        draftDirToClean: File? = null
+    ) {
+        if (spreadFiles.isEmpty() || busyMessage.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang tách ${spreadFiles.size} tờ sách đôi thành ${spreadFiles.size * 2} trang đơn..."
+            try {
+                val settings = settingsDataStore?.getSettings()
+                val targetFilter = when {
+                    settings?.autoEnhanceTextOnImport == true -> PageFilter.SHARP_TEXT
+                    else -> settings?.defaultPageFilter ?: PageFilter.ORIGINAL
+                }
+                val targetFolder = selectedFolder.value
+                    ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
+                    .orEmpty()
+                val qualityPreset = settings?.pdfQualityPreset ?: PdfQualityPreset.STANDARD
+                val result = repository.saveBookSpreadDocument(
+                    title = FormatUtils.formatDateTimeTitle("Sach"),
+                    spreadFiles = spreadFiles,
+                    options = options,
+                    folderName = targetFolder,
+                    initialFilter = targetFilter,
+                    qualityPreset = qualityPreset,
+                    onProgress = { cur, tot ->
+                        busyMessage.value = "Đang xử lý tách trang $cur/$tot..."
+                    }
+                )
+                result.onSuccess { doc ->
+                    var finalDoc = doc
+                    var usedSmartTitle = false
+                    var suggestedTitles: List<String> = emptyList()
+                    var suggestedFolder = ""
+                    if ((settings?.autoNameAfterScan ?: true) && doc.coverImagePath.isNotBlank()) {
+                        busyMessage.value = "Đang đọc tiêu đề trang 1..."
+                        val coverFile = File(doc.coverImagePath)
+                        val namingOptions = TitleNamingOptions(
+                            stripAccents = settings?.namingStripAccents ?: true,
+                            preferDocumentDate = settings?.namingPreferDocumentDate ?: true
+                        )
+                        val smartResult = smartTitleGenerator.generateTitleFromImage(
+                            firstPageFile = coverFile,
+                            timestampMillis = doc.createdAt,
+                            options = namingOptions
+                        )
+                        if (smartResult.usedDetectedHeading && smartResult.title != doc.title) {
+                            if (repository.renameDocument(doc.id, smartResult.title).isSuccess) {
+                                finalDoc = finalDoc.copy(title = smartResult.title)
+                                usedSmartTitle = true
+                            }
+                        }
+                        if (smartResult.usedDetectedHeading) {
+                            suggestedTitles = listOfNotNull(
+                                smartResult.title.takeIf { it != finalDoc.title },
+                                smartResult.summary.takeIf { it.isNotBlank() && it != finalDoc.title }
+                            )
+                        }
+                    }
+                    busyMessage.value = null
+                    val autoOcrEnabled = settings?.autoOcrAfterImport ?: true
+                    val startedAutoOcr = if (autoOcrEnabled) {
+                        ocrRepository?.enqueueBackgroundOcr(finalDoc.id, OcrMode.MLKIT_OFFLINE) == true
+                    } else {
+                        false
+                    }
+                    val promptSave = settings?.promptSaveDestinationAfterScan ?: true
+                    if (promptSave && postScanSaveCoordinator != null) {
+                        postScanDraft.value = PostScanSaveDraft(
+                            document = finalDoc,
+                            suggestedTitles = suggestedTitles,
+                            suggestedFolder = suggestedFolder,
+                            autoTitled = usedSmartTitle,
+                            initialQualityPreset = qualityPreset
+                        )
+                    } else {
+                        val suffix = if (startedAutoOcr) " • Đang OCR nền..." else ""
+                        _events.send(
+                            LibraryEvent.ShowMessage(
+                                "Đã tách thành \"${finalDoc.title}\" (${finalDoc.pageCount} trang đơn)$suffix"
+                            )
+                        )
+                        _events.send(LibraryEvent.OpenDocument(finalDoc.id, autoTitled = usedSmartTitle))
+                    }
+                }.onFailure { err ->
+                    busyMessage.value = null
+                    _events.send(
+                        LibraryEvent.ShowMessage("Không thể tách trang sách: ${err.message ?: "Không rõ"}")
+                    )
+                }
+            } finally {
+                busyMessage.value = null
+                if (draftDirToClean != null) {
+                    withContext(Dispatchers.IO) { runCatching { draftDirToClean.deleteRecursively() } }
+                }
             }
         }
     }

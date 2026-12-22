@@ -39,6 +39,8 @@ import androidx.compose.material.icons.automirrored.rounded.CallMerge
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Clear
@@ -53,6 +55,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
@@ -123,8 +126,13 @@ import com.smartscan.reader.ui.common.PostScanSaveSheet
 import com.smartscan.reader.ui.common.PreparedPdfExport
 import com.smartscan.reader.ui.common.RenameDocumentDialog
 import com.smartscan.reader.ui.common.ShareHelper
+import com.smartscan.reader.ui.viewer.BookSplitDialog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -151,10 +159,18 @@ fun LibraryScreen(
     var showBatchMergeDialog by remember { mutableStateOf(false) }
     var showBatchCloudDialog by remember { mutableStateOf(false) }
     var headerMenuExpanded by remember { mutableStateOf(false) }
+    var scanMenuExpanded by remember { mutableStateOf(false) }
+    var showIdCardDialog by remember { mutableStateOf(false) }
+    var showBookSplitSourceDialog by remember { mutableStateOf(false) }
+    var pendingBookSpreadBatch by remember { mutableStateOf<Pair<File, List<File>>?>(null) }
     var pendingSafCreate by remember { mutableStateOf<Pair<PreparedPdfExport, String>?>(null) }
 
-    BackHandler(enabled = state.isSelectionMode) {
-        viewModel.clearSelection()
+    BackHandler(enabled = state.isSelectionMode || scanMenuExpanded) {
+        if (scanMenuExpanded) {
+            scanMenuExpanded = false
+        } else {
+            viewModel.clearSelection()
+        }
     }
 
     val safCreateLauncher = rememberLauncherForActivityResult(
@@ -220,6 +236,80 @@ fun LibraryScreen(
     ) { uri ->
         if (uri != null) {
             viewModel.importPdf(uri)
+        }
+    }
+
+    val stageBookSpreadUris: (List<android.net.Uri>) -> Unit = { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                val draftDir = File(context.cacheDir, "book_split_drafts/${UUID.randomUUID().toString().take(8)}")
+                val staged = withContext(Dispatchers.IO) {
+                    runCatching {
+                        draftDir.mkdirs()
+                        uris.mapIndexedNotNull { idx, uri ->
+                            val outFile = File(draftDir, "spread_${idx + 1}.jpg")
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                FileOutputStream(outFile).use { out ->
+                                    input.copyTo(out)
+                                    out.flush()
+                                }
+                            }
+                            outFile.takeIf { it.exists() && it.length() > 0L }
+                        }
+                    }
+                }
+                staged.onSuccess { files ->
+                    if (files.isNotEmpty()) {
+                        pendingBookSpreadBatch = draftDir to files
+                    } else {
+                        withContext(Dispatchers.IO) { runCatching { draftDir.deleteRecursively() } }
+                        viewModel.notifyMessage("Không đọc được ảnh sách đôi đã chọn.")
+                    }
+                }.onFailure { err ->
+                    withContext(Dispatchers.IO) { runCatching { draftDir.deleteRecursively() } }
+                    viewModel.notifyMessage(err.message ?: "Không thể tải ảnh sách đôi.")
+                }
+            }
+        }
+    }
+
+    val bookScanLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val scanData = scannerHelper.parseScanResult(result.data)
+            if (scanData != null && scanData.pageUris.isNotEmpty()) {
+                stageBookSpreadUris(scanData.pageUris)
+            } else {
+                viewModel.notifyMessage("Không nhận được ảnh trang sách từ máy quét.")
+            }
+        }
+    }
+
+    val bookGalleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (!uris.isNullOrEmpty()) {
+            stageBookSpreadUris(uris)
+        }
+    }
+
+    val startBookSpreadScan: () -> Unit = {
+        val activity = context.findActivity()
+        if (activity == null) {
+            viewModel.notifyMessage("Không thể khởi chạy máy quét ở trạng thái hiện tại")
+        } else {
+            scope.launch {
+                scannerHelper.getStartScanIntentSender(activity)
+                    .onSuccess { sender ->
+                        bookScanLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                    }
+                    .onFailure { err ->
+                        viewModel.notifyMessage(
+                            "Không mở được ML Kit Scanner: ${err.message ?: "Kiểm tra Google Play Services"}"
+                        )
+                    }
+            }
         }
     }
 
@@ -356,6 +446,26 @@ fun LibraryScreen(
                                     )
                                 }
                                 DropdownMenuItem(
+                                    text = { Text("Quét CCCD / Thẻ 2 mặt") },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.Badge, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        headerMenuExpanded = false
+                                        showIdCardDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Tách 2 trang sách") },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.AutoStories, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        headerMenuExpanded = false
+                                        showBookSplitSourceDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Tạo tài liệu mẫu (English)") },
                                     leadingIcon = {
                                         Icon(Icons.Rounded.AutoStories, contentDescription = null)
@@ -386,11 +496,52 @@ fun LibraryScreen(
         },
         floatingActionButton = {
             if (!state.isSelectionMode) {
-                ExtendedFloatingActionButton(
-                    onClick = startScan,
-                    icon = { Icon(Icons.Rounded.DocumentScanner, contentDescription = null) },
-                    text = { Text("Quét") }
-                )
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (scanMenuExpanded) {
+                        ScanModeOptionChip(
+                            icon = Icons.Rounded.AutoStories,
+                            label = "Tách 2 trang sách",
+                            onClick = {
+                                scanMenuExpanded = false
+                                showBookSplitSourceDialog = true
+                            }
+                        )
+                        ScanModeOptionChip(
+                            icon = Icons.Rounded.Badge,
+                            label = "Quét CCCD / Thẻ 2 mặt",
+                            onClick = {
+                                scanMenuExpanded = false
+                                showIdCardDialog = true
+                            }
+                        )
+                        ScanModeOptionChip(
+                            icon = Icons.Rounded.DocumentScanner,
+                            label = "Quét tài liệu",
+                            isPrimary = true,
+                            onClick = {
+                                scanMenuExpanded = false
+                                startScan()
+                            }
+                        )
+                    }
+                    ExtendedFloatingActionButton(
+                        onClick = { scanMenuExpanded = !scanMenuExpanded },
+                        icon = {
+                            Icon(
+                                imageVector = if (scanMenuExpanded) {
+                                    Icons.Rounded.Close
+                                } else {
+                                    Icons.Rounded.DocumentScanner
+                                },
+                                contentDescription = null
+                            )
+                        },
+                        text = { Text(if (scanMenuExpanded) "Đóng" else "Quét") }
+                    )
+                }
             }
         },
         bottomBar = {
@@ -489,6 +640,8 @@ fun LibraryScreen(
                 state.totalDocumentCount == 0 -> {
                     EmptyLibraryState(
                         onScanClick = startScan,
+                        onIdCardClick = { showIdCardDialog = true },
+                        onBookSplitClick = { showBookSplitSourceDialog = true },
                         onImportClick = startImportPdf,
                         onCreateSampleClick = viewModel::createSampleDocument
                     )
@@ -715,11 +868,144 @@ fun LibraryScreen(
             onDismiss = { showBatchCloudDialog = false }
         )
     }
+
+    if (showIdCardDialog) {
+        IdCardScanDialog(
+            scannerHelper = scannerHelper,
+            onConfirmCompose = { title, frontFile, backFile, options, draftDir ->
+                showIdCardDialog = false
+                viewModel.saveComposedIdCard(
+                    title = title,
+                    frontFile = frontFile,
+                    backFile = backFile,
+                    options = options,
+                    draftDirToClean = draftDir
+                )
+            },
+            onNotify = { viewModel.notifyMessage(it) },
+            onDismiss = { showIdCardDialog = false }
+        )
+    }
+
+    if (showBookSplitSourceDialog) {
+        AlertDialog(
+            onDismissRequest = { showBookSplitSourceDialog = false },
+            title = { Text("Tách 2 trang sách") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Quét hoặc chọn 1 hay nhiều ảnh chụp ngang 2 trang sách liền nhau. Ứng dụng sẽ tự tách thành các trang đơn liên tiếp.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = {
+                            showBookSplitSourceDialog = false
+                            startBookSpreadScan()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Quét trang sách đôi")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showBookSplitSourceDialog = false
+                            bookGalleryLauncher.launch(arrayOf("image/*"))
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Chọn ảnh từ Thư viện")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showBookSplitSourceDialog = false }) {
+                    Text("Đóng")
+                }
+            }
+        )
+    }
+
+    pendingBookSpreadBatch?.let { (draftDir, files) ->
+        val firstFile = files.firstOrNull()
+        if (firstFile != null && firstFile.exists()) {
+            BookSplitDialog(
+                previewImageFile = firstFile,
+                spreadCount = files.size,
+                onConfirm = { options ->
+                    pendingBookSpreadBatch = null
+                    viewModel.saveBookSpreadFiles(
+                        spreadFiles = files,
+                        options = options,
+                        draftDirToClean = draftDir
+                    )
+                },
+                onDismiss = {
+                    pendingBookSpreadBatch = null
+                    scope.launch(Dispatchers.IO) { runCatching { draftDir.deleteRecursively() } }
+                }
+            )
+        } else {
+            pendingBookSpreadBatch = null
+        }
+    }
+}
+
+@Composable
+private fun ScanModeOptionChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    isPrimary: Boolean = false,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = if (isPrimary) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.secondaryContainer
+        },
+        shadowElevation = 4.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (isPrimary) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                },
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (isPrimary) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                }
+            )
+        }
+    }
 }
 
 @Composable
 private fun EmptyLibraryState(
     onScanClick: () -> Unit,
+    onIdCardClick: () -> Unit,
+    onBookSplitClick: () -> Unit,
     onImportClick: () -> Unit,
     onCreateSampleClick: () -> Unit
 ) {
@@ -765,6 +1051,30 @@ private fun EmptyLibraryState(
             Icon(Icons.Rounded.DocumentScanner, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(8.dp))
             Text("Quét tài liệu đầu tiên")
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = onIdCardClick,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Rounded.Badge, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("CCCD 2 mặt", maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onBookSplitClick,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Rounded.AutoStories, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Tách sách đôi", maxLines = 1)
+            }
         }
         Spacer(modifier = Modifier.height(10.dp))
         OutlinedButton(

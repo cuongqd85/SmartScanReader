@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -22,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -45,11 +47,12 @@ enum class InsertPageSource {
 fun InsertPagesSheet(
     currentPageIndex: Int,
     totalPages: Int,
-    onSelectSource: (insertIndex: Int, source: InsertPageSource) -> Unit,
+    onSelectSource: (insertIndex: Int, source: InsertPageSource, cropAfterInsert: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var insertBefore by remember { mutableStateOf(false) }
+    var cropAfterGalleryInsert by remember { mutableStateOf(true) }
     val safePageNum = (currentPageIndex + 1).coerceIn(1, totalPages.coerceAtLeast(1))
     val targetInsertIndex = if (insertBefore) {
         currentPageIndex.coerceIn(0, totalPages)
@@ -100,23 +103,60 @@ fun InsertPagesSheet(
 
             Spacer(modifier = Modifier.height(2.dp))
 
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { cropAfterGalleryInsert = !cropAfterGalleryInsert }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Crop,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Cắt 4 góc ngay sau khi chèn ảnh thư viện",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "Mở nhanh trình cắt phối cảnh cho ảnh mới chèn (hoặc cắt lại bất kỳ lúc nào)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = cropAfterGalleryInsert,
+                        onCheckedChange = { cropAfterGalleryInsert = it }
+                    )
+                }
+            }
+
             InsertOptionRow(
                 icon = Icons.Rounded.PhotoLibrary,
                 title = "Chọn ảnh từ thư viện",
                 subtitle = "Chèn 1 hoặc nhiều ảnh vào đúng vị trí đã chọn",
-                onClick = { onSelectSource(targetInsertIndex, InsertPageSource.GALLERY_IMAGES) }
+                onClick = { onSelectSource(targetInsertIndex, InsertPageSource.GALLERY_IMAGES, cropAfterGalleryInsert) }
             )
             InsertOptionRow(
                 icon = Icons.Rounded.CameraAlt,
                 title = "Quét trang mới",
                 subtitle = "Mở máy quét ML Kit để chụp và chèn ngay",
-                onClick = { onSelectSource(targetInsertIndex, InsertPageSource.CAMERA_SCAN) }
+                onClick = { onSelectSource(targetInsertIndex, InsertPageSource.CAMERA_SCAN, false) }
             )
             InsertOptionRow(
                 icon = Icons.Rounded.PictureAsPdf,
                 title = "Chèn từ file PDF khác",
                 subtitle = "Tự chuyển toàn bộ trang của file PDF được chọn",
-                onClick = { onSelectSource(targetInsertIndex, InsertPageSource.OTHER_PDF) }
+                onClick = { onSelectSource(targetInsertIndex, InsertPageSource.OTHER_PDF, false) }
             )
         }
     }

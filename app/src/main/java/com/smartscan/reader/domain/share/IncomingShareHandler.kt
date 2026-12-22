@@ -9,7 +9,9 @@ import android.provider.OpenableColumns
 import com.smartscan.reader.domain.scanner.DefaultPageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageQualityResult
+import com.smartscan.reader.domain.scanner.NormalizedQuad
 import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
+import com.smartscan.reader.domain.scanner.PerspectiveCropEngine
 import com.smartscan.reader.domain.study.TextLessonPlanner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +29,7 @@ data class SharedImageItem(
     val file: File,
     val displayName: String,
     val rotationDegrees: Int = 0,
+    val editVersion: Int = 0,
     val quality: ImageQualityResult? = null
 )
 
@@ -496,9 +499,35 @@ class IncomingShareHandler(
                 ImageFilterProcessor.rotateImageFile(item.file, item.file, clockwise = clockwise)
                 val newRotation = ((item.rotationDegrees + if (clockwise) 90 else -90) % 360 + 360) % 360
                 val quality = qualityAnalyzer.analyzeFile(item.file) ?: item.quality
-                item.copy(rotationDegrees = newRotation, quality = quality)
+                item.copy(
+                    rotationDegrees = newRotation,
+                    editVersion = item.editVersion + 1,
+                    quality = quality
+                )
             }.getOrDefault(item)
         }
+
+    suspend fun cropSharedImage(
+        item: SharedImageItem,
+        quad: NormalizedQuad,
+        rotationQuarterTurns: Int = 0
+    ): Result<SharedImageItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            PerspectiveCropEngine.warpPerspectiveBitmap(
+                sourceFile = item.file,
+                quad = quad,
+                outputFile = item.file,
+                maxDimension = ImageFilterProcessor.DEFAULT_MAX_DIMENSION,
+                rotationQuarterTurns = rotationQuarterTurns
+            )
+            val quality = qualityAnalyzer.analyzeFile(item.file) ?: item.quality
+            item.copy(
+                rotationDegrees = 0,
+                editVersion = item.editVersion + 1,
+                quality = quality
+            )
+        }
+    }
 
     fun cleanupSession(sessionId: String) {
         if (sessionId.isBlank()) return

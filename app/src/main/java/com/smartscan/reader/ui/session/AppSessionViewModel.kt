@@ -22,6 +22,7 @@ import com.smartscan.reader.domain.cloud.CloudUploadManager
 import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.onboarding.OnboardingDecision
 import com.smartscan.reader.domain.onboarding.OnboardingResolver
+import com.smartscan.reader.domain.scanner.NormalizedQuad
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
@@ -311,6 +312,43 @@ class AppSessionViewModel(
                         )
                         else -> current
                     }
+                }
+            } finally {
+                endBusy(token)
+            }
+        }
+    }
+
+    fun cropShareImage(
+        target: SharedImageItem,
+        quad: NormalizedQuad,
+        rotationQuarterTurns: Int = 0
+    ) {
+        val payload = _uiState.value.sharePayload ?: return
+        if (payload !is IncomingSharePayload.Images && payload !is IncomingSharePayload.Batch) return
+        val token = beginBusy("Đang cắt 4 góc ảnh...", cancellable = false)
+        viewModelScope.launch {
+            try {
+                incomingShareHandler.cropSharedImage(
+                    item = target,
+                    quad = quad,
+                    rotationQuarterTurns = rotationQuarterTurns
+                ).onSuccess { cropped ->
+                    _uiState.update { current ->
+                        when (val p = current.sharePayload) {
+                            is IncomingSharePayload.Images -> current.copy(
+                                sharePayload = p.copy(items = p.items.map { if (it.id == cropped.id) cropped else it })
+                            )
+                            is IncomingSharePayload.Batch -> current.copy(
+                                sharePayload = p.copy(images = p.images.map { if (it.id == cropped.id) cropped else it })
+                            )
+                            else -> current
+                        }
+                    }
+                }.onFailure { err ->
+                    _events.send(
+                        AppSessionEvent.ShowMessage(err.message ?: "Không thể cắt 4 góc ảnh chia sẻ.")
+                    )
                 }
             } finally {
                 endBusy(token)
