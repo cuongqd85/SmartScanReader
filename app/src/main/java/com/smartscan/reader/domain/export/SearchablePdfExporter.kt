@@ -7,6 +7,8 @@ import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import com.smartscan.reader.data.local.entity.ParagraphEntity
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
+import com.smartscan.reader.domain.scanner.PdfCanvasDecorationDrawer
+import com.smartscan.reader.domain.scanner.PdfExportOptions
 import com.smartscan.reader.domain.scanner.PdfLayoutCalculator
 import com.smartscan.reader.domain.scanner.PdfPagePlacement
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
@@ -170,6 +172,13 @@ interface SearchablePdfBackend {
         outputTempFile: File,
         maxBitmapDimension: Int
     ): Int = writeSearchablePdf(pages, outputTempFile)
+
+    fun writeSearchablePdf(
+        pages: List<ExportPageData>,
+        outputTempFile: File,
+        maxBitmapDimension: Int,
+        options: PdfExportOptions
+    ): Int = writeSearchablePdf(pages, outputTempFile, maxBitmapDimension)
 }
 
 /**
@@ -186,12 +195,19 @@ class AndroidSearchablePdfBackend(
     override fun writeSearchablePdf(
         pages: List<ExportPageData>,
         outputTempFile: File
-    ): Int = writeSearchablePdf(pages, outputTempFile, defaultMaxBitmapDimension)
+    ): Int = writeSearchablePdf(pages, outputTempFile, defaultMaxBitmapDimension, PdfExportOptions())
 
     override fun writeSearchablePdf(
         pages: List<ExportPageData>,
         outputTempFile: File,
         maxBitmapDimension: Int
+    ): Int = writeSearchablePdf(pages, outputTempFile, maxBitmapDimension, PdfExportOptions())
+
+    override fun writeSearchablePdf(
+        pages: List<ExportPageData>,
+        outputTempFile: File,
+        maxBitmapDimension: Int,
+        options: PdfExportOptions
     ): Int {
         val safeMaxDim = maxBitmapDimension.coerceIn(600, 4096)
         val pdfDocument = PdfDocument()
@@ -199,7 +215,9 @@ class AndroidSearchablePdfBackend(
             color = Color.argb(HIDDEN_TEXT_ALPHA, 0, 0, 0)
             typeface = Typeface.DEFAULT
         }
+        val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
         var writtenPages = 0
+        val totalPages = pages.size
         try {
             pages.forEachIndexed { pageIdx, exportPage ->
                 val imageFile = File(exportPage.page.imagePath)
@@ -214,7 +232,7 @@ class AndroidSearchablePdfBackend(
                     val placement = PdfLayoutCalculator.calculatePlacement(
                         imageWidth = bitmap.width,
                         imageHeight = bitmap.height,
-                        marginPt = 0f
+                        options = options
                     )
                     val pageInfo = PdfDocument.PageInfo.Builder(
                         placement.pageWidth,
@@ -231,7 +249,7 @@ class AndroidSearchablePdfBackend(
                             placement.drawRight,
                             placement.drawBottom
                         )
-                        canvas.drawBitmap(bitmap, null, dstRect, null)
+                        canvas.drawBitmap(bitmap, null, dstRect, bitmapPaint)
 
                         val paragraphs = exportPage.paragraphs.map { it.paragraph }
                         paragraphs.forEachIndexed { pIdx, paragraph ->
@@ -251,6 +269,16 @@ class AndroidSearchablePdfBackend(
                                 hiddenPaint.textScaleX = line.horizontalScaleX
                                 canvas.drawText(line.text, line.xPt, line.baselineYPt, hiddenPaint)
                             }
+                        }
+                        if (options.hasWatermark || options.showPageNumbers) {
+                            PdfCanvasDecorationDrawer.drawDecorations(
+                                canvas = canvas,
+                                pageWidth = placement.pageWidth,
+                                pageHeight = placement.pageHeight,
+                                pageNumber = pageIdx + 1,
+                                totalPages = totalPages,
+                                options = options
+                            )
                         }
                         writtenPages++
                     } finally {
@@ -284,7 +312,8 @@ class SearchablePdfExporter(
         documentTitle: String,
         pages: List<ExportPageData>,
         outputDir: File,
-        qualityPreset: PdfQualityPreset = PdfQualityPreset.HIGH
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.HIGH,
+        options: PdfExportOptions = PdfExportOptions()
     ): Result<File> = runCatching {
         require(pages.isNotEmpty()) { "Tài liệu chưa có trang nào để xuất Searchable PDF." }
         val totalParagraphs = pages.sumOf { it.paragraphs.size }
@@ -303,7 +332,12 @@ class SearchablePdfExporter(
         val tempFile = File.createTempFile("$fileName.", ".tmp", outputDir)
 
         try {
-            val written = backend.writeSearchablePdf(pages, tempFile, qualityPreset.maxBitmapDimension)
+            val written = backend.writeSearchablePdf(
+                pages = pages,
+                outputTempFile = tempFile,
+                maxBitmapDimension = qualityPreset.maxBitmapDimension,
+                options = options
+            )
             check(written == pages.size) {
                 "Số trang Searchable PDF tạo ra ($written) không khớp (${pages.size})"
             }

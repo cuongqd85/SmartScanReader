@@ -11,6 +11,7 @@ import com.smartscan.reader.domain.cloud.CloudUploadManager
 import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
+import com.smartscan.reader.domain.scanner.PdfExportOptions
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -183,7 +184,8 @@ class PostScanSaveCoordinator(
         doc: DocumentEntity,
         outputFormat: PostScanOutputFormat,
         qualityPreset: PdfQualityPreset,
-        onProgress: (String) -> Unit = {}
+        onProgress: (String) -> Unit = {},
+        pdfExportOptions: PdfExportOptions = PdfExportOptions()
     ): PreparedPdfExport = withContext(Dispatchers.IO) {
         if (!exportsDir.exists()) exportsDir.mkdirs()
 
@@ -214,7 +216,8 @@ class PostScanSaveCoordinator(
                 documentTitle = doc.title,
                 pages = exportPages,
                 outputDir = exportsDir,
-                qualityPreset = qualityPreset
+                qualityPreset = qualityPreset,
+                options = pdfExportOptions
             ).getOrThrow()
             PreparedPdfExport(
                 file = exported,
@@ -231,7 +234,8 @@ class PostScanSaveCoordinator(
                 val built = documentRepository.exportCompressedPdf(
                     documentId = doc.id,
                     outputFile = compressedOut,
-                    qualityPreset = qualityPreset
+                    qualityPreset = qualityPreset,
+                    options = pdfExportOptions
                 )
                 if (built.isSuccess) {
                     return@withContext PreparedPdfExport(
@@ -256,7 +260,8 @@ class PostScanSaveCoordinator(
         doc: DocumentEntity,
         provider: CloudProviderType,
         qualityPreset: PdfQualityPreset,
-        onProgress: (String) -> Unit = {}
+        onProgress: (String) -> Unit = {},
+        pdfExportOptions: PdfExportOptions = PdfExportOptions()
     ): Result<String> = try {
         val settings = settingsDataStore.getSettings()
         val account = settings.cloudAccountFor(provider)
@@ -267,7 +272,8 @@ class PostScanSaveCoordinator(
             doc = doc,
             outputFormat = PostScanOutputFormat.ORIGINAL_PDF,
             qualityPreset = qualityPreset,
-            onProgress = onProgress
+            onProgress = onProgress,
+            pdfExportOptions = pdfExportOptions
         )
         val task = cloudUploadManager.enqueueUpload(
             documentId = doc.id,

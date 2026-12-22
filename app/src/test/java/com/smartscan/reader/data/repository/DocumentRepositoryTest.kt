@@ -6,6 +6,7 @@ import com.smartscan.reader.data.local.entity.OcrSource
 import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.SourceType
+import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageQualityIssue
 import com.smartscan.reader.domain.scanner.ImageQualityLevel
@@ -15,6 +16,10 @@ import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.PageRangeParser
 import com.smartscan.reader.domain.scanner.PdfBuilder
+import com.smartscan.reader.domain.scanner.PdfExportOptions
+import com.smartscan.reader.domain.scanner.PdfMarginPreset
+import com.smartscan.reader.domain.scanner.PdfPageSizeMode
+import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.scanner.PdfWriterBackend
 import com.smartscan.reader.domain.scanner.StampLayoutCalculator
 import com.smartscan.reader.domain.scanner.StampPlacement
@@ -265,16 +270,40 @@ class DocumentRepositoryTest {
 
     private class FakeImageProcessor : PageImageProcessor {
         var lastFilter: PageFilter? = null
+        var lastMaxDimension: Int? = null
+        var lastAdjustments: ImageAdjustments? = null
         var rotateCalls: Int = 0
 
         override fun renderFilteredPage(
             originalFile: File,
             outputFile: File,
             filter: PageFilter
+        ): ImageSize = renderFilteredPage(originalFile, outputFile, filter, ImageFilterProcessor.DEFAULT_MAX_DIMENSION)
+
+        override fun renderFilteredPage(
+            originalFile: File,
+            outputFile: File,
+            filter: PageFilter,
+            maxDimension: Int
         ): ImageSize {
             lastFilter = filter
+            lastMaxDimension = maxDimension
             outputFile.parentFile?.mkdirs()
             outputFile.writeText("${filter.name}:${originalFile.readText()}")
+            return ImageSize(1000, 1400)
+        }
+
+        override fun renderAdjustedPage(
+            sourceFile: File,
+            outputFile: File,
+            adjustments: ImageAdjustments,
+            isBlackAndWhiteMode: Boolean,
+            maxDimension: Int
+        ): ImageSize {
+            lastAdjustments = adjustments
+            lastMaxDimension = maxDimension
+            outputFile.parentFile?.mkdirs()
+            outputFile.writeText("ADJ(${adjustments.brightness.toInt()},${adjustments.contrast},bw=$isBlackAndWhiteMode):${sourceFile.readText()}")
             return ImageSize(1000, 1400)
         }
 
@@ -969,5 +998,148 @@ class DocumentRepositoryTest {
         assertEquals(restored.originalImagePath, restored.imagePath)
         assertEquals("RAW_CONTRACT", File(restored.imagePath).readText())
         assertFalse(File(stamped.imagePath).exists())
+    }
+
+    @Test
+    fun bwDocumentSavesLosslessPngAndRespects300DpiMaxDimensionAcrossOperations() = runTest {
+        val dao = FakeDocumentDao()
+        val imgProc = FakeImageProcessor()
+        val repo = createRepo(dao = dao, imageProcessor = imgProc)
+
+        // 1. saveScannedDocument với BW_DOCUMENT + HIGH (2480 px) -> phải lưu .png và truyền maxDimension = 2480
+        val doc = repo.saveScannedDocument(
+            title = "Văn bản Đen Trắng",
+            pageStreamProviders = listOf({ ByteArrayInputStream("BW_SRC".toByteArray()) }),
+            initialFilter = PageFilter.BW_DOCUMENT,
+            qualityPreset = PdfQualityPreset.HIGH
+        ).getOrThrow()
+        val p1 = repo.getPages(doc.id).single()
+        assertEquals("png", File(p1.imagePath).extension)
+        assertEquals(2480, imgProc.lastMaxDimension)
+
+        // 2. rotatePage giữ nguyên đuôi .png cho BW_DOCUMENT + 2480 khi HIGH
+        val rotated = repo.rotatePage(p1.id, clockwise = true, qualityPreset = PdfQualityPreset.HIGH).getOrThrow()
+        assertEquals("png", File(rotated.imagePath).extension)
+        assertEquals(2480, imgProc.lastMaxDimension)
+
+        // 3. applyPageFilter sang SHARP_TEXT với STANDARD (1800 -> coerceAtLeast 2200) lưu .jpg
+        val sharp = repo.applyPageFilter(p1.id, PageFilter.SHARP_TEXT, qualityPreset = PdfQualityPreset.STANDARD).getOrThrow()
+        assertEquals("jpg", File(sharp.imagePath).extension)
+        assertEquals(2200, imgProc.lastMaxDimension)
+
+        // 4. applyFilterToAllPages sang BW_DOCUMENT + HIGH -> lưu .png với 2480
+        repo.applyFilterToAllPages(doc.id, PageFilter.BW_DOCUMENT, qualityPreset = PdfQualityPreset.HIGH).getOrThrow()
+        val bwAll = repo.getPages(doc.id).single()
+        assertEquals("png", File(bwAll.imagePath).extension)
+        assertEquals(2480, imgProc.lastMaxDimension)
+
+        // 5. restoreOriginalPage khi filter đang là BW_DOCUMENT -> vẫn lưu .png
+        val restoredBw = repo.restoreOriginalPage(doc.id, p1.id, qualityPreset = PdfQualityPreset.HIGH).getOrThrow()
+        assertEquals("png", File(restoredBw.imagePath).extension)
+        assertEquals(2480, imgProc.lastMaxDimension)
+
+        // 6. insertPagesAt & appendScannedPages với BW_DOCUMENT -> lưu .png
+        val afterInsert = repo.insertPagesAt(
+            documentId = doc.id,
+            insertIndex = 0,
+            pageStreamProviders = listOf({ ByteArrayInputStream("INS_BW".toByteArray()) }),
+            initialFilter = PageFilter.BW_DOCUMENT,
+            qualityPreset = PdfQualityPreset.HIGH
+        ).getOrThrow()
+        assertEquals("png", File(afterInsert.first().imagePath).extension)
+
+        val afterAppend = repo.appendScannedPages(
+            documentId = doc.id,
+            pageStreamProviders = listOf({ ByteArrayInputStream("APP_BW".toByteArray()) }),
+            initialFilter = PageFilter.BW_DOCUMENT,
+            qualityPreset = PdfQualityPreset.HIGH
+        ).getOrThrow()
+        assertEquals("png", File(afterAppend.last().imagePath).extension)
+
+        // 7. replacePage với BW_DOCUMENT -> lưu .png
+        val replaced = repo.replacePage(
+            documentId = doc.id,
+            pageId = afterAppend.last().id,
+            newImageStreamProvider = { ByteArrayInputStream("REP_BW".toByteArray()) },
+            filterOverride = PageFilter.BW_DOCUMENT,
+            qualityPreset = PdfQualityPreset.HIGH
+        ).getOrThrow()
+        assertEquals("png", File(replaced.imagePath).extension)
+    }
+
+    @Test
+    fun applyManualAdjustmentsPreservesOriginalAndRebuildsPdf() = runTest {
+        val dao = FakeDocumentDao()
+        val imgProc = FakeImageProcessor()
+        val pdfBuilds = intArrayOf(0)
+        val repo = createRepo(dao = dao, imageProcessor = imgProc, pdfBuildCount = pdfBuilds)
+
+        val doc = repo.saveScannedDocument(
+            title = "Manual Adj",
+            pageStreamProviders = listOf({ ByteArrayInputStream("ORIG_IMG".toByteArray()) }),
+            initialFilter = PageFilter.BW_DOCUMENT,
+            qualityPreset = PdfQualityPreset.HIGH
+        ).getOrThrow()
+        val p1 = repo.getPages(doc.id).single()
+        val adj = ImageAdjustments(brightness = 15f, contrast = 1.2f, sharpnessOrThreshold = 0.4f)
+
+        val adjusted = repo.applyManualAdjustments(
+            documentId = doc.id,
+            pageId = p1.id,
+            adjustments = adj,
+            qualityPreset = PdfQualityPreset.HIGH
+        ).getOrThrow()
+
+        assertEquals(p1.originalImagePath, adjusted.originalImagePath)
+        assertEquals("ORIG_IMG", File(adjusted.originalImagePath).readText())
+        assertEquals("png", File(adjusted.imagePath).extension)
+        assertTrue(File(adjusted.imagePath).readText().startsWith("ADJ(15,1.2,bw=true):"))
+        assertEquals(2480, imgProc.lastMaxDimension)
+        assertEquals(2, pdfBuilds[0])
+    }
+
+    @Test
+    fun exportCompressedPdfForwardsPdfExportOptionsToBuilder() = runTest {
+        val dao = FakeDocumentDao()
+        var capturedOptions: PdfExportOptions? = null
+        val pdfBackend = object : PdfWriterBackend {
+            override fun writePdf(imageFiles: List<File>, outputTempFile: File, marginPt: Float): Int {
+                outputTempFile.writeText("BASIC")
+                return imageFiles.size
+            }
+            override fun writePdf(
+                imageFiles: List<File>,
+                outputTempFile: File,
+                marginPt: Float,
+                maxBitmapDimension: Int,
+                options: PdfExportOptions
+            ): Int {
+                capturedOptions = options
+                outputTempFile.writeText("OPT:${options.pageSizeMode.name}:${options.cleanWatermarkText}")
+                return imageFiles.size
+            }
+        }
+        val repo = DocumentRepository(
+            documentDao = dao,
+            documentsRootDir = tempFolder.newFolder("docs_opt_${System.nanoTime()}"),
+            pdfBuilder = PdfBuilder(pdfBackend),
+            imageProcessor = FakeImageProcessor()
+        )
+        val doc = repo.saveScannedDocument(
+            title = "Watermark Doc",
+            pageStreamProviders = listOf({ ByteArrayInputStream("IMG".toByteArray()) })
+        ).getOrThrow()
+
+        val opts = PdfExportOptions(
+            pageSizeMode = PdfPageSizeMode.LETTER,
+            marginPreset = PdfMarginPreset.NORMAL,
+            showPageNumbers = true,
+            watermarkText = "BẢN SAO"
+        )
+        val out = File(tempFolder.root, "exported_wm.pdf")
+        val res = repo.exportCompressedPdf(doc.id, out, PdfQualityPreset.STANDARD, opts)
+        assertTrue(res.isSuccess)
+        assertEquals(opts, capturedOptions)
+        assertEquals("OPT:LETTER:BẢN SAO", out.readText())
     }
 }

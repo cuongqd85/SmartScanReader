@@ -1,5 +1,6 @@
 package com.smartscan.reader.data.repository
 
+import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageSize
 import com.smartscan.reader.domain.scanner.PageFilter
@@ -34,6 +35,22 @@ data class StorageStats(
 
 interface PageImageProcessor {
     fun renderFilteredPage(originalFile: File, outputFile: File, filter: PageFilter): ImageSize
+
+    fun renderFilteredPage(
+        originalFile: File,
+        outputFile: File,
+        filter: PageFilter,
+        maxDimension: Int
+    ): ImageSize = renderFilteredPage(originalFile, outputFile, filter)
+
+    fun renderAdjustedPage(
+        sourceFile: File,
+        outputFile: File,
+        adjustments: ImageAdjustments,
+        isBlackAndWhiteMode: Boolean = false,
+        maxDimension: Int = ImageFilterProcessor.DEFAULT_MAX_DIMENSION
+    ): ImageSize = error("Chưa hỗ trợ tinh chỉnh ảnh thủ công trên processor này.")
+
     fun rotateImageFile(sourceFile: File, destinationFile: File, clockwise: Boolean): ImageSize
     fun readImageSize(file: File): ImageSize
     fun autoDeskewIfNeeded(file: File, outputFile: File = file): Float = 0f
@@ -51,7 +68,42 @@ object DefaultPageImageProcessor : PageImageProcessor {
         outputFile: File,
         filter: PageFilter
     ): ImageSize {
-        return ImageFilterProcessor.renderFilteredPage(originalFile, outputFile, filter)
+        return ImageFilterProcessor.renderFilteredPage(
+            originalFile = originalFile,
+            outputFile = outputFile,
+            filter = filter,
+            maxDimension = ImageFilterProcessor.DEFAULT_MAX_DIMENSION
+        )
+    }
+
+    override fun renderFilteredPage(
+        originalFile: File,
+        outputFile: File,
+        filter: PageFilter,
+        maxDimension: Int
+    ): ImageSize {
+        return ImageFilterProcessor.renderFilteredPage(
+            originalFile = originalFile,
+            outputFile = outputFile,
+            filter = filter,
+            maxDimension = maxDimension
+        )
+    }
+
+    override fun renderAdjustedPage(
+        sourceFile: File,
+        outputFile: File,
+        adjustments: ImageAdjustments,
+        isBlackAndWhiteMode: Boolean,
+        maxDimension: Int
+    ): ImageSize {
+        return ImageFilterProcessor.renderAdjustedPage(
+            sourceFile = sourceFile,
+            outputFile = outputFile,
+            adjustments = adjustments,
+            isBlackAndWhiteMode = isBlackAndWhiteMode,
+            maxDimension = maxDimension
+        )
     }
 
     override fun rotateImageFile(

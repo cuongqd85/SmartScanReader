@@ -25,12 +25,16 @@ import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.cloud.CloudUploadManager
 import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.export.BilingualPdfExporter
+import com.smartscan.reader.domain.export.ExportFileNameHelper
 import com.smartscan.reader.domain.export.ExportFormat
+import com.smartscan.reader.domain.export.ImageGalleryExporter
 import com.smartscan.reader.domain.export.PlainTextExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.ocr.DocumentLanguage
 import com.smartscan.reader.domain.ocr.DocumentLanguageDetector
+import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PdfExportOptions
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.scanner.ScanResultData
@@ -149,6 +153,7 @@ class DocumentDetailViewModel(
     private val exportsDir: File,
     private val searchablePdfExporter: SearchablePdfExporter = SearchablePdfExporter(),
     private val bilingualPdfExporter: BilingualPdfExporter = BilingualPdfExporter(),
+    private val imageGalleryExporter: ImageGalleryExporter? = null,
     private val safStorageConnector: SafStorageConnector? = null,
     private val cloudUploadManager: CloudUploadManager? = null,
     private val postScanSaveCoordinator: PostScanSaveCoordinator? = null,
@@ -523,13 +528,15 @@ class DocumentDetailViewModel(
 
     fun exportDocument(
         format: ExportFormat,
-        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD,
+        pdfExportOptions: PdfExportOptions = PdfExportOptions()
     ) {
         if (busyMessage.value != null || ocrProgress.value != null) return
         val doc = uiState.value.document ?: return
 
         if (format == ExportFormat.ORIGINAL_PDF &&
             qualityPreset == PdfQualityPreset.HIGH &&
+            pdfExportOptions.isDefaultLayout &&
             uiState.value.pages.isEmpty()
         ) {
             _events.trySend(
@@ -548,14 +555,33 @@ class DocumentDetailViewModel(
                 ExportFormat.SEARCHABLE_PDF -> "Đang tạo Searchable PDF (${qualityPreset.shortLabel})..."
                 ExportFormat.BILINGUAL_PDF -> "Đang tạo PDF Song ngữ Anh – Việt..."
                 ExportFormat.PLAIN_TEXT -> "Đang xuất file văn bản (.txt)..."
-                ExportFormat.ORIGINAL_PDF -> "Đang tối ưu PDF (${qualityPreset.shortLabel})..."
+                ExportFormat.ORIGINAL_PDF -> if (pdfExportOptions.hasWatermark) {
+                    "Đang tạo PDF có Watermark (${qualityPreset.shortLabel})..."
+                } else {
+                    "Đang tối ưu PDF (${qualityPreset.shortLabel})..."
+                }
             }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     when (format) {
                         ExportFormat.ORIGINAL_PDF -> {
-                            val outFile = File(exportsDir, "${doc.id}_${qualityPreset.name.lowercase()}.pdf")
-                            repository.exportCompressedPdf(doc.id, outFile, qualityPreset).getOrElse {
+                            val suffix = buildString {
+                                append("_").append(qualityPreset.name.lowercase())
+                                if (!pdfExportOptions.isDefaultLayout) append("_custom")
+                            }
+                            val fileName = ExportFileNameHelper.buildSafeFileName(
+                                documentTitle = doc.title,
+                                suffix = suffix,
+                                extension = "pdf"
+                            )
+                            val outFile = File(exportsDir, fileName)
+                            repository.exportCompressedPdf(
+                                documentId = doc.id,
+                                outputFile = outFile,
+                                qualityPreset = qualityPreset,
+                                options = pdfExportOptions
+                            ).getOrElse {
+                                if (!pdfExportOptions.isDefaultLayout) throw it
                                 File(doc.pdfPath)
                             }
                         }
@@ -564,7 +590,13 @@ class DocumentDetailViewModel(
                             require(exportPages.sumOf { it.paragraphs.size } > 0) {
                                 "Tài liệu chưa có văn bản OCR. Hãy chạy OCR trước khi xuất ${format.displayName}."
                             }
-                            searchablePdfExporter.export(doc.title, exportPages, exportsDir, qualityPreset).getOrThrow()
+                            searchablePdfExporter.export(
+                                documentTitle = doc.title,
+                                pages = exportPages,
+                                outputDir = exportsDir,
+                                qualityPreset = qualityPreset,
+                                options = pdfExportOptions
+                            ).getOrThrow()
                         }
                         ExportFormat.BILINGUAL_PDF -> {
                             val exportPages = ocrRepository.getDocumentExportPages(documentId)
@@ -603,7 +635,156 @@ class DocumentDetailViewModel(
         }
     }
 
-    fun saveDocumentToDefaultSaf(qualityPreset: PdfQualityPreset) {
+    fun savePageToGallery(page: PageEntity) {
+        val exporter = imageGalleryExporter ?: run {
+            notifyMessage("Bộ xuất Thư viện ảnh chưa sẵn sàng.")
+            return
+        }
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        val docTitle = uiState.value.document?.title ?: "SmartScan"
+        viewModelScope.launch {
+            busyMessage.value = "Đang lưu trang ${page.pageIndex + 1} vào Thư viện ảnh..."
+            val res = withContext(Dispatchers.IO) {
+                exporter.savePagesToGallery(
+                    imageFiles = listOf(File(page.imagePath)),
+                    documentTitle = docTitle,
+                    singlePageNumber = page.pageIndex + 1
+                )
+            }
+            busyMessage.value = null
+            res.onSuccess { saved ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã lưu trang ${page.pageIndex + 1} vào ${saved.displayFolder}"
+                    )
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(err.message ?: "Không thể lưu ảnh vào Thư viện.")
+                )
+            }
+        }
+    }
+
+    fun saveAllPagesToGallery() {
+        val exporter = imageGalleryExporter ?: run {
+            notifyMessage("Bộ xuất Thư viện ảnh chưa sẵn sàng.")
+            return
+        }
+        val pages = uiState.value.pages
+        if (pages.isEmpty() || busyMessage.value != null || ocrProgress.value != null) return
+        val docTitle = uiState.value.document?.title ?: "SmartScan"
+        viewModelScope.launch {
+            busyMessage.value = "Đang lưu ${pages.size} ảnh vào Thư viện..."
+            val res = withContext(Dispatchers.IO) {
+                exporter.savePagesToGallery(
+                    imageFiles = pages.map { File(it.imagePath) },
+                    documentTitle = docTitle,
+                    onProgress = { cur, tot ->
+                        busyMessage.value = "Đang lưu ảnh $cur/$tot vào Thư viện..."
+                    }
+                )
+            }
+            busyMessage.value = null
+            res.onSuccess { saved ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã lưu ${saved.savedCount} ảnh vào ${saved.displayFolder}"
+                    )
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(err.message ?: "Không thể lưu các trang vào Thư viện.")
+                )
+            }
+        }
+    }
+
+    fun exportLongImage(
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD,
+        saveToGallery: Boolean = false
+    ) {
+        val exporter = imageGalleryExporter ?: ImageGalleryExporter()
+        val pages = uiState.value.pages
+        val doc = uiState.value.document ?: return
+        if (pages.isEmpty() || busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang ghép Ảnh dài (${pages.size.coerceAtMost(15)} trang)..."
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!exportsDir.exists()) exportsDir.mkdirs()
+                    val fileName = ExportFileNameHelper.buildSafeFileName(
+                        documentTitle = doc.title,
+                        suffix = "_anh_dai",
+                        extension = "jpg"
+                    )
+                    val outFile = File(exportsDir, fileName)
+                    val built = exporter.buildLongImage(
+                        imageFiles = pages.map { File(it.imagePath) },
+                        outputFile = outFile,
+                        qualityPreset = qualityPreset,
+                        onProgress = { cur, tot ->
+                            busyMessage.value = "Đang ghép Ảnh dài ($cur/$tot trang)..."
+                        }
+                    ).getOrThrow()
+
+                    if (saveToGallery) {
+                        val galleryExporter = requireNotNull(imageGalleryExporter) {
+                            "Bộ lưu Thư viện ảnh chưa sẵn sàng."
+                        }
+                        galleryExporter.saveImageFileToGallery(
+                            sourceFile = built.file,
+                            displayBaseName = "${doc.title}_anh_dai",
+                            asJpeg = true,
+                            jpegQuality = 92
+                        ).getOrThrow()
+                        runCatching { built.file.delete() }
+                    }
+                    built
+                }
+            }
+            busyMessage.value = null
+            result.onSuccess { built ->
+                val truncNote = if (built.truncatedPageCount > 0) {
+                    " (giới hạn 15 trang đầu để tránh tràn bộ nhớ)"
+                } else {
+                    ""
+                }
+                if (saveToGallery) {
+                    _events.send(
+                        DocumentDetailEvent.ShowMessage(
+                            "Đã lưu Ảnh dài (${built.pageCount} trang)$truncNote vào ${ImageGalleryExporter.GALLERY_RELATIVE_PATH}"
+                        )
+                    )
+                } else {
+                    if (built.truncatedPageCount > 0) {
+                        _events.send(
+                            DocumentDetailEvent.ShowMessage(
+                                "Đã ghép ${built.pageCount} trang đầu thành Ảnh dài$truncNote"
+                            )
+                        )
+                    }
+                    _events.send(
+                        DocumentDetailEvent.ShareExportedFile(
+                            filePath = built.file.absolutePath,
+                            mimeType = "image/jpeg",
+                            subject = "${doc.title} (Ảnh dài)",
+                            chooserTitle = "Chia sẻ Ảnh dài (Zalo / Tin nhắn)"
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(err.message ?: "Không thể tạo Ảnh dài.")
+                )
+            }
+        }
+    }
+
+    fun saveDocumentToDefaultSaf(
+        qualityPreset: PdfQualityPreset,
+        pdfExportOptions: PdfExportOptions = PdfExportOptions()
+    ) {
         val doc = uiState.value.document ?: return
         val connector = safStorageConnector ?: return
         val coordinator = postScanSaveCoordinator ?: return
@@ -619,7 +800,8 @@ class DocumentDetailViewModel(
                     doc = doc,
                     outputFormat = PostScanOutputFormat.ORIGINAL_PDF,
                     qualityPreset = qualityPreset,
-                    onProgress = { msg -> busyMessage.value = msg }
+                    onProgress = { msg -> busyMessage.value = msg },
+                    pdfExportOptions = pdfExportOptions
                 )
                 val saved = connector.saveFileToTreeUri(
                     treeUriString = treeUri,
@@ -638,7 +820,10 @@ class DocumentDetailViewModel(
         }
     }
 
-    fun prepareSafPickerExport(qualityPreset: PdfQualityPreset) {
+    fun prepareSafPickerExport(
+        qualityPreset: PdfQualityPreset,
+        pdfExportOptions: PdfExportOptions = PdfExportOptions()
+    ) {
         val doc = uiState.value.document ?: return
         val coordinator = postScanSaveCoordinator ?: return
         if (busyMessage.value != null || ocrProgress.value != null) return
@@ -649,7 +834,8 @@ class DocumentDetailViewModel(
                     doc = doc,
                     outputFormat = PostScanOutputFormat.ORIGINAL_PDF,
                     qualityPreset = qualityPreset,
-                    onProgress = { msg -> busyMessage.value = msg }
+                    onProgress = { msg -> busyMessage.value = msg },
+                    pdfExportOptions = pdfExportOptions
                 )
             }
             busyMessage.value = null
@@ -677,7 +863,11 @@ class DocumentDetailViewModel(
         }
     }
 
-    fun uploadDocumentToCloud(provider: CloudProviderType, qualityPreset: PdfQualityPreset) {
+    fun uploadDocumentToCloud(
+        provider: CloudProviderType,
+        qualityPreset: PdfQualityPreset,
+        pdfExportOptions: PdfExportOptions = PdfExportOptions()
+    ) {
         val doc = uiState.value.document ?: return
         val coordinator = postScanSaveCoordinator ?: return
         if (busyMessage.value != null || ocrProgress.value != null) return
@@ -687,7 +877,8 @@ class DocumentDetailViewModel(
                 doc = doc,
                 provider = provider,
                 qualityPreset = qualityPreset,
-                onProgress = { msg -> busyMessage.value = msg }
+                onProgress = { msg -> busyMessage.value = msg },
+                pdfExportOptions = pdfExportOptions
             )
             busyMessage.value = null
             res.onSuccess { _events.send(DocumentDetailEvent.ShowMessage(it)) }
@@ -1182,6 +1373,34 @@ class DocumentDetailViewModel(
                         )
                     )
                 }
+        }
+    }
+
+    fun applyManualAdjustments(page: PageEntity, adjustments: ImageAdjustments) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        if (adjustments.clamped().isNeutral) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang áp dụng tinh chỉnh ảnh trang ${page.pageIndex + 1}..."
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            repository.applyManualAdjustments(
+                documentId = documentId,
+                pageId = page.id,
+                adjustments = adjustments,
+                qualityPreset = preset
+            ).onSuccess {
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã áp dụng chỉnh sáng/nét cho trang ${page.pageIndex + 1} (ảnh gốc vẫn được giữ nguyên)"
+                    )
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Không thể áp dụng tinh chỉnh ảnh: ${err.message ?: "Không rõ"}"
+                    )
+                )
+            }
+            busyMessage.value = null
         }
     }
 
@@ -1793,6 +2012,7 @@ class DocumentDetailViewModel(
             exportsDir: File,
             searchablePdfExporter: SearchablePdfExporter = SearchablePdfExporter(),
             bilingualPdfExporter: BilingualPdfExporter = BilingualPdfExporter(),
+            imageGalleryExporter: ImageGalleryExporter? = null,
             safStorageConnector: SafStorageConnector? = null,
             cloudUploadManager: CloudUploadManager? = null,
             postScanSaveCoordinator: PostScanSaveCoordinator? = null,
@@ -1814,6 +2034,7 @@ class DocumentDetailViewModel(
                     exportsDir = exportsDir,
                     searchablePdfExporter = searchablePdfExporter,
                     bilingualPdfExporter = bilingualPdfExporter,
+                    imageGalleryExporter = imageGalleryExporter,
                     safStorageConnector = safStorageConnector,
                     cloudUploadManager = cloudUploadManager,
                     postScanSaveCoordinator = postScanSaveCoordinator,

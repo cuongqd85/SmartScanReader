@@ -324,4 +324,170 @@ class ImageFilterProcessorTest {
         assertEquals("new-content-v2-longer", destination.readText())
         assertFalse("Temp file should be moved or cleaned up", tempFile.exists() && tempFile.name == destination.name)
     }
+
+    @Test
+    fun defaultFilterMaxDimensionMeets300DpiStandard() {
+        assertEquals(2480, ImageFilterProcessor.DEFAULT_MAX_DIMENSION)
+    }
+
+    @Test
+    fun isAlreadyCleanWhiteBackgroundDetectsCleanMlKitPagesVsShadowedOrWarmPages() {
+        val width = 64
+        val height = 64
+
+        // 1. Ảnh đã sạch nền trắng từ ML Kit với chữ tối -> true
+        val cleanMlKit = IntArray(width * height) { idx ->
+            val x = idx % width
+            val y = idx / width
+            val isText = (y % 10 in 2..3) && x in 8..56
+            if (isText) argb(255, 25, 25, 25) else argb(255, 248, 249, 247)
+        }
+        assertTrue(ImageFilterProcessor.isAlreadyCleanWhiteBackground(cleanMlKit, width, height))
+
+        // 2. Ảnh có bóng đổ gradient mạnh (trái sáng 240 -> phải tối 155) -> false
+        val shadowed = IntArray(width * height) { idx ->
+            val x = idx % width
+            val bg = 240 - (x * 85) / width
+            argb(255, bg, bg, bg)
+        }
+        assertFalse(ImageFilterProcessor.isAlreadyCleanWhiteBackground(shadowed, width, height))
+
+        // 3. Ảnh ngả đèn vàng ấm (độ lệch kênh R-B > 18) -> false
+        val warmPaper = IntArray(width * height) { argb(255, 242, 228, 200) }
+        assertFalse(ImageFilterProcessor.isAlreadyCleanWhiteBackground(warmPaper, width, height))
+
+        // 4. Ảnh xám tối toàn trang -> false
+        val dimPaper = IntArray(width * height) { argb(255, 195, 195, 195) }
+        assertFalse(ImageFilterProcessor.isAlreadyCleanWhiteBackground(dimPaper, width, height))
+    }
+
+    @Test
+    fun sharpTextAvoidsDoubleEnhancementOnAlreadyCleanWhitePages() {
+        val width = 64
+        val height = 64
+        val src = IntArray(width * height) { idx ->
+            val x = idx % width
+            val y = idx / width
+            when {
+                // Hình minh họa pastel nhẹ ở góc (không bị tẩy trắng mất màu)
+                x in 40..54 && y in 40..54 -> argb(255, 225, 205, 190)
+                // Dòng chữ tối ở trên
+                y in 12..14 && x in 8..48 -> argb(255, 30, 30, 30)
+                else -> argb(255, 248, 248, 248)
+            }
+        }
+        assertTrue(ImageFilterProcessor.isAlreadyCleanWhiteBackground(src, width, height))
+
+        val out = ImageFilterProcessor.applyFilterPixels(src, width, height, PageFilter.SHARP_TEXT)
+        val pastelPx = out[47 * width + 47]
+        // Không bị cháy trắng 255 khi đã bỏ qua bước chia nền gắt
+        assertTrue(
+            "Illustration midtone should be preserved without blowing out, got R=${red(pastelPx)}, B=${blue(pastelPx)}",
+            red(pastelPx) < 245 && blue(pastelPx) < 220
+        )
+        // Chữ vẫn sắc và đậm
+        assertTrue("Text must stay dark", red(out[13 * width + 20]) < 40)
+    }
+
+    @Test
+    fun blackAndWhiteSoftThresholdPreservesAntiAliasedTextEdgesWithoutBreakingThinStrokes() {
+        val width = 48
+        val height = 48
+        val src = IntArray(width * height) { idx ->
+            val x = idx % width
+            val y = idx / width
+            when {
+                // Nét chữ mảnh ở giữa với biên chuyển mượt (anti-aliased)
+                x == 24 && y in 10..38 -> argb(255, 35, 35, 35)
+                (x == 23 || x == 25) && y in 10..38 -> argb(255, 175, 175, 175)
+                else -> argb(255, 248, 248, 248)
+            }
+        }
+
+        val softOut = ImageFilterProcessor.applyBlackAndWhitePixels(src, width, height, softAntiAlias = true)
+        val allowedLevels = setOf(0, 85, 170, 255)
+        softOut.forEach { px ->
+            val r = red(px)
+            assertTrue("Soft B&W level $r must belong to 4 clean levels $allowedLevels", r in allowedLevels)
+            assertEquals(r, green(px))
+            assertEquals(r, blue(px))
+        }
+        assertEquals("Core stroke must be pure black", 0, red(softOut[20 * width + 24]))
+        assertEquals("Clean background must be pure white", 255, red(softOut[20 * width + 6]))
+
+        val binaryOut = ImageFilterProcessor.applyBlackAndWhitePixels(src, width, height, softAntiAlias = false)
+        binaryOut.forEach { px ->
+            val r = red(px)
+            assertTrue("Binary B&W must output only 0 or 255, got $r", r == 0 || r == 255)
+        }
+    }
+
+    @Test
+    fun applyAdjustmentsPixelsHandlesNeutralBrightnessContrastSharpnessAndBwThreshold() {
+        val width = 32
+        val height = 32
+        val src = IntArray(width * height) { idx ->
+            val x = idx % width
+            val y = idx / width
+            when {
+                x == 16 && y in 6..26 -> argb(255, 70, 70, 70)
+                (x == 15 || x == 17) && y in 6..26 -> argb(255, 140, 140, 140)
+                else -> argb(255, 200, 200, 200)
+            }
+        }
+
+        // Neutral -> identical copy
+        val neutral = ImageFilterProcessor.applyAdjustmentsPixels(src, width, height, ImageAdjustments())
+        assertNotSame(src, neutral)
+        assertTrue(src.contentEquals(neutral))
+
+        // Brightness +30 -> brighter pixels
+        val brighter = ImageFilterProcessor.applyAdjustmentsPixels(
+            src,
+            width,
+            height,
+            ImageAdjustments(brightness = 30f, contrast = 1f, sharpnessOrThreshold = 0f)
+        )
+        assertEquals(230, red(brighter[5 * width + 5]))
+
+        // High contrast 1.4x -> dark gets darker, bright gets brighter
+        val highContrast = ImageFilterProcessor.applyAdjustmentsPixels(
+            src,
+            width,
+            height,
+            ImageAdjustments(brightness = 0f, contrast = 1.4f, sharpnessOrThreshold = 0f)
+        )
+        assertTrue(red(highContrast[16 * width + 16]) < red(src[16 * width + 16]))
+        assertTrue(red(highContrast[5 * width + 5]) > red(src[5 * width + 5]))
+
+        // Positive sharpness sharpens edge core darker
+        val sharpened = ImageFilterProcessor.applyAdjustmentsPixels(
+            src,
+            width,
+            height,
+            ImageAdjustments(brightness = 0f, contrast = 1f, sharpnessOrThreshold = 0.8f),
+            isBlackAndWhiteMode = false
+        )
+        assertTrue(red(sharpened[16 * width + 16]) < red(src[16 * width + 16]))
+
+        // B&W threshold mode produces clean 4-level anti-aliased output; higher threshold darkens mid-gray edge
+        val bwHighThresh = ImageFilterProcessor.applyAdjustmentsPixels(
+            src,
+            width,
+            height,
+            ImageAdjustments(brightness = 0f, contrast = 1f, sharpnessOrThreshold = 0.9f),
+            isBlackAndWhiteMode = true
+        )
+        val bwLowThresh = ImageFilterProcessor.applyAdjustmentsPixels(
+            src,
+            width,
+            height,
+            ImageAdjustments(brightness = 0f, contrast = 1f, sharpnessOrThreshold = -0.9f),
+            isBlackAndWhiteMode = true
+        )
+        assertTrue(
+            "Higher B&W threshold should make mid-gray edge darker (${red(bwHighThresh[16 * width + 15])} <= ${red(bwLowThresh[16 * width + 15])})",
+            red(bwHighThresh[16 * width + 15]) <= red(bwLowThresh[16 * width + 15])
+        )
+    }
 }

@@ -24,13 +24,48 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
+ * Tham số tinh chỉnh ảnh thủ công (thuần Kotlin để dễ unit test trên JVM).
+ * - [brightness]: Độ sáng (-40f .. +40f, mặc định 0f)
+ * - [contrast]: Độ tương phản (0.7f .. 1.5f, mặc định 1f)
+ * - [sharpnessOrThreshold]: Độ sắc nét (-1f .. +1f cho ảnh màu/xám; hoặc dịch ngưỡng đậm/nhạt cho Đen-Trắng)
+ */
+data class ImageAdjustments(
+    val brightness: Float = 0f,
+    val contrast: Float = 1f,
+    val sharpnessOrThreshold: Float = 0f
+) {
+    val isNeutral: Boolean
+        get() = abs(brightness) < 0.01f &&
+            abs(contrast - 1f) < 0.01f &&
+            abs(sharpnessOrThreshold) < 0.01f
+
+    fun clamped(): ImageAdjustments = ImageAdjustments(
+        brightness = brightness.coerceIn(MIN_BRIGHTNESS, MAX_BRIGHTNESS),
+        contrast = contrast.coerceIn(MIN_CONTRAST, MAX_CONTRAST),
+        sharpnessOrThreshold = sharpnessOrThreshold.coerceIn(
+            MIN_SHARPNESS_OR_THRESHOLD,
+            MAX_SHARPNESS_OR_THRESHOLD
+        )
+    )
+
+    companion object {
+        const val MIN_BRIGHTNESS = -40f
+        const val MAX_BRIGHTNESS = 40f
+        const val MIN_CONTRAST = 0.7f
+        const val MAX_CONTRAST = 1.5f
+        const val MIN_SHARPNESS_OR_THRESHOLD = -1f
+        const val MAX_SHARPNESS_OR_THRESHOLD = 1f
+    }
+}
+
+/**
  * Bộ xử lý hậu kỳ ảnh tài liệu cục bộ:
  * - Phần lõi thuật toán thao tác thuần trên mảng IntArray ARGB để dễ unit test trên JVM.
  * - Các hàm làm việc với File/Bitmap xử lý EXIF, giới hạn bộ nhớ và ghi file an toàn.
  */
 object ImageFilterProcessor {
 
-    private const val DEFAULT_MAX_DIMENSION = 2200
+    const val DEFAULT_MAX_DIMENSION = 2480
     const val SAFE_ORIGINAL_MAX_DIMENSION = 3600
     const val MAX_PARALLEL_PAGES = 2
 
@@ -297,11 +332,263 @@ object ImageFilterProcessor {
         return PixelBuffer(dst, newWidth, newHeight)
     }
 
+    /**
+     * Kiểm tra nhanh (thuần Kotlin) xem ảnh đã có nền trắng phẳng & trung tính sẵn hay chưa
+     * (ví dụ ảnh xuất từ ML Kit `SCANNER_MODE_FULL`).
+     * Nếu đúng, `SHARP_TEXT` bỏ qua bước chia lưới nền gắt để tránh cháy sáng/halo hoặc làm bạc hình ảnh.
+     */
+    fun isAlreadyCleanWhiteBackground(
+        pixels: IntArray,
+        width: Int,
+        height: Int
+    ): Boolean {
+        if (width < 4 || height < 4 || pixels.size != width * height) return false
+
+        val gridCols = if (width >= 32) 4 else 2
+        val gridRows = if (height >= 32) 4 else 2
+        val cellCount = gridCols * gridRows
+        val cellBrightSum = DoubleArray(cellCount)
+        val cellChromaSum = DoubleArray(cellCount)
+        val cellBrightCount = IntArray(cellCount)
+        val cellTotalCount = IntArray(cellCount)
+
+        val step = max(1, max(width / 160, height / 160))
+        var totalSamples = 0
+        var cleanWhiteSamples = 0
+
+        var y = 0
+        while (y < height) {
+            val rowOff = y * width
+            val gy = min(gridRows - 1, (y * gridRows) / height)
+            var x = 0
+            while (x < width) {
+                val px = pixels[rowOff + x]
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                val lum = (r * 77 + g * 150 + b * 29) shr 8
+                val maxCh = max(r, max(g, b))
+                val minCh = min(r, min(g, b))
+                val chroma = maxCh - minCh
+
+                val gx = min(gridCols - 1, (x * gridCols) / width)
+                val cellIdx = gy * gridCols + gx
+                cellTotalCount[cellIdx]++
+                totalSamples++
+
+                if (lum >= 228 && chroma <= 18) {
+                    cleanWhiteSamples++
+                }
+                // Ghi nhận các pixel thuộc nhóm nền sáng (không phải mực chữ tối) cho mỗi ô lưới.
+                if (lum >= 150) {
+                    cellBrightSum[cellIdx] += lum.toDouble()
+                    cellChromaSum[cellIdx] += chroma.toDouble()
+                    cellBrightCount[cellIdx]++
+                }
+                x += step
+            }
+            y += step
+        }
+
+        if (totalSamples == 0) return false
+        val cleanWhiteRatio = cleanWhiteSamples.toFloat() / totalSamples.toFloat()
+        if (cleanWhiteRatio < 0.55f) return false
+
+        var minCellBgLum = 255.0
+        var maxCellBgLum = 0.0
+        var sumCellChroma = 0.0
+        var activeCells = 0
+
+        for (i in 0 until cellCount) {
+            if (cellTotalCount[i] == 0) continue
+            // Nếu một ô lớn có hầu hết pixel tối (ví dụ vùng bóng nặng), không phải nền trắng đều.
+            if (cellBrightCount[i] < max(1, (cellTotalCount[i] * 0.25f).toInt())) {
+                return false
+            }
+            val avgLum = cellBrightSum[i] / cellBrightCount[i]
+            val avgChroma = cellChromaSum[i] / cellBrightCount[i]
+            if (avgLum < minCellBgLum) minCellBgLum = avgLum
+            if (avgLum > maxCellBgLum) maxCellBgLum = avgLum
+            sumCellChroma += avgChroma
+            activeCells++
+        }
+
+        if (activeCells == 0) return false
+        val meanCellChroma = sumCellChroma / activeCells
+        val lumSpread = maxCellBgLum - minCellBgLum
+
+        return minCellBgLum >= 226.0 && lumSpread <= 16.0 && meanCellChroma <= 14.0
+    }
+
+    /**
+     * Áp dụng bộ tinh chỉnh thủ công (Độ sáng, Tương phản, Độ sắc nét / Ngưỡng Đen-Trắng)
+     * thuần trên `IntArray` ARGB để xem trước nhanh (< 60 ms) và unit test trên JVM.
+     */
+    fun applyAdjustmentsPixels(
+        source: IntArray,
+        width: Int,
+        height: Int,
+        adjustments: ImageAdjustments,
+        isBlackAndWhiteMode: Boolean = false
+    ): IntArray {
+        require(width > 0 && height > 0) { "Kích thước ảnh phải lớn hơn 0" }
+        require(source.size == width * height) { "Kích thước mảng pixel không khớp" }
+
+        val adj = adjustments.clamped()
+        if (adj.isNeutral) return source.copyOf()
+
+        val lut = IntArray(256) { v ->
+            ((v - 128f) * adj.contrast + 128f + adj.brightness).roundToInt().coerceIn(0, 255)
+        }
+        val dst = IntArray(source.size)
+        for (i in source.indices) {
+            val px = source[i]
+            val a = (px ushr 24) and 0xFF
+            val r = lut[(px ushr 16) and 0xFF]
+            val g = lut[(px ushr 8) and 0xFF]
+            val b = lut[px and 0xFF]
+            dst[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        val st = adj.sharpnessOrThreshold
+        if (abs(st) >= 0.01f) {
+            if (isBlackAndWhiteMode) {
+                // Dịch ngưỡng Đen-Trắng có làm mượt biên 4 mức xám:
+                // st > 0 -> tăng ngưỡng (nét chữ đậm/dày hơn), st < 0 -> giảm ngưỡng (nền trắng sạch hơn).
+                val centerThreshold = (128f + st * 48f).coerceIn(50f, 210f)
+                val halfBand = 14f
+                for (i in dst.indices) {
+                    val px = dst[i]
+                    val a = (px ushr 24) and 0xFF
+                    val lum = (((px ushr 16) and 0xFF) * 77 +
+                        ((px ushr 8) and 0xFF) * 150 +
+                        (px and 0xFF) * 29) shr 8
+                    val level = quantizeSoftThreshold(lum.toFloat(), centerThreshold, halfBand)
+                    dst[i] = (a shl 24) or (level shl 16) or (level shl 8) or level
+                }
+            } else if (st > 0f) {
+                applyUnsharpMaskLuminanceInPlace(
+                    pixels = dst,
+                    width = width,
+                    height = height,
+                    amount = st * 1.8f,
+                    threshold = 6
+                )
+            } else {
+                applyMildLuminanceSmoothInPlace(
+                    pixels = dst,
+                    width = width,
+                    height = height,
+                    strength = (-st * 0.65f).coerceIn(0f, 0.65f)
+                )
+            }
+        }
+        return dst
+    }
+
+    private fun applyMildLuminanceSmoothInPlace(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        strength: Float
+    ) {
+        if (width < 3 || height < 3 || strength <= 0f) return
+        val count = pixels.size
+        val lum = ByteArray(count)
+        for (i in 0 until count) {
+            val px = pixels[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            lum[i] = ((r * 77 + g * 150 + b * 29) shr 8).toByte()
+        }
+        val horiz = ByteArray(count)
+        for (y in 0 until height) {
+            val row = y * width
+            val l0 = lum[row].toInt() and 0xFF
+            val l1 = lum[row + 1].toInt() and 0xFF
+            horiz[row] = ((l0 * 3 + l1) shr 2).toByte()
+            for (x in 1 until width - 1) {
+                val left = lum[row + x - 1].toInt() and 0xFF
+                val mid = lum[row + x].toInt() and 0xFF
+                val right = lum[row + x + 1].toInt() and 0xFF
+                horiz[row + x] = ((left + (mid shl 1) + right) shr 2).toByte()
+            }
+            val lastPrev = lum[row + width - 2].toInt() and 0xFF
+            val last = lum[row + width - 1].toInt() and 0xFF
+            horiz[row + width - 1] = ((lastPrev + last * 3) shr 2).toByte()
+        }
+        for (y in 0 until height) {
+            val yUp = max(0, y - 1) * width
+            val yMid = y * width
+            val yDn = min(height - 1, y + 1) * width
+            for (x in 0 until width) {
+                val idx = yMid + x
+                val blurVal = ((horiz[yUp + x].toInt() and 0xFF) +
+                    ((horiz[idx].toInt() and 0xFF) shl 1) +
+                    (horiz[yDn + x].toInt() and 0xFF)) shr 2
+                val diff = blurVal - (lum[idx].toInt() and 0xFF)
+                val delta = (diff * strength).roundToInt()
+                if (delta != 0) {
+                    val px = pixels[idx]
+                    val a = (px ushr 24) and 0xFF
+                    val r = (((px ushr 16) and 0xFF) + delta).coerceIn(0, 255)
+                    val g = (((px ushr 8) and 0xFF) + delta).coerceIn(0, 255)
+                    val b = ((px and 0xFF) + delta).coerceIn(0, 255)
+                    pixels[idx] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+        }
+    }
+
+    private fun quantizeSoftThreshold(lum: Float, threshold: Float, halfBand: Float): Int {
+        val low = threshold - halfBand
+        val high = threshold + halfBand
+        return when {
+            lum <= low -> 0
+            lum >= high -> 255
+            else -> {
+                val t = (lum - low) / (2f * halfBand)
+                when {
+                    t < 0.25f -> 0
+                    t < 0.50f -> 85
+                    t < 0.75f -> 170
+                    else -> 255
+                }
+            }
+        }
+    }
+
     private fun applySharpTextPixels(
         source: IntArray,
         width: Int,
         height: Int
     ): IntArray {
+        // Chống double-enhancement: nếu ảnh đã có nền trắng phẳng sẵn (từ ML Kit SCANNER_MODE_FULL),
+        // bỏ qua chia lưới nền gắt để tránh cháy sáng/halo hoặc làm bạc hình minh họa.
+        if (isAlreadyCleanWhiteBackground(source, width, height)) {
+            val gentle = IntArray(source.size)
+            for (i in source.indices) {
+                val p = source[i]
+                val a = (p ushr 24) and 0xFF
+                val r = stretchLevel(((p ushr 16) and 0xFF).toFloat(), blackPoint = 8f, whitePoint = 248f)
+                    .roundToInt().coerceIn(0, 255)
+                val g = stretchLevel(((p ushr 8) and 0xFF).toFloat(), blackPoint = 8f, whitePoint = 248f)
+                    .roundToInt().coerceIn(0, 255)
+                val b = stretchLevel((p and 0xFF).toFloat(), blackPoint = 8f, whitePoint = 248f)
+                    .roundToInt().coerceIn(0, 255)
+                gentle[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+            }
+            applyUnsharpMaskLuminanceInPlace(
+                pixels = gentle,
+                width = width,
+                height = height,
+                amount = 1.0f,
+                threshold = 8
+            )
+            return gentle
+        }
+
         val bg = estimateBackgroundGrid(source, width, height)
         val normalized = IntArray(source.size)
         val invBgW = if (bg.gridW > 1) (bg.gridW - 1).toFloat() / max(1, width - 1) else 0f
@@ -434,11 +721,21 @@ object ImageFilterProcessor {
         return dst
     }
 
-    private fun applyBlackAndWhitePixels(
+    /**
+     * Lọc tài liệu Trắng Đen sắc nét bằng ngưỡng thích nghi Bradley-Roth kết hợp khử bóng nền.
+     * - [softAntiAlias] = true (mặc định): chuyển tiếp mềm 4 mức xám (0, 85, 170, 255) trong dải hẹp sát ngưỡng
+     *   để chống răng cưa & giữ liền nét mảnh/dấu tiếng Việt (khi lưu PNG lossless không hề có nhiễu viền JPEG).
+     * - [softAntiAlias] = false: nhị phân thuần 0 / 255.
+     */
+    fun applyBlackAndWhitePixels(
         source: IntArray,
         width: Int,
-        height: Int
+        height: Int,
+        softAntiAlias: Boolean = true
     ): IntArray {
+        require(width > 0 && height > 0) { "Kích thước ảnh phải lớn hơn 0" }
+        require(source.size == width * height) { "Kích thước mảng pixel không khớp" }
+
         val bg = estimateBackgroundGrid(source, width, height)
         val invBgW = if (bg.gridW > 1) (bg.gridW - 1).toFloat() / max(1, width - 1) else 0f
         val invBgH = if (bg.gridH > 1) (bg.gridH - 1).toFloat() / max(1, height - 1) else 0f
@@ -473,6 +770,7 @@ object ImageFilterProcessor {
         }
 
         val radius = (min(width, height) / 32).coerceIn(3, 24)
+        val softHalfBand = 14f
         val dst = IntArray(source.size)
         for (y in 0 until height) {
             val y1 = max(0, y - radius)
@@ -491,8 +789,19 @@ object ImageFilterProcessor {
                 val a = (p ushr 24) and 0xFF
                 val lum = normalizedLum[rowOffset + x].toInt() and 0xFF
 
-                val isBlack = lum < 64 || (lum < 210 && lum * count * 100L < sum * 86L)
-                val value = if (isBlack) 0 else 255
+                val value = if (!softAntiAlias) {
+                    val isBlack = lum < 64 || (lum < 210 && lum * count * 100L < sum * 86L)
+                    if (isBlack) 0 else 255
+                } else {
+                    when {
+                        lum < 64 -> 0
+                        lum >= 210 -> 255
+                        else -> {
+                            val localThreshold = (sum.toFloat() / count.toFloat()) * 0.86f
+                            quantizeSoftThreshold(lum.toFloat(), localThreshold, softHalfBand)
+                        }
+                    }
+                }
                 dst[rowOffset + x] = (a shl 24) or (value shl 16) or (value shl 8) or value
             }
         }
@@ -787,6 +1096,23 @@ object ImageFilterProcessor {
         return Bitmap.createBitmap(filtered, width, height, Bitmap.Config.ARGB_8888)
     }
 
+    fun applyAdjustments(
+        bitmap: Bitmap,
+        adjustments: ImageAdjustments,
+        isBlackAndWhiteMode: Boolean = false
+    ): Bitmap {
+        val width = bitmap.width
+        val height = bitmap.height
+        val adj = adjustments.clamped()
+        if (adj.isNeutral) {
+            return bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val adjusted = applyAdjustmentsPixels(pixels, width, height, adj, isBlackAndWhiteMode)
+        return Bitmap.createBitmap(adjusted, width, height, Bitmap.Config.ARGB_8888)
+    }
+
     fun autoDeskewFileIfNeeded(
         file: File,
         jpegQuality: Int = 92,
@@ -842,7 +1168,8 @@ object ImageFilterProcessor {
         originalFile: File,
         outputFile: File,
         filter: PageFilter,
-        jpegQuality: Int = 90
+        jpegQuality: Int = 90,
+        maxDimension: Int = DEFAULT_MAX_DIMENSION
     ): ImageSize {
         outputFile.parentFile?.mkdirs()
         if (filter == PageFilter.ORIGINAL && isSameFormat(originalFile, outputFile)) {
@@ -851,7 +1178,8 @@ object ImageFilterProcessor {
             return size
         }
 
-        val srcBitmap = decodeSampledBitmap(originalFile)
+        val safeMaxDim = maxDimension.coerceIn(600, SAFE_ORIGINAL_MAX_DIMENSION)
+        val srcBitmap = decodeSampledBitmap(originalFile, maxDimension = safeMaxDim)
         var filteredBitmap: Bitmap? = null
         return try {
             val target = if (filter == PageFilter.ORIGINAL) {
@@ -867,13 +1195,40 @@ object ImageFilterProcessor {
         }
     }
 
+    fun renderAdjustedPage(
+        sourceFile: File,
+        outputFile: File,
+        adjustments: ImageAdjustments,
+        isBlackAndWhiteMode: Boolean = false,
+        jpegQuality: Int = 92,
+        maxDimension: Int = DEFAULT_MAX_DIMENSION
+    ): ImageSize {
+        outputFile.parentFile?.mkdirs()
+        val safeMaxDim = maxDimension.coerceIn(600, SAFE_ORIGINAL_MAX_DIMENSION)
+        val srcBitmap = decodeSampledBitmap(sourceFile, maxDimension = safeMaxDim)
+        var adjustedBitmap: Bitmap? = null
+        return try {
+            val target = if (adjustments.clamped().isNeutral) {
+                srcBitmap
+            } else {
+                applyAdjustments(srcBitmap, adjustments, isBlackAndWhiteMode).also { adjustedBitmap = it }
+            }
+            writeBitmapAtomically(target, outputFile, jpegQuality)
+            ImageSize(target.width, target.height)
+        } finally {
+            adjustedBitmap?.takeIf { !it.isRecycled }?.recycle()
+            if (!srcBitmap.isRecycled) srcBitmap.recycle()
+        }
+    }
+
     fun rotateImageFile(
         sourceFile: File,
         destinationFile: File,
         clockwise: Boolean = true,
-        jpegQuality: Int = 95
+        jpegQuality: Int = 96
     ): ImageSize {
-        // Giữ nguyên độ phân giải gốc (chỉ giới hạn nếu vượt SAFE_ORIGINAL_MAX_DIMENSION = 3600px).
+        // Giữ nguyên độ phân giải gốc (chỉ giới hạn nếu vượt SAFE_ORIGINAL_MAX_DIMENSION = 3600px)
+        // và dùng JPEG Q=96 (hoặc PNG lossless nếu file đích là PNG) để hạn chế suy hao xoay lặp.
         val srcBitmap = decodeSampledBitmap(sourceFile, maxDimension = SAFE_ORIGINAL_MAX_DIMENSION)
         var rotatedBitmap: Bitmap? = null
         return try {

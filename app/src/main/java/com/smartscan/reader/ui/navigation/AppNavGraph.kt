@@ -355,6 +355,7 @@ fun AppNavGraph(
                             exportsDir = container.exportsCacheDir,
                             searchablePdfExporter = container.searchablePdfExporter,
                             bilingualPdfExporter = container.bilingualPdfExporter,
+                            imageGalleryExporter = container.imageGalleryExporter,
                             safStorageConnector = container.safStorageConnector,
                             cloudUploadManager = container.cloudUploadManager,
                             postScanSaveCoordinator = container.postScanSaveCoordinator,

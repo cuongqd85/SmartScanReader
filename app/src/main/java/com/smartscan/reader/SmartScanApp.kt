@@ -20,6 +20,7 @@ import com.smartscan.reader.domain.cloud.CloudUploadManager
 import com.smartscan.reader.domain.cloud.CloudUploadWorker
 import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.export.BilingualPdfExporter
+import com.smartscan.reader.domain.export.ImageGalleryExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.ocr.AiVisionOcrEngine
 import com.smartscan.reader.domain.ocr.HybridOcrCoordinator
@@ -167,6 +168,8 @@ class AppContainer(application: Application) {
     val searchablePdfExporter: SearchablePdfExporter by lazy { SearchablePdfExporter() }
 
     val bilingualPdfExporter: BilingualPdfExporter by lazy { BilingualPdfExporter() }
+
+    val imageGalleryExporter: ImageGalleryExporter by lazy { ImageGalleryExporter(context = application) }
 
     val sampleDocumentGenerator: SampleDocumentGenerator by lazy { SampleDocumentGenerator() }
 

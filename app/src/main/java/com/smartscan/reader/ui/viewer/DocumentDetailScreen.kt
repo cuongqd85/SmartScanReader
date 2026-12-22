@@ -5,11 +5,13 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -61,7 +63,9 @@ import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -84,6 +88,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -101,6 +106,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -123,6 +129,8 @@ import com.smartscan.reader.data.local.entity.ParagraphEntity
 import kotlin.math.abs
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
+import com.smartscan.reader.domain.scanner.ImageAdjustments
+import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageQualityResult
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.tts.OverlayInteractionMode
@@ -139,13 +147,23 @@ import com.smartscan.reader.ui.reader.ReaderPane
 import com.smartscan.reader.ui.reader.SentenceActionSheet
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private enum class ViewerMode(val label: String) {
     PDF("Ảnh/PDF"),
     READER("Reader")
 }
+
+private sealed interface PendingStampedOverwriteAction {
+    data class ApplyFilter(val page: PageEntity, val filter: PageFilter) : PendingStampedOverwriteAction
+    data class ApplyFilterAll(val filter: PageFilter, val stampedCount: Int) : PendingStampedOverwriteAction
+    data class Rotate(val page: PageEntity, val clockwise: Boolean) : PendingStampedOverwriteAction
+}
+
+private fun PageEntity.isStampedPage(): Boolean = imagePath.contains("_stamped_")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -184,6 +202,11 @@ fun DocumentDetailScreen(
     var holdingCompareOriginal by remember { mutableStateOf(false) }
     var summaryExpanded by remember { mutableStateOf(false) }
     var autoTitleNoticeShown by rememberSaveable { mutableStateOf(false) }
+    var showAdjustmentsPanel by remember { mutableStateOf(false) }
+    var pendingAdjustments by remember { mutableStateOf(ImageAdjustments()) }
+    var adjustmentBaseBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var adjustmentPreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var pendingStampedAction by remember { mutableStateOf<PendingStampedOverwriteAction?>(null) }
 
     val safCreateLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
@@ -365,6 +388,76 @@ fun DocumentDetailScreen(
         0
     }
     val currentPage = pages.getOrNull(safeCurrentIndex)
+
+    // Đóng panel chỉnh ảnh thủ công và giải phóng bitmap xem trước khi đổi trang hoặc thoát chế độ chỉnh.
+    LaunchedEffect(currentPage?.id, currentPage?.imagePath, showAdjustmentsPanel) {
+        if (!showAdjustmentsPanel || currentPage == null) {
+            adjustmentPreviewBitmap?.takeIf { !it.isRecycled && it !== adjustmentBaseBitmap }?.recycle()
+            adjustmentPreviewBitmap = null
+            adjustmentBaseBitmap?.takeIf { !it.isRecycled }?.recycle()
+            adjustmentBaseBitmap = null
+            pendingAdjustments = ImageAdjustments()
+            return@LaunchedEffect
+        }
+        pendingAdjustments = ImageAdjustments()
+        val path = currentPage.imagePath
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val f = File(path)
+                if (f.exists() && f.length() > 0L) {
+                    ImageFilterProcessor.decodeSampledBitmap(f, maxDimension = 720)
+                } else {
+                    null
+                }
+            }.getOrNull()
+        }
+        val oldPreview = adjustmentPreviewBitmap
+        val oldBase = adjustmentBaseBitmap
+        adjustmentBaseBitmap = loaded
+        adjustmentPreviewBitmap = null
+        if (oldPreview != null && !oldPreview.isRecycled && oldPreview !== oldBase) {
+            oldPreview.recycle()
+        }
+        if (oldBase != null && !oldBase.isRecycled && oldBase !== loaded) {
+            oldBase.recycle()
+        }
+    }
+
+    LaunchedEffect(showAdjustmentsPanel, adjustmentBaseBitmap, pendingAdjustments, currentPage?.filterType) {
+        if (!showAdjustmentsPanel) return@LaunchedEffect
+        val base = adjustmentBaseBitmap ?: return@LaunchedEffect
+        if (base.isRecycled) return@LaunchedEffect
+        if (pendingAdjustments.isNeutral) {
+            val prev = adjustmentPreviewBitmap
+            adjustmentPreviewBitmap = null
+            if (prev != null && !prev.isRecycled && prev !== base) prev.recycle()
+            return@LaunchedEffect
+        }
+        val isBw = PageFilter.fromName(currentPage?.filterType) == PageFilter.BW_DOCUMENT
+        val adjSnapshot = pendingAdjustments
+        val rendered = withContext(Dispatchers.Default) {
+            if (base.isRecycled) null
+            else runCatching {
+                ImageFilterProcessor.applyAdjustments(base, adjSnapshot, isBlackAndWhiteMode = isBw)
+            }.getOrNull()
+        }
+        val prev = adjustmentPreviewBitmap
+        adjustmentPreviewBitmap = rendered
+        if (prev != null && !prev.isRecycled && prev !== base && prev !== rendered) {
+            prev.recycle()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            val prev = adjustmentPreviewBitmap
+            val base = adjustmentBaseBitmap
+            adjustmentPreviewBitmap = null
+            adjustmentBaseBitmap = null
+            if (prev != null && !prev.isRecycled && prev !== base) prev.recycle()
+            if (base != null && !base.isRecycled) base.recycle()
+        }
+    }
 
     LaunchedEffect(pages.size, initialPageIndex) {
         if (pages.isNotEmpty() && !didApplyInitialPage) {
@@ -1051,21 +1144,41 @@ fun DocumentDetailScreen(
                                 } else {
                                     page.imagePath
                                 }
-                                ZoomablePageImage(
-                                    imagePath = displayImagePath,
-                                    rotationDegrees = page.rotationDegrees,
-                                    contentDescription = "Trang ${pageIndex + 1}",
-                                    isCurrentPage = pageIndex == pagerState.currentPage,
-                                    knownImageWidth = page.imageWidth,
-                                    knownImageHeight = page.imageHeight,
-                                    overlayEnabled = isActivePage && state.overlayEnabled && currentHasValidBbox && !holdingCompareOriginal,
-                                    paragraphs = pageParagraphs,
-                                    selectedParagraphId = if (isActivePage) highlightedParagraphId else null,
-                                    highlightAsSpeaking = isReadAlongOverlay,
-                                    onParagraphTap = { paragraph ->
-                                        viewModel.handleOverlayParagraphTap(paragraph.id)
+                                if (isActivePage && showAdjustmentsPanel &&
+                                    adjustmentPreviewBitmap != null &&
+                                    !adjustmentPreviewBitmap!!.isRecycled &&
+                                    !holdingCompareOriginal
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Image(
+                                            bitmap = adjustmentPreviewBitmap!!.asImageBitmap(),
+                                            contentDescription = "Xem trước chỉnh sáng/nét trang ${pageIndex + 1}",
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
                                     }
-                                )
+                                } else {
+                                    ZoomablePageImage(
+                                        imagePath = displayImagePath,
+                                        rotationDegrees = page.rotationDegrees,
+                                        contentDescription = "Trang ${pageIndex + 1}",
+                                        isCurrentPage = pageIndex == pagerState.currentPage,
+                                        knownImageWidth = page.imageWidth,
+                                        knownImageHeight = page.imageHeight,
+                                        overlayEnabled = isActivePage && state.overlayEnabled && currentHasValidBbox && !holdingCompareOriginal,
+                                        paragraphs = pageParagraphs,
+                                        selectedParagraphId = if (isActivePage) highlightedParagraphId else null,
+                                        highlightAsSpeaking = isReadAlongOverlay,
+                                        onParagraphTap = { paragraph ->
+                                            viewModel.handleOverlayParagraphTap(paragraph.id)
+                                        }
+                                    )
+                                }
                             }
                             if (holdingCompareOriginal) {
                                 Surface(
@@ -1254,256 +1367,251 @@ fun DocumentDetailScreen(
                             }
                         }
 
-                        // Thanh công cụ bộ lọc & thao tác trang (ẩn tạm khi đang mở Live Caption Bar ở Read-Along để tối ưu diện tích trang gốc)
+                        // Thanh công cụ bộ lọc & thao tác trang (hoặc panel Chỉnh sáng/nét thủ công)
                         if (!isReadAlongOverlay) currentPage?.let { page ->
                             val activeFilter = PageFilter.fromName(page.filterType)
-                            Surface(
-                                color = MaterialTheme.colorScheme.surface,
-                                tonalElevation = 3.dp,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(top = 8.dp, bottom = 6.dp)
-                                ) {
-                                    LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 12.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        itemsIndexed(PageFilter.entries) { _, filter ->
-                                            FilterChip(
-                                                selected = activeFilter == filter,
-                                                onClick = { viewModel.applyFilter(page, filter) },
-                                                label = { Text(filter.shortLabel) }
-                                            )
-                                        }
+                            if (showAdjustmentsPanel) {
+                                PageImageAdjustmentsPanel(
+                                    adjustments = pendingAdjustments,
+                                    isBlackAndWhiteMode = activeFilter == PageFilter.BW_DOCUMENT,
+                                    isBusy = state.busyMessage != null || state.ocrProgress != null,
+                                    onAdjustmentsChange = { pendingAdjustments = it },
+                                    onReset = { pendingAdjustments = ImageAdjustments() },
+                                    onApply = {
+                                        val toApply = pendingAdjustments
+                                        showAdjustmentsPanel = false
+                                        viewModel.applyManualAdjustments(page, toApply)
+                                    },
+                                    onDismiss = {
+                                        showAdjustmentsPanel = false
                                     }
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                                    )
-                                    LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surface,
+                                    tonalElevation = 3.dp,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 8.dp, bottom = 6.dp)
                                     ) {
-                                        item {
-                                            TextButton(
-                                                onClick = { startRetakePage(page) },
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.CameraAlt,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 12.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            itemsIndexed(PageFilter.entries) { _, filter ->
+                                                FilterChip(
+                                                    selected = activeFilter == filter,
+                                                    onClick = {
+                                                        if (page.filterType != filter.name) {
+                                                            if (page.isStampedPage()) {
+                                                                pendingStampedAction =
+                                                                    PendingStampedOverwriteAction.ApplyFilter(page, filter)
+                                                            } else {
+                                                                viewModel.applyFilter(page, filter)
+                                                            }
+                                                        }
+                                                    },
+                                                    label = { Text(filter.shortLabel) }
                                                 )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Thay trang", maxLines = 1)
                                             }
                                         }
-                                        item {
-                                            TextButton(
-                                                onClick = { viewModel.rotatePage(page, clockwise = true) },
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.AutoMirrored.Rounded.RotateRight,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Xoay", maxLines = 1)
-                                            }
-                                        }
-                                        item {
-                                            TextButton(
-                                                onClick = { viewModel.applyFilterToAll(activeFilter) },
-                                                enabled = pages.size > 1,
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.AutoFixHigh,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Áp hết", maxLines = 1)
-                                            }
-                                        }
-                                        item {
-                                            TextButton(
-                                                onClick = { showInsertSheet = true },
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.PostAdd,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Chèn", maxLines = 1)
-                                            }
-                                        }
-                                        item {
-                                            TextButton(
-                                                onClick = { showSplitDialog = true },
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.CallSplit,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Tách", maxLines = 1)
-                                            }
-                                        }
-                                        item {
-                                            TextButton(
-                                                onClick = {
-                                                    savedSignatures = viewModel.listSavedSignatures()
-                                                    showSignatureSheet = true
-                                                },
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Draw,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Ký/Dấu", maxLines = 1)
-                                            }
-                                        }
-                                        if (page.imagePath.contains("_stamped_") &&
-                                            page.originalImagePath.isNotBlank() &&
-                                            page.originalImagePath != page.imagePath
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                                        )
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 4.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.fillMaxWidth()
                                         ) {
                                             item {
                                                 TextButton(
-                                                    onClick = { viewModel.restoreOriginalPage(page) },
+                                                    onClick = { showAdjustmentsPanel = true },
                                                     contentPadding = PaddingValues(horizontal = 6.dp)
                                                 ) {
                                                     Icon(
-                                                        imageVector = Icons.Rounded.Restore,
+                                                        imageVector = Icons.Rounded.Tune,
                                                         contentDescription = null,
                                                         modifier = Modifier.size(18.dp)
                                                     )
                                                     Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("Bỏ dấu", maxLines = 1)
+                                                    Text("Chỉnh sáng/nét", maxLines = 1)
                                                 }
                                             }
-                                        }
-                                        item {
-                                            TextButton(
-                                                onClick = {
-                                                    if (pages.size <= 1) {
-                                                        viewModel.notifyMessage(
-                                                            "Tài liệu cần ít nhất 2 trang để sắp xếp thứ tự."
-                                                        )
-                                                    } else {
-                                                        showReorderSheet = true
-                                                    }
-                                                },
-                                                enabled = pages.size > 1,
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.SwapVert,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Sắp xếp", maxLines = 1)
-                                            }
-                                        }
-                                        item {
-                                            TextButton(
-                                                onClick = { showInsertSheet = true },
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.PostAdd,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Chèn", maxLines = 1)
-                                            }
-                                        }
-                                        item {
-                                            TextButton(
-                                                onClick = { showSplitDialog = true },
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.CallSplit,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Tách", maxLines = 1)
-                                            }
-                                        }
-                                        item {
-                                            TextButton(
-                                                onClick = {
-                                                    savedSignatures = viewModel.listSavedSignatures()
-                                                    showSignatureSheet = true
-                                                },
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Draw,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Ký/Dấu", maxLines = 1)
-                                            }
-                                        }
-                                        if (page.imagePath.contains("_stamped_") &&
-                                            page.originalImagePath.isNotBlank() &&
-                                            page.originalImagePath != page.imagePath
-                                        ) {
                                             item {
                                                 TextButton(
-                                                    onClick = { viewModel.restoreOriginalPage(page) },
+                                                    onClick = {
+                                                        if (page.isStampedPage()) {
+                                                            pendingStampedAction =
+                                                                PendingStampedOverwriteAction.Rotate(page, clockwise = true)
+                                                        } else {
+                                                            viewModel.rotatePage(page, clockwise = true)
+                                                        }
+                                                    },
                                                     contentPadding = PaddingValues(horizontal = 6.dp)
                                                 ) {
                                                     Icon(
-                                                        imageVector = Icons.Rounded.Restore,
+                                                        imageVector = Icons.AutoMirrored.Rounded.RotateRight,
                                                         contentDescription = null,
                                                         modifier = Modifier.size(18.dp)
                                                     )
                                                     Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("Bỏ dấu", maxLines = 1)
+                                                    Text("Xoay", maxLines = 1)
                                                 }
                                             }
-                                        }
-                                        item {
-                                            TextButton(
-                                                onClick = {
-                                                    if (pages.size <= 1) {
-                                                        viewModel.notifyMessage(
-                                                            "Không thể xóa trang cuối cùng. Hãy chọn \"Xóa tài liệu\" ở menu góc trên."
-                                                        )
-                                                    } else {
-                                                        pageToDelete = page
-                                                    }
-                                                },
-                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            item {
+                                                TextButton(
+                                                    onClick = {
+                                                        val stampedCount = pages.count { it.isStampedPage() }
+                                                        if (stampedCount > 0) {
+                                                            pendingStampedAction =
+                                                                PendingStampedOverwriteAction.ApplyFilterAll(
+                                                                    filter = activeFilter,
+                                                                    stampedCount = stampedCount
+                                                                )
+                                                        } else {
+                                                            viewModel.applyFilterToAll(activeFilter)
+                                                        }
+                                                    },
+                                                    enabled = pages.size > 1,
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.AutoFixHigh,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Áp hết", maxLines = 1)
+                                                }
+                                            }
+                                            item {
+                                                TextButton(
+                                                    onClick = {
+                                                        savedSignatures = viewModel.listSavedSignatures()
+                                                        showSignatureSheet = true
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Draw,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Ký/Dấu", maxLines = 1)
+                                                }
+                                            }
+                                            if (page.isStampedPage() &&
+                                                page.originalImagePath.isNotBlank() &&
+                                                page.originalImagePath != page.imagePath
                                             ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.DeleteOutline,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Xóa", color = MaterialTheme.colorScheme.error, maxLines = 1)
+                                                item {
+                                                    TextButton(
+                                                        onClick = { viewModel.restoreOriginalPage(page) },
+                                                        contentPadding = PaddingValues(horizontal = 6.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Restore,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                        Text("Bỏ dấu", maxLines = 1)
+                                                    }
+                                                }
+                                            }
+                                            item {
+                                                TextButton(
+                                                    onClick = { startRetakePage(page) },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.CameraAlt,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Thay trang", maxLines = 1)
+                                                }
+                                            }
+                                            item {
+                                                TextButton(
+                                                    onClick = { showInsertSheet = true },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.PostAdd,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Chèn", maxLines = 1)
+                                                }
+                                            }
+                                            item {
+                                                TextButton(
+                                                    onClick = {
+                                                        if (pages.size <= 1) {
+                                                            viewModel.notifyMessage(
+                                                                "Tài liệu cần ít nhất 2 trang để sắp xếp thứ tự."
+                                                            )
+                                                        } else {
+                                                            showReorderSheet = true
+                                                        }
+                                                    },
+                                                    enabled = pages.size > 1,
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.SwapVert,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Sắp xếp", maxLines = 1)
+                                                }
+                                            }
+                                            item {
+                                                TextButton(
+                                                    onClick = { showSplitDialog = true },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.CallSplit,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Tách", maxLines = 1)
+                                                }
+                                            }
+                                            item {
+                                                TextButton(
+                                                    onClick = {
+                                                        if (pages.size <= 1) {
+                                                            viewModel.notifyMessage(
+                                                                "Không thể xóa trang cuối cùng. Hãy chọn \"Xóa tài liệu\" ở menu góc trên."
+                                                            )
+                                                        } else {
+                                                            pageToDelete = page
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.DeleteOutline,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Xóa", color = MaterialTheme.colorScheme.error, maxLines = 1)
+                                                }
                                             }
                                         }
                                     }
@@ -1712,6 +1820,8 @@ fun DocumentDetailScreen(
         ExportDocumentSheet(
             documentTitle = state.document!!.title,
             hasAnyOcr = hasAnyOcr,
+            pageCount = pages.size,
+            currentPageNumber = safeCurrentIndex + 1,
             englishStudyAddonEnabled = state.settings.englishStudyAddonEnabled,
             defaultQualityPreset = state.settings.pdfQualityPreset,
             safDefaultFolderLabel = state.settings.safDefaultFolderLabel,
@@ -1725,19 +1835,86 @@ fun DocumentDetailScreen(
                 showExportSheet = false
                 viewModel.exportDocument(format, preset)
             },
-            onSaveToSafDefault = { preset ->
+            onSelectFormatWithOptions = { format, preset, options ->
                 showExportSheet = false
-                viewModel.saveDocumentToDefaultSaf(preset)
+                viewModel.exportDocument(format, preset, options)
             },
-            onSaveViaSafPicker = { preset ->
+            onSaveToSafDefault = { preset, options ->
                 showExportSheet = false
-                viewModel.prepareSafPickerExport(preset)
+                viewModel.saveDocumentToDefaultSaf(preset, options)
             },
-            onUploadToCloud = { provider, preset ->
+            onSaveViaSafPicker = { preset, options ->
                 showExportSheet = false
-                viewModel.uploadDocumentToCloud(provider, preset)
+                viewModel.prepareSafPickerExport(preset, options)
+            },
+            onUploadToCloud = { provider, preset, options ->
+                showExportSheet = false
+                viewModel.uploadDocumentToCloud(provider, preset, options)
+            },
+            onSaveCurrentPageToGallery = currentPage?.let { target ->
+                {
+                    showExportSheet = false
+                    viewModel.savePageToGallery(target)
+                }
+            },
+            onSaveAllPagesToGallery = {
+                showExportSheet = false
+                viewModel.saveAllPagesToGallery()
+            },
+            onShareLongImage = { preset ->
+                showExportSheet = false
+                viewModel.exportLongImage(qualityPreset = preset, saveToGallery = false)
+            },
+            onSaveLongImageToGallery = { preset ->
+                showExportSheet = false
+                viewModel.exportLongImage(qualityPreset = preset, saveToGallery = true)
             },
             onDismiss = { showExportSheet = false }
+        )
+    }
+
+    pendingStampedAction?.let { action ->
+        val (dialogTitle, dialogMessage) = when (action) {
+            is PendingStampedOverwriteAction.ApplyFilter -> {
+                "Trang đã có chữ ký / con dấu" to
+                    "Đổi bộ lọc sang \"${action.filter.shortLabel}\" sẽ vẽ lại trang ${action.page.pageIndex + 1} từ ảnh gốc và làm mất chữ ký / con dấu hiện tại. Bạn có chắc muốn tiếp tục?"
+            }
+            is PendingStampedOverwriteAction.ApplyFilterAll -> {
+                "Cảnh báo mất chữ ký / con dấu" to
+                    "Có ${action.stampedCount} trang đã đóng dấu hoặc ký tên. Áp dụng bộ lọc \"${action.filter.shortLabel}\" cho tất cả sẽ làm mất chữ ký / con dấu trên các trang đó. Bạn có chắc muốn tiếp tục?"
+            }
+            is PendingStampedOverwriteAction.Rotate -> {
+                "Trang đã có chữ ký / con dấu" to
+                    "Xoay trang ${action.page.pageIndex + 1} sẽ vẽ lại từ ảnh gốc và làm mất chữ ký / con dấu hiện tại. Bạn có chắc muốn tiếp tục?"
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { pendingStampedAction = null },
+            title = { Text(dialogTitle) },
+            text = { Text(dialogMessage) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val confirmed = action
+                        pendingStampedAction = null
+                        when (confirmed) {
+                            is PendingStampedOverwriteAction.ApplyFilter ->
+                                viewModel.applyFilter(confirmed.page, confirmed.filter)
+                            is PendingStampedOverwriteAction.ApplyFilterAll ->
+                                viewModel.applyFilterToAll(confirmed.filter)
+                            is PendingStampedOverwriteAction.Rotate ->
+                                viewModel.rotatePage(confirmed.page, confirmed.clockwise)
+                        }
+                    }
+                ) {
+                    Text("Tiếp tục", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingStampedAction = null }) {
+                    Text("Hủy")
+                }
+            }
         )
     }
 
