@@ -14,8 +14,8 @@ import java.text.Normalizer
 class AppDatabaseMigrationTest {
 
     @Test
-    fun databaseVersionIsThreeWithCompleteMigrations1To2And2To3() {
-        assertEquals(3, AppDatabase.SCHEMA_VERSION)
+    fun databaseVersionIsFourWithCompleteMigrations1To4() {
+        assertEquals(4, AppDatabase.SCHEMA_VERSION)
         val sql12 = AppDatabase.MIGRATION_1_2_SQL
         assertEquals(6, sql12.size)
         assertTrue(sql12.contains("ALTER TABLE pages ADD COLUMN qualityScore INTEGER NOT NULL DEFAULT -1"))
@@ -34,6 +34,65 @@ class AppDatabaseMigrationTest {
         assertTrue(AppDatabase.CREATE_PARAGRAPHS_FTS_SQL.contains("notindexed=`paragraphId`"))
         assertTrue(AppDatabase.CREATE_PARAGRAPHS_DELETE_TRIGGER_SQL.contains("paragraphs_ad"))
         assertEquals(2, AppDatabase.MIGRATION_2_3_SQL.size)
+
+        assertEquals(3, AppDatabase.MIGRATION_3_4.startVersion)
+        assertEquals(4, AppDatabase.MIGRATION_3_4.endVersion)
+        assertTrue(AppDatabase.CREATE_VOCAB_NEW_SQL.contains("`normalizedWord` TEXT NOT NULL"))
+        assertTrue(AppDatabase.CREATE_VOCAB_NEW_SQL.contains("`easeFactor` REAL NOT NULL"))
+        assertTrue(AppDatabase.CREATE_VOCAB_NEW_SQL.contains("`intervalDays` INTEGER NOT NULL"))
+        assertTrue(AppDatabase.CREATE_VOCAB_NEW_SQL.contains("`lapses` INTEGER NOT NULL"))
+        assertTrue(AppDatabase.MIGRATION_3_4_INDEX_SQL.any { it.contains("UNIQUE INDEX") && it.contains("normalizedWord") })
+    }
+
+    @Test
+    fun migrateVocabV3ToV4DeduplicatesCaseInsensitiveRowsAndKeepsBestProgress() {
+        val deduped = AppDatabase.deduplicateLegacyVocabRows(
+            listOf(
+                AppDatabase.Companion.LegacyVocabRow(
+                    id = "old_1",
+                    word = "  Resilient ",
+                    meaning = "nghĩa cũ",
+                    ipa = "/rɪˈzɪl.jənt/",
+                    contextSentence = "",
+                    documentId = "doc_a",
+                    createdAt = 1_000L,
+                    reviewCount = -2,
+                    nextReviewAt = 5_000L
+                ),
+                AppDatabase.Companion.LegacyVocabRow(
+                    id = "old_2",
+                    word = "resilient",
+                    meaning = "kiên cường",
+                    ipa = "",
+                    contextSentence = "Teams stay resilient.",
+                    documentId = null,
+                    createdAt = 2_000L,
+                    reviewCount = 3,
+                    nextReviewAt = 9_000L
+                ),
+                AppDatabase.Companion.LegacyVocabRow(
+                    id = "old_3",
+                    word = "Eloquent",
+                    meaning = "hùng hồn",
+                    ipa = "",
+                    contextSentence = "",
+                    documentId = null,
+                    createdAt = 3_000L,
+                    reviewCount = 1,
+                    nextReviewAt = 10_000L
+                )
+            )
+        )
+
+        assertEquals(2, deduped.size)
+        val resilient = deduped.first { it.normalizedWord == "resilient" }
+        assertEquals("old_2", resilient.id)
+        assertEquals(3, resilient.reviewCount)
+        assertEquals("/rɪˈzɪl.jənt/", resilient.ipa)
+        assertEquals("doc_a", resilient.documentId)
+        assertEquals(2.5f, resilient.easeFactor, 0.001f)
+        assertEquals(0, resilient.intervalDays)
+        assertEquals(0, resilient.lapses)
     }
 
     @Test

@@ -1,6 +1,7 @@
 package com.smartscan.reader
 
 import android.app.Application
+import androidx.room.withTransaction
 import com.smartscan.reader.data.local.AppDatabase
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.remote.GeminiClient
@@ -31,6 +32,7 @@ import com.smartscan.reader.domain.scanner.SignatureStore
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.share.IncomingShareHandler
 import com.smartscan.reader.domain.study.EnglishTextLessonImporter
+import com.smartscan.reader.domain.study.WebArticleLessonImporter
 import com.smartscan.reader.domain.translate.HybridTranslationService
 import com.smartscan.reader.domain.translate.OfflineTranslator
 import com.smartscan.reader.domain.translate.OfflineTranslatorFactory
@@ -173,8 +175,15 @@ class AppContainer(application: Application) {
             documentDao = database.documentDao(),
             ocrDao = database.ocrDao(),
             documentsRootDir = documentsRootDir,
-            pdfBuilder = pdfBuilder
+            pdfBuilder = pdfBuilder,
+            runInTransaction = { block ->
+                database.withTransaction { block() }
+            }
         )
+    }
+
+    val webArticleLessonImporter: WebArticleLessonImporter by lazy {
+        WebArticleLessonImporter(textLessonImporter = englishTextLessonImporter)
     }
 
     val documentRepository: DocumentRepository by lazy {

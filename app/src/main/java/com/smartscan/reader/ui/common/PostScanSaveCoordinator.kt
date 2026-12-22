@@ -40,7 +40,7 @@ class PostScanSaveCoordinator(
     private val ocrRepository: OcrRepository,
     private val settingsDataStore: SettingsDataStore,
     private val searchablePdfExporter: SearchablePdfExporter,
-    private val safStorageConnector: SafStorageConnector,
+    private val safStorageConnector: SafStorageConnector? = null,
     private val cloudUploadManager: CloudUploadManager,
     private val exportsDir: File
 ) {
@@ -112,9 +112,12 @@ class PostScanSaveCoordinator(
             }
 
             PostScanDestination.SafDefaultFolder -> {
+                val connector = requireNotNull(safStorageConnector) {
+                    "Bộ lưu trữ thiết bị (SAF) chưa sẵn sàng."
+                }
                 val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
                 onProgress("Đang lưu vào thư mục máy...")
-                val saved = safStorageConnector.saveFileToTreeUri(
+                val saved = connector.saveFileToTreeUri(
                     treeUriString = settings.safDefaultTreeUri,
                     sourceFile = prepared.file,
                     desiredFileName = prepared.suggestedFileName

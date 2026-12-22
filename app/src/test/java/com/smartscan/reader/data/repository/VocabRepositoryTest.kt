@@ -30,23 +30,53 @@ class VocabRepositoryTest {
 
         override suspend fun getById(id: String): VocabEntity? = state.value[id]
 
-        override suspend fun findByWordIgnoreCase(word: String): VocabEntity? {
-            return state.value.values.firstOrNull { it.word.equals(word, ignoreCase = true) }
+        override suspend fun findByNormalizedWord(normalizedWord: String): VocabEntity? {
+            return state.value.values.firstOrNull { it.normalizedWord == normalizedWord }
+        }
+
+        override suspend fun getAllNormalizedWords(): List<String> {
+            return state.value.values.map { it.normalizedWord }
         }
 
         override suspend fun getAll(): List<VocabEntity> = state.value.values.sortedByDescending { it.createdAt }
 
+        var failOnUpsert: Throwable? = null
+        var upsertAllCalls: Int = 0
+
         override suspend fun upsert(entry: VocabEntity) {
+            failOnUpsert?.let { throw it }
             state.value = state.value + (entry.id to entry)
+        }
+
+        override suspend fun upsertAll(entries: List<VocabEntity>) {
+            upsertAllCalls++
+            val next = state.value.toMutableMap()
+            entries.forEach { next[it.id] = it }
+            state.value = next
         }
 
         override suspend fun deleteById(id: String) {
             state.value = state.value - id
         }
 
-        override suspend fun updateReviewProgress(id: String, reviewCount: Int, nextReviewAt: Long) {
+        override suspend fun updateReviewProgress(
+            id: String,
+            reviewCount: Int,
+            nextReviewAt: Long,
+            easeFactor: Float,
+            intervalDays: Int,
+            lapses: Int
+        ) {
             val current = state.value[id] ?: return
-            state.value = state.value + (id to current.copy(reviewCount = reviewCount, nextReviewAt = nextReviewAt))
+            state.value = state.value + (
+                id to current.copy(
+                    reviewCount = reviewCount,
+                    nextReviewAt = nextReviewAt,
+                    easeFactor = easeFactor,
+                    intervalDays = intervalDays,
+                    lapses = lapses
+                )
+            )
         }
 
         override suspend fun count(): Int = state.value.size
@@ -78,6 +108,7 @@ class VocabRepositoryTest {
         ).getOrThrow()
 
         assertEquals(first.id, updated.id)
+        assertEquals("ephemeral", updated.normalizedWord)
         assertEquals(1, repo.count())
         assertEquals("phù du, ngắn ngủi", updated.meaning)
         assertEquals("/ɪˈfem.ər.əl/", updated.ipa)
@@ -86,10 +117,10 @@ class VocabRepositoryTest {
     }
 
     @Test
-    fun recordReviewUpdatesSpacedRepetitionIntervals() = runTest {
+    fun recordReviewUpdatesSm2FourGradeIntervalsAndClampsNegativeReviewCount() = runTest {
         val dao = FakeVocabDao()
         val now = 1_000_000L
-        val dayMs = 24L * 60L * 60L * 1000L
+        val dayMs = Sm2Scheduler.DAY_MS
         val repo = VocabRepository(
             vocabDao = dao,
             idGenerator = { "v1" },
@@ -98,25 +129,54 @@ class VocabRepositoryTest {
 
         val saved = repo.saveWord("insight", "sự thấu hiểu").getOrThrow()
         assertEquals(0, saved.reviewCount)
+        assertEquals(2.5f, saved.easeFactor, 0.001f)
+        val previews = Sm2Scheduler.previewLabels(saved, now)
+        assertEquals("10 phút", previews[ReviewGrade.AGAIN])
+        assertEquals("1 ngày", previews[ReviewGrade.HARD])
+        assertEquals("3 ngày", previews[ReviewGrade.GOOD])
+        assertEquals("6 ngày", previews[ReviewGrade.EASY])
 
-        // Nhớ lần 1 -> +1 ngày
-        val r1 = repo.recordReview(saved.id, remembered = true).getOrThrow()
+        // Nhấn GOOD lần 1 -> +3 ngày, giữ ease 2.5
+        val r1 = repo.recordReview(saved.id, ReviewGrade.GOOD).getOrThrow()
         assertEquals(1, r1.reviewCount)
-        assertEquals(now + 1 * dayMs, r1.nextReviewAt)
+        assertEquals(3, r1.intervalDays)
+        assertEquals(now + 3 * dayMs, r1.nextReviewAt)
 
-        // Nhớ lần 2 -> +3 ngày
-        val r2 = repo.recordReview(saved.id, remembered = true).getOrThrow()
+        // Nhấn EASY lần 2 -> interval tăng mạnh, easeFactor tăng
+        val r2 = repo.recordReview(saved.id, ReviewGrade.EASY).getOrThrow()
         assertEquals(2, r2.reviewCount)
-        assertEquals(now + 3 * dayMs, r2.nextReviewAt)
+        assertTrue(r2.intervalDays >= 10)
+        assertTrue(r2.easeFactor > r1.easeFactor)
 
-        // Quên ("Ôn lại") -> reset count = 0 và hẹn sau 10 phút
-        val reset = repo.recordReview(saved.id, remembered = false).getOrThrow()
+        // Nhấn HARD lần 3 -> easeFactor giảm nhẹ nhưng vẫn >= 1.3
+        val r3 = repo.recordReview(saved.id, ReviewGrade.HARD).getOrThrow()
+        assertEquals(3, r3.reviewCount)
+        assertTrue(r3.easeFactor < r2.easeFactor && r3.easeFactor >= Sm2Scheduler.MIN_EASE_FACTOR)
+
+        // Quên ("AGAIN") -> reset reviewCount = 0, intervalDays = 0, lapses++ và hẹn 10 phút
+        val reset = repo.recordReview(saved.id, ReviewGrade.AGAIN).getOrThrow()
         assertEquals(0, reset.reviewCount)
-        assertTrue(reset.nextReviewAt > now && reset.nextReviewAt < now + dayMs)
+        assertEquals(0, reset.intervalDays)
+        assertEquals(1, reset.lapses)
+        assertEquals(now + 10 * Sm2Scheduler.MINUTE_MS, reset.nextReviewAt)
+
+        // DB cũ lỡ có reviewCount âm -> phải coerceAtLeast(0)
+        dao.upsert(saved.copy(id = "neg", word = "negative", normalizedWord = "negative", reviewCount = -5))
+        val negRes = repo.recordReview("neg", ReviewGrade.HARD).getOrThrow()
+        assertEquals(1, negRes.reviewCount)
     }
 
     @Test
-    fun importVocabItems_skipsDuplicatesAndBlankRows() = runTest {
+    fun saveWordWrapsDatabaseErrorInRunCatching() = runTest {
+        val dao = FakeVocabDao().apply { failOnUpsert = IllegalStateException("disk full") }
+        val repo = VocabRepository(vocabDao = dao, idGenerator = { "id1" }, clock = { 10L })
+        val result = repo.saveWord("resilient", "kiên cường")
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull()?.message?.contains("disk full") == true)
+    }
+
+    @Test
+    fun importVocabItems_usesBatchUpsertAndSkipsDuplicatesAndBlankRows() = runTest {
         val dao = FakeVocabDao()
         var seq = 0
         val repo = VocabRepository(
@@ -142,6 +202,7 @@ class VocabRepositoryTest {
         assertEquals(2, result.skippedDuplicateCount)
         assertEquals(2, result.invalidRowCount)
         assertEquals(3, repo.count())
+        assertEquals(1, dao.upsertAllCalls)
         // Không ghi đè nghĩa cũ của từ đã tồn tại
         assertEquals("kiên cường", dao.findByWordIgnoreCase("resilient")?.meaning)
     }

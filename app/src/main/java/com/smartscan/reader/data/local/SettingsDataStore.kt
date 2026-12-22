@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -121,7 +122,9 @@ data class AppSettings(
     val lastUpdateCheckMs: Long = 0L,
     val skippedUpdateVersion: String = "",
     val englishStudyAddonEnabled: Boolean = false,
-    val hasCompletedOnboarding: Boolean = false
+    val hasCompletedOnboarding: Boolean = false,
+    val studyStreakCount: Int = 0,
+    val studyLastDateEpochDay: Long = -1L
 ) {
     fun cloudAccountFor(provider: CloudProviderType): CloudAccountConfig {
         return cloudAccounts.firstOrNull { it.provider == provider }
@@ -289,7 +292,9 @@ class SettingsDataStore(
                 lastUpdateCheckMs = prefs[KEY_LAST_UPDATE_CHECK_MS] ?: 0L,
                 skippedUpdateVersion = prefs[KEY_SKIPPED_UPDATE_VERSION].orEmpty().trim(),
                 englishStudyAddonEnabled = prefs[KEY_ENGLISH_STUDY_ADDON_ENABLED] ?: false,
-                hasCompletedOnboarding = prefs[KEY_HAS_COMPLETED_ONBOARDING] ?: false
+                hasCompletedOnboarding = prefs[KEY_HAS_COMPLETED_ONBOARDING] ?: false,
+                studyStreakCount = (prefs[KEY_STUDY_STREAK_COUNT] ?: 0).coerceAtLeast(0),
+                studyLastDateEpochDay = prefs[KEY_STUDY_LAST_DATE_EPOCH_DAY] ?: -1L
             )
         }
 
@@ -736,6 +741,20 @@ class SettingsDataStore(
         }
     }
 
+    suspend fun recordStudyReviewActivity(
+        epochDay: Long = java.time.LocalDate.now().toEpochDay()
+    ): Int {
+        var nextStreak = 1
+        dataStore.edit { prefs ->
+            val currentCount = (prefs[KEY_STUDY_STREAK_COUNT] ?: 0).coerceAtLeast(0)
+            val lastDay = prefs[KEY_STUDY_LAST_DATE_EPOCH_DAY] ?: -1L
+            nextStreak = computeNextStreak(currentCount, lastDay, epochDay)
+            prefs[KEY_STUDY_STREAK_COUNT] = nextStreak
+            prefs[KEY_STUDY_LAST_DATE_EPOCH_DAY] = epochDay
+        }
+        return nextStreak
+    }
+
     suspend fun setReaderFontSizeSp(sizeSp: Float) {
         dataStore.edit { prefs ->
             prefs[KEY_READER_FONT_SIZE_SP] = sizeSp.coerceIn(
@@ -798,6 +817,32 @@ class SettingsDataStore(
         private val KEY_SKIPPED_UPDATE_VERSION = stringPreferencesKey("skipped_update_version")
         private val KEY_ENGLISH_STUDY_ADDON_ENABLED = booleanPreferencesKey("english_study_addon_enabled")
         private val KEY_HAS_COMPLETED_ONBOARDING = booleanPreferencesKey("has_completed_onboarding")
+        private val KEY_STUDY_STREAK_COUNT = intPreferencesKey("study_streak_count")
+        private val KEY_STUDY_LAST_DATE_EPOCH_DAY = longPreferencesKey("study_last_date_epoch_day")
+
+        fun computeNextStreak(currentStreak: Int, lastEpochDay: Long, todayEpochDay: Long): Int {
+            val safeCurrent = currentStreak.coerceAtLeast(0)
+            return when {
+                lastEpochDay == todayEpochDay -> maxOf(1, safeCurrent)
+                lastEpochDay == todayEpochDay - 1L -> safeCurrent + 1
+                lastEpochDay > todayEpochDay -> maxOf(1, safeCurrent)
+                else -> 1
+            }
+        }
+
+        fun resolveDisplayedStreak(
+            streakCount: Int,
+            lastEpochDay: Long,
+            todayEpochDay: Long = java.time.LocalDate.now().toEpochDay()
+        ): Int {
+            val safeCount = streakCount.coerceAtLeast(0)
+            if (safeCount == 0 || lastEpochDay < 0L) return 0
+            return if (lastEpochDay == todayEpochDay || lastEpochDay == todayEpochDay - 1L) {
+                safeCount
+            } else {
+                0
+            }
+        }
 
         fun sanitizeModelName(raw: String?): String {
             val cleaned = raw?.trim()?.removePrefix("models/")?.trim().orEmpty()

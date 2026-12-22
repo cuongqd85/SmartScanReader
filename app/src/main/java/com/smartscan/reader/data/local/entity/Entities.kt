@@ -187,18 +187,30 @@ data class TranslationCacheEntity(
     ],
     indices = [
         Index(value = ["documentId"]),
-        Index(value = ["word"]),
+        Index(value = ["normalizedWord"], unique = true),
         Index(value = ["nextReviewAt"])
     ]
 )
 data class VocabEntity(
     @PrimaryKey val id: String,
     val word: String,
+    val normalizedWord: String = normalizeWord(word),
     val meaning: String,
     val ipa: String = "",
     val contextSentence: String = "",
     val documentId: String? = null,
     val createdAt: Long,
     val reviewCount: Int = 0,
-    val nextReviewAt: Long = 0L
-)
+    val nextReviewAt: Long = 0L,
+    val easeFactor: Float = DEFAULT_EASE_FACTOR,
+    val intervalDays: Int = 0,
+    val lapses: Int = 0
+) {
+    companion object {
+        const val DEFAULT_EASE_FACTOR = 2.5f
+
+        fun normalizeWord(raw: String): String {
+            return raw.trim().lowercase(java.util.Locale.ROOT)
+        }
+    }
+}

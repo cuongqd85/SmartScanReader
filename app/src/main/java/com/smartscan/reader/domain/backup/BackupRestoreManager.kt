@@ -84,7 +84,10 @@ data class VocabBackupItem(
     val documentId: String? = null,
     val createdAt: Long = 0L,
     val reviewCount: Int = 0,
-    val nextReviewAt: Long = 0L
+    val nextReviewAt: Long = 0L,
+    val easeFactor: Float = VocabEntity.DEFAULT_EASE_FACTOR,
+    val intervalDays: Int = 0,
+    val lapses: Int = 0
 )
 
 @Serializable
@@ -886,13 +889,17 @@ class BackupRestoreManager(
                         VocabEntity(
                             id = item.id.ifBlank { UUID.randomUUID().toString() },
                             word = cleanWord,
+                            normalizedWord = VocabEntity.normalizeWord(cleanWord),
                             meaning = cleanMeaning,
                             ipa = item.ipa.trim(),
                             contextSentence = item.contextSentence.trim(),
                             documentId = safeDocumentId,
                             createdAt = if (item.createdAt > 0L) item.createdAt else clock(),
                             reviewCount = item.reviewCount.coerceAtLeast(0),
-                            nextReviewAt = item.nextReviewAt.coerceAtLeast(0L)
+                            nextReviewAt = item.nextReviewAt.coerceAtLeast(0L),
+                            easeFactor = item.easeFactor.coerceIn(1.3f, 3.5f),
+                            intervalDays = item.intervalDays.coerceAtLeast(0),
+                            lapses = item.lapses.coerceAtLeast(0)
                         )
                     )
                     vocabAdded++
@@ -1317,8 +1324,11 @@ class BackupRestoreManager(
             contextSentence = contextSentence,
             documentId = documentId,
             createdAt = createdAt,
-            reviewCount = reviewCount,
-            nextReviewAt = nextReviewAt
+            reviewCount = reviewCount.coerceAtLeast(0),
+            nextReviewAt = nextReviewAt.coerceAtLeast(0L),
+            easeFactor = easeFactor,
+            intervalDays = intervalDays.coerceAtLeast(0),
+            lapses = lapses.coerceAtLeast(0)
         )
 
         fun TranslationCacheEntity.toBackupItem(): TranslationCacheBackupItem =

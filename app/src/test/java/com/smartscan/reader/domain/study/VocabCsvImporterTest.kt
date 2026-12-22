@@ -83,4 +83,27 @@ class VocabCsvImporterTest {
         assertEquals(0, parsed.items.size)
         assertEquals(0, parsed.invalidRowCount)
     }
+
+    @Test
+    fun parse_supportsSemicolonDelimiter_leadingSpaceBeforeQuote_andChecksLooksLikeIpa() {
+        val semicolonCsv = "word;meaning;ipa;context\r\n" +
+            "  \"resilient\"; \"kiên cường; bền bỉ\";\"/rɪˈzɪl.jənt/\";\"She stayed resilient.\"\r\n"
+        val parsedSemi = VocabCsvImporter.parse(semicolonCsv, fileName = "vn_excel.csv")
+        assertEquals(';', parsedSemi.detectedDelimiter)
+        assertTrue(parsedSemi.hadHeader)
+        assertEquals(1, parsedSemi.items.size)
+        assertEquals("resilient", parsedSemi.items[0].word)
+        assertEquals("kiên cường; bền bỉ", parsedSemi.items[0].meaning)
+        assertEquals("/rɪˈzɪl.jənt/", parsedSemi.items[0].ipa)
+
+        // Headerless >= 4 cột: chỉ gán ipa khi cột thực sự khớp looksLikeIpa(...)
+        val headerless = "insight,sự thấu hiểu,A deep insight helps teams.,Unit 2\n" +
+            "eloquent,hùng hồn,/ˈel.ə.kwənt/,An eloquent speech.\n"
+        val parsedHeaderless = VocabCsvImporter.parse(headerless, fileName = "raw.csv")
+        assertEquals(2, parsedHeaderless.items.size)
+        assertEquals("", parsedHeaderless.items[0].ipa)
+        assertTrue(parsedHeaderless.items[0].contextSentence.contains("A deep insight"))
+        assertEquals("/ˈel.ə.kwənt/", parsedHeaderless.items[1].ipa)
+        assertEquals("An eloquent speech.", parsedHeaderless.items[1].contextSentence)
+    }
 }

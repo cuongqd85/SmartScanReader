@@ -3,6 +3,9 @@ package com.smartscan.reader.domain.tts
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
@@ -14,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -119,13 +123,220 @@ private sealed interface ReplayRequest {
     ) : ReplayRequest
 }
 
-class EnglishTtsManager(
-    context: Context,
-    private val aiVoiceManager: AiVoiceTtsManager? = null,
-    private val settingsProvider: (suspend () -> AppSettings)? = null,
-    private val managerScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-) {
+interface TtsAudioFocusController {
+    fun requestFocus(onFocusLost: () -> Unit): Boolean
+    fun abandonFocus()
+}
+
+class AndroidTtsAudioFocusController(
+    context: Context
+) : TtsAudioFocusController {
     private val appContext = context.applicationContext
+    private val lock = Any()
+    private var activeRequest: AudioFocusRequest? = null
+
+    private fun audioManager(): AudioManager? {
+        return runCatching {
+            appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }.getOrNull()
+    }
+
+    override fun requestFocus(onFocusLost: () -> Unit): Boolean {
+        val manager = audioManager() ?: return true
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(attrs)
+            .setAcceptsDelayedFocusGain(false)
+            .setOnAudioFocusChangeListener { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                ) {
+                    onFocusLost()
+                }
+            }
+            .build()
+        val granted = runCatching {
+            manager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }.getOrDefault(true)
+        synchronized(lock) {
+            if (granted) {
+                activeRequest = request
+            } else {
+                activeRequest = null
+            }
+        }
+        return granted
+    }
+
+    override fun abandonFocus() {
+        val req = synchronized(lock) {
+            val existing = activeRequest
+            activeRequest = null
+            existing
+        } ?: return
+        val manager = audioManager() ?: return
+        runCatching { manager.abandonAudioFocusRequest(req) }
+    }
+}
+
+interface TtsUtteranceCallbacks {
+    fun onStart(utteranceId: String?)
+    fun onDone(utteranceId: String?)
+    fun onError(utteranceId: String?)
+    fun onStop(utteranceId: String?, interrupted: Boolean)
+}
+
+interface DeviceTtsEngine {
+    val defaultEngine: String?
+    val engines: List<TtsEngineInfo>
+    fun isLanguageAvailable(locale: Locale): Int
+    fun setLanguage(locale: Locale): Int
+    fun setSpeechRate(rate: Float): Int
+    fun setOnUtteranceListener(listener: TtsUtteranceCallbacks)
+    fun speak(text: String, queueMode: Int, utteranceId: String): Int
+    fun stop(): Int
+    fun shutdown()
+}
+
+private class AndroidDeviceTtsEngine(
+    private val tts: TextToSpeech
+) : DeviceTtsEngine {
+    override val defaultEngine: String?
+        get() = runCatching { tts.defaultEngine }.getOrNull()
+
+    override val engines: List<TtsEngineInfo>
+        get() = runCatching {
+            tts.engines.orEmpty().mapNotNull { info ->
+                val pkg = info.name?.trim().orEmpty()
+                if (pkg.isEmpty()) null
+                else TtsEngineInfo(
+                    packageName = pkg,
+                    label = info.label?.trim().takeUnless { it.isNullOrBlank() } ?: pkg
+                )
+            }
+        }.getOrDefault(emptyList())
+
+    override fun isLanguageAvailable(locale: Locale): Int {
+        return runCatching { tts.isLanguageAvailable(locale) }
+            .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+    }
+
+    override fun setLanguage(locale: Locale): Int {
+        return runCatching { tts.setLanguage(locale) }
+            .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+    }
+
+    override fun setSpeechRate(rate: Float): Int {
+        return runCatching { tts.setSpeechRate(rate) }
+            .getOrDefault(TextToSpeech.ERROR)
+    }
+
+    override fun setOnUtteranceListener(listener: TtsUtteranceCallbacks) {
+        tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) = listener.onStart(utteranceId)
+            override fun onDone(utteranceId: String?) = listener.onDone(utteranceId)
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) = listener.onError(utteranceId)
+
+            override fun onError(utteranceId: String?, errorCode: Int) = listener.onError(utteranceId)
+            override fun onStop(utteranceId: String?, interrupted: Boolean) =
+                listener.onStop(utteranceId, interrupted)
+        })
+    }
+
+    override fun speak(text: String, queueMode: Int, utteranceId: String): Int {
+        return runCatching { tts.speak(text, queueMode, null, utteranceId) }
+            .getOrDefault(TextToSpeech.ERROR)
+    }
+
+    override fun stop(): Int = runCatching { tts.stop() }.getOrDefault(TextToSpeech.ERROR)
+
+    override fun shutdown() {
+        runCatching { tts.shutdown() }
+    }
+}
+
+fun interface DeviceTtsEngineFactory {
+    fun create(
+        packageName: String?,
+        onInit: (status: Int, engine: DeviceTtsEngine?) -> Unit
+    ): DeviceTtsEngine?
+}
+
+class EnglishTtsManager private constructor(
+    private val appContext: Context?,
+    private val aiVoiceManager: AiVoiceTtsManager?,
+    private val settingsProvider: (suspend () -> AppSettings)?,
+    private val managerScope: CoroutineScope,
+    private val audioFocusController: TtsAudioFocusController,
+    private val engineFactory: DeviceTtsEngineFactory,
+    private val systemDefaultEngineReader: () -> String?,
+    private val installedEnginesReader: () -> List<TtsEngineInfo>
+) {
+    constructor(
+        context: Context,
+        aiVoiceManager: AiVoiceTtsManager? = null,
+        settingsProvider: (suspend () -> AppSettings)? = null,
+        managerScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    ) : this(
+        appContext = context.applicationContext,
+        aiVoiceManager = aiVoiceManager,
+        settingsProvider = settingsProvider,
+        managerScope = managerScope,
+        audioFocusController = AndroidTtsAudioFocusController(context.applicationContext),
+        engineFactory = DeviceTtsEngineFactory { pkg, onInit ->
+            val appCtx = context.applicationContext
+            var holder: DeviceTtsEngine? = null
+            val listener = TextToSpeech.OnInitListener { status ->
+                onInit(status, holder)
+            }
+            val nativeTts = try {
+                if (pkg.isNullOrBlank()) TextToSpeech(appCtx, listener)
+                else TextToSpeech(appCtx, listener, pkg)
+            } catch (_: Throwable) {
+                null
+            }
+            nativeTts?.let { AndroidDeviceTtsEngine(it) }.also { holder = it }
+        },
+        systemDefaultEngineReader = {
+            try {
+                Settings.Secure.getString(context.applicationContext.contentResolver, "tts_default_synth")
+                    ?.takeIf { it.isNotBlank() }
+            } catch (_: Throwable) {
+                null
+            }
+        },
+        installedEnginesReader = { queryAndroidTtsEngines(context.applicationContext) }
+    )
+
+    internal object TestFactory {
+        fun forTesting(
+            aiVoiceManager: AiVoiceTtsManager? = null,
+            settingsProvider: (suspend () -> AppSettings)? = null,
+            managerScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            audioFocusController: TtsAudioFocusController,
+            engineFactory: DeviceTtsEngineFactory,
+            availableEngines: List<TtsEngineInfo> = listOf(
+                TtsEngineInfo(GOOGLE_TTS_PACKAGE, "Google Speech Services", isSystemDefault = true)
+            ),
+            defaultEngine: String? = GOOGLE_TTS_PACKAGE
+        ): EnglishTtsManager {
+            return EnglishTtsManager(
+                appContext = null,
+                aiVoiceManager = aiVoiceManager,
+                settingsProvider = settingsProvider,
+                managerScope = managerScope,
+                audioFocusController = audioFocusController,
+                engineFactory = engineFactory,
+                systemDefaultEngineReader = { defaultEngine },
+                installedEnginesReader = { availableEngines }
+            )
+        }
+    }
 
     private val _state = MutableStateFlow(TtsPlaybackState())
     val state: StateFlow<TtsPlaybackState> = _state.asStateFlow()
@@ -135,10 +346,13 @@ class EnglishTtsManager(
     val completedParagraphEvents: SharedFlow<String> = _completedParagraphEvents.asSharedFlow()
 
     @Volatile
-    private var tts: TextToSpeech? = null
+    private var tts: DeviceTtsEngine? = null
     @Volatile
     private var initializing = false
+    @Volatile
+    private var initGeneration: Long = 0L
     private val utteranceMeta = mutableMapOf<String, Pair<String?, String?>>() // utteranceId -> (paragraphId, sentenceId)
+    @Volatile
     private var lastUtteranceId: String? = null
     private var activeBatchParagraphId: String? = null
     private var pendingAction: (() -> Unit)? = null
@@ -160,38 +374,26 @@ class EnglishTtsManager(
     }
 
     fun getAvailableEngines(): List<TtsEngineInfo> {
-        val pm = appContext.packageManager
-        val intent = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
-        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.queryIntentServices(intent, 0)
-        }
-
         val defaultPkg = readSystemDefaultEngine(tts)
         val merged = linkedMapOf<String, TtsEngineInfo>()
 
-        resolved.forEach { info ->
-            val pkg = info.serviceInfo?.packageName?.trim().orEmpty()
+        installedEnginesReader().forEach { info ->
+            val pkg = info.packageName.trim()
             if (pkg.isNotEmpty()) {
-                val label = runCatching {
-                    info.loadLabel(pm).toString().trim()
-                }.getOrNull().takeUnless { it.isNullOrBlank() } ?: pkg
-                merged[pkg] = TtsEngineInfo(
+                merged[pkg] = info.copy(
                     packageName = pkg,
-                    label = label,
+                    label = info.label.trim().ifBlank { pkg },
                     isSystemDefault = pkg == defaultPkg
                 )
             }
         }
 
-        runCatching { tts?.engines.orEmpty() }.getOrDefault(emptyList()).forEach { engineInfo ->
-            val pkg = engineInfo.name?.trim().orEmpty()
+        tts?.engines.orEmpty().forEach { engineInfo ->
+            val pkg = engineInfo.packageName.trim()
             if (pkg.isNotEmpty() && !merged.containsKey(pkg)) {
                 merged[pkg] = TtsEngineInfo(
                     packageName = pkg,
-                    label = engineInfo.label?.trim().takeUnless { it.isNullOrBlank() } ?: pkg,
+                    label = engineInfo.label.trim().ifBlank { pkg },
                     isSystemDefault = pkg == defaultPkg
                 )
             }
@@ -249,6 +451,7 @@ class EnglishTtsManager(
     }
 
     fun setShadowingRepeat(repeatCount: RepeatCount) {
+        val wasPausing = _state.value.isShadowingPause
         _state.update { state ->
             state.copy(
                 shadowingRepeat = repeatCount,
@@ -256,7 +459,7 @@ class EnglishTtsManager(
                 isShadowingPause = if (repeatCount == RepeatCount.ONCE) false else state.isShadowingPause
             )
         }
-        if (repeatCount == RepeatCount.ONCE && _state.value.isShadowingPause) {
+        if (repeatCount == RepeatCount.ONCE && wasPausing) {
             // Hủy nhịp chờ nếu người dùng tắt lặp ngay lúc đang nghỉ
             stop()
         }
@@ -298,21 +501,27 @@ class EnglishTtsManager(
     }
 
     private fun reinitializeWithEngineSelection() {
+        cancelActivePlaybackInternals()
         synchronized(this) {
-            val savedPending = pendingAction
+            initGeneration++
+            activeReplayRequest = null
+            currentIteration = 0
+            pendingAction = null
             tts?.let {
                 runCatching { it.stop() }
                 runCatching { it.shutdown() }
             }
             tts = null
             initializing = false
-            pendingAction = savedPending
             _state.update {
                 it.copy(
                     isReady = false,
                     isSpeaking = false,
                     activeParagraphId = null,
                     activeSentenceId = null,
+                    currentRepeatIteration = 0,
+                    isShadowingPause = false,
+                    isSynthesizingAi = false,
                     errorMessage = null
                 )
             }
@@ -322,9 +531,11 @@ class EnglishTtsManager(
 
     private fun tryNextCandidateEngine(
         engines: List<TtsEngineInfo>,
-        allowFallbackToMissingData: Boolean
+        allowFallbackToMissingData: Boolean,
+        expectedInitGen: Long = initGeneration
     ) {
         val nextPkg = synchronized(this) {
+            if (expectedInitGen != initGeneration) return
             if (candidateEngineQueue.isEmpty()) {
                 if (allowFallbackToMissingData && bestFallbackPackage != null) {
                     val chosen = bestFallbackPackage
@@ -359,17 +570,25 @@ class EnglishTtsManager(
         }
 
         synchronized(this) {
+            if (expectedInitGen != initGeneration) return
             initializing = true
             currentAttemptPackage = nextPkg
         }
 
-        var createdHolder: TextToSpeech? = null
-        val listener = TextToSpeech.OnInitListener { status ->
-            val created = createdHolder
+        val createdHolder = engineFactory.create(nextPkg) { status, created ->
+            val staleInit = synchronized(this) { expectedInitGen != initGeneration }
+            if (staleInit) {
+                runCatching { created?.shutdown() }
+                return@create
+            }
             if (status != TextToSpeech.SUCCESS || created == null) {
                 runCatching { created?.shutdown() }
-                tryNextCandidateEngine(engines, allowFallbackToMissingData = true)
-                return@OnInitListener
+                tryNextCandidateEngine(
+                    engines = engines,
+                    allowFallbackToMissingData = true,
+                    expectedInitGen = expectedInitGen
+                )
+                return@create
             }
 
             val availability = evaluateEngineEnglishAvailability(created, _state.value.accent)
@@ -384,15 +603,29 @@ class EnglishTtsManager(
                     bestFallbackPackage = resolvedPkg
                 }
                 runCatching { created.shutdown() }
-                tryNextCandidateEngine(engines, allowFallbackToMissingData = true)
-                return@OnInitListener
+                tryNextCandidateEngine(
+                    engines = engines,
+                    allowFallbackToMissingData = true,
+                    expectedInitGen = expectedInitGen
+                )
+                return@create
             }
 
-            synchronized(this) {
-                initializing = false
-                tts = created
-                currentAttemptPackage = resolvedPkg
+            val committed = synchronized(this) {
+                if (expectedInitGen != initGeneration) {
+                    false
+                } else {
+                    initializing = false
+                    tts = created
+                    currentAttemptPackage = resolvedPkg
+                    true
+                }
             }
+            if (!committed) {
+                runCatching { created.shutdown() }
+                return@create
+            }
+
             setupEngine(created)
             val refreshedEngines = refreshAvailableEnginesInternal()
             val label = resolveEngineLabel(resolvedPkg, refreshedEngines)
@@ -412,34 +645,32 @@ class EnglishTtsManager(
             }
 
             val action = synchronized(this) {
-                val a = pendingAction
-                pendingAction = null
-                a
+                if (expectedInitGen != initGeneration) {
+                    null
+                } else {
+                    val a = pendingAction
+                    pendingAction = null
+                    a
+                }
             }
             if (!isMissing) {
                 action?.invoke()
             }
         }
 
-        createdHolder = try {
-            if (nextPkg.isNullOrBlank()) {
-                TextToSpeech(appContext, listener)
-            } else {
-                TextToSpeech(appContext, listener, nextPkg)
-            }
-        } catch (_: Throwable) {
-            null
-        }
-
         if (createdHolder == null) {
-            tryNextCandidateEngine(engines, allowFallbackToMissingData = true)
+            tryNextCandidateEngine(
+                engines = engines,
+                allowFallbackToMissingData = true,
+                expectedInitGen = expectedInitGen
+            )
         }
     }
 
-    private fun setupEngine(engine: TextToSpeech) {
+    private fun setupEngine(engine: DeviceTtsEngine) {
         applyLocale(engine, _state.value.accent)
         engine.setSpeechRate(_state.value.speechRate)
-        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+        engine.setOnUtteranceListener(object : TtsUtteranceCallbacks {
             override fun onStart(utteranceId: String?) {
                 val meta = utteranceId?.let { synchronized(utteranceMeta) { utteranceMeta[it] } }
                     ?: return
@@ -463,28 +694,23 @@ class EnglishTtsManager(
 
             override fun onDone(utteranceId: String?) {
                 val gen = playbackGeneration
-                val isFinal = utteranceId == null || utteranceId == lastUtteranceId
-                val completedParagraph = synchronized(utteranceMeta) {
+                val completedPair = synchronized(utteranceMeta) {
+                    val isFinal = utteranceId == null || utteranceId == lastUtteranceId
                     utteranceId?.let { utteranceMeta.remove(it) }
                     if (isFinal) {
                         val pId = activeBatchParagraphId
                         activeBatchParagraphId = null
-                        pId
+                        true to pId
                     } else {
-                        null
+                        false to null
                     }
                 }
-                if (isFinal) {
-                    handleUtteranceCompleted(gen = gen, completedParagraphId = completedParagraph)
+                if (completedPair.first) {
+                    handleUtteranceCompleted(gen = gen, completedParagraphId = completedPair.second)
                 }
             }
 
-            @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                handlePlaybackError(utteranceId)
-            }
-
-            override fun onError(utteranceId: String?, errorCode: Int) {
                 handlePlaybackError(utteranceId)
             }
 
@@ -496,6 +722,7 @@ class EnglishTtsManager(
                     }
                 }
                 if (!interrupted && shadowingJob?.isActive != true && aiSynthesisJob?.isActive != true) {
+                    audioFocusController.abandonFocus()
                     _state.update {
                         it.copy(
                             isSpeaking = false,
@@ -563,6 +790,7 @@ class EnglishTtsManager(
         // Kết thúc hoàn toàn
         activeReplayRequest = null
         currentIteration = 0
+        audioFocusController.abandonFocus()
         _state.update {
             it.copy(
                 isSpeaking = false,
@@ -578,14 +806,16 @@ class EnglishTtsManager(
         }
     }
 
-    private fun handlePlaybackError(utteranceId: String?) {
+    private fun handlePlaybackError(utteranceId: String?, customMessage: String? = null) {
         synchronized(utteranceMeta) {
             utteranceId?.let { utteranceMeta.remove(it) }
             activeBatchParagraphId = null
+            lastUtteranceId = null
         }
         activeReplayRequest = null
         currentIteration = 0
         shadowingJob?.cancel()
+        audioFocusController.abandonFocus()
         val engineLabel = _state.value.activeEngineLabel
         val current = tts
         val availability = current?.let { evaluateEngineEnglishAvailability(it, _state.value.accent) }
@@ -600,16 +830,16 @@ class EnglishTtsManager(
                 isSynthesizingAi = false,
                 hasEnglishVoice = !isMissing,
                 issueType = if (isMissing) TtsIssueType.MISSING_ENGLISH_DATA else TtsIssueType.PLAYBACK_ERROR,
-                errorMessage = if (isMissing) {
-                    buildMissingVoiceMessage(engineLabel)
-                } else {
-                    "Không thể phát âm đoạn văn bản này. Kiểm tra Cài đặt TTS nếu lỗi lặp lại."
+                errorMessage = when {
+                    isMissing -> buildMissingVoiceMessage(engineLabel)
+                    !customMessage.isNullOrBlank() -> customMessage
+                    else -> "Không thể phát âm đoạn văn bản này. Kiểm tra Cài đặt TTS nếu lỗi lặp lại."
                 }
             )
         }
     }
 
-    private fun applyLocale(engine: TextToSpeech, accent: TtsAccent): TtsEnglishAvailability {
+    private fun applyLocale(engine: DeviceTtsEngine, accent: TtsAccent): TtsEnglishAvailability {
         val usCode = safeIsLanguageAvailable(engine, Locale.US)
         val ukCode = safeIsLanguageAvailable(engine, Locale.UK)
         val enCode = safeIsLanguageAvailable(engine, Locale.ENGLISH)
@@ -626,7 +856,7 @@ class EnglishTtsManager(
     }
 
     private fun evaluateEngineEnglishAvailability(
-        engine: TextToSpeech,
+        engine: DeviceTtsEngine,
         accent: TtsAccent
     ): TtsEnglishAvailability {
         return classifyEnglishAvailability(
@@ -637,7 +867,7 @@ class EnglishTtsManager(
         )
     }
 
-    private fun safeIsLanguageAvailable(engine: TextToSpeech, locale: Locale): Int {
+    private fun safeIsLanguageAvailable(engine: DeviceTtsEngine, locale: Locale): Int {
         return runCatching { engine.isLanguageAvailable(locale) }
             .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
     }
@@ -934,6 +1164,15 @@ class EnglishTtsManager(
             return
         }
 
+        if (!audioFocusController.requestFocus { stop() }) {
+            _state.update { it.copy(isSynthesizingAi = false) }
+            handlePlaybackError(
+                utteranceId = null,
+                customMessage = "Không thể chiếm quyền phát âm thanh (đang có cuộc gọi hoặc ứng dụng khác sử dụng)."
+            )
+            return
+        }
+
         _state.update {
             it.copy(
                 isSpeaking = true,
@@ -956,6 +1195,7 @@ class EnglishTtsManager(
             },
             onError = { err ->
                 if (gen == playbackGeneration) {
+                    audioFocusController.abandonFocus()
                     onFallbackToDevice(
                         "Không phát được audio AI (${err.message ?: "lỗi player"}) — đã chuyển sang giọng thiết bị."
                     )
@@ -986,14 +1226,18 @@ class EnglishTtsManager(
                         reportMissingEnglishData(availability)
                         return@runWhenReady
                     }
+                    if (!ensureAudioFocusOrReportError()) return@runWhenReady
                     val uid = "txt_${UUID.randomUUID()}"
                     synchronized(utteranceMeta) {
                         utteranceMeta.clear()
                         utteranceMeta[uid] = null to null
                         activeBatchParagraphId = null
+                        lastUtteranceId = uid
                     }
-                    lastUtteranceId = uid
-                    engine.speak(request.text, TextToSpeech.QUEUE_FLUSH, null, uid)
+                    val speakResult = engine.speak(request.text, TextToSpeech.QUEUE_FLUSH, uid)
+                    if (speakResult == TextToSpeech.ERROR) {
+                        handlePlaybackError(uid)
+                    }
                 }
             }
 
@@ -1006,14 +1250,18 @@ class EnglishTtsManager(
                         reportMissingEnglishData(availability)
                         return@runWhenReady
                     }
+                    if (!ensureAudioFocusOrReportError()) return@runWhenReady
                     val uid = "sent_${UUID.randomUUID()}"
                     synchronized(utteranceMeta) {
                         utteranceMeta.clear()
                         utteranceMeta[uid] = request.paragraphId to request.sentenceId
                         activeBatchParagraphId = null
+                        lastUtteranceId = uid
                     }
-                    lastUtteranceId = uid
-                    engine.speak(request.text, TextToSpeech.QUEUE_FLUSH, null, uid)
+                    val speakResult = engine.speak(request.text, TextToSpeech.QUEUE_FLUSH, uid)
+                    if (speakResult == TextToSpeech.ERROR) {
+                        handlePlaybackError(uid)
+                    }
                 }
             }
 
@@ -1027,14 +1275,18 @@ class EnglishTtsManager(
                             reportMissingEnglishData(availability)
                             return@runWhenReady
                         }
+                        if (!ensureAudioFocusOrReportError()) return@runWhenReady
                         val uid = "para_${UUID.randomUUID()}"
                         synchronized(utteranceMeta) {
                             utteranceMeta.clear()
                             utteranceMeta[uid] = request.paragraphId to null
                             activeBatchParagraphId = request.paragraphId
+                            lastUtteranceId = uid
                         }
-                        lastUtteranceId = uid
-                        engine.speak(request.fallbackText, TextToSpeech.QUEUE_FLUSH, null, uid)
+                        val speakResult = engine.speak(request.fallbackText, TextToSpeech.QUEUE_FLUSH, uid)
+                        if (speakResult == TextToSpeech.ERROR) {
+                            handlePlaybackError(uid)
+                        }
                     }
                 } else {
                     runWhenReady { engine ->
@@ -1045,25 +1297,51 @@ class EnglishTtsManager(
                             reportMissingEnglishData(availability)
                             return@runWhenReady
                         }
+                        if (!ensureAudioFocusOrReportError()) return@runWhenReady
+                        val queuedItems = request.sentences.mapIndexed { index, sentence ->
+                            "para_${index}_${UUID.randomUUID()}" to sentence
+                        }
                         synchronized(utteranceMeta) {
                             utteranceMeta.clear()
-                            activeBatchParagraphId = request.paragraphId
-                        }
-                        var finalUid: String? = null
-                        request.sentences.forEachIndexed { index, sentence ->
-                            val uid = "para_${index}_${UUID.randomUUID()}"
-                            synchronized(utteranceMeta) {
+                            queuedItems.forEach { (uid, sentence) ->
                                 utteranceMeta[uid] = request.paragraphId to sentence.id
                             }
-                            finalUid = uid
-                            val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                            engine.speak(sentence.text.trim(), queueMode, null, uid)
+                            activeBatchParagraphId = request.paragraphId
+                            lastUtteranceId = queuedItems.last().first
                         }
-                        lastUtteranceId = finalUid
+                        var lastQueuedUid: String? = null
+                        for ((index, pair) in queuedItems.withIndex()) {
+                            val (uid, sentence) = pair
+                            val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                            val speakResult = engine.speak(sentence.text.trim(), queueMode, uid)
+                            if (speakResult == TextToSpeech.ERROR) {
+                                if (index == 0) {
+                                    handlePlaybackError(uid)
+                                } else {
+                                    synchronized(utteranceMeta) {
+                                        utteranceMeta.remove(uid)
+                                        lastUtteranceId = lastQueuedUid
+                                    }
+                                }
+                                break
+                            }
+                            lastQueuedUid = uid
+                        }
                     }
                 }
             }
         }
+    }
+
+    private fun ensureAudioFocusOrReportError(): Boolean {
+        val granted = audioFocusController.requestFocus { stop() }
+        if (!granted) {
+            handlePlaybackError(
+                utteranceId = null,
+                customMessage = "Không thể chiếm quyền phát âm thanh (đang có cuộc gọi hoặc ứng dụng khác sử dụng)."
+            )
+        }
+        return granted
     }
 
     private fun cancelActivePlaybackInternals() {
@@ -1078,6 +1356,7 @@ class EnglishTtsManager(
             activeBatchParagraphId = null
         }
         tts?.let { stopDeviceInternal(it) }
+        audioFocusController.abandonFocus()
     }
 
     fun stop() {
@@ -1107,14 +1386,17 @@ class EnglishTtsManager(
     fun shutdown() {
         stop()
         synchronized(this) {
+            initGeneration++
             runCatching { tts?.shutdown() }
             tts = null
             initializing = false
         }
+        audioFocusController.abandonFocus()
         _state.update { it.copy(isReady = false, isSpeaking = false) }
+        managerScope.cancel()
     }
 
-    private fun runWhenReady(block: (TextToSpeech) -> Unit) {
+    private fun runWhenReady(block: (DeviceTtsEngine) -> Unit) {
         val current = tts
         if (current != null && _state.value.isReady) {
             block(current)
@@ -1129,7 +1411,7 @@ class EnglishTtsManager(
     }
 
     private fun applyPlaybackParams(
-        engine: TextToSpeech,
+        engine: DeviceTtsEngine,
         rateOverride: Float?,
         accentOverride: TtsAccent?
     ): TtsEnglishAvailability {
@@ -1144,6 +1426,7 @@ class EnglishTtsManager(
     private fun reportMissingEnglishData(availability: TtsEnglishAvailability) {
         activeReplayRequest = null
         currentIteration = 0
+        audioFocusController.abandonFocus()
         _state.update {
             it.copy(
                 isSpeaking = false,
@@ -1160,12 +1443,12 @@ class EnglishTtsManager(
         }
     }
 
-    private fun stopDeviceInternal(engine: TextToSpeech) {
+    private fun stopDeviceInternal(engine: DeviceTtsEngine) {
         synchronized(utteranceMeta) {
             utteranceMeta.clear()
             activeBatchParagraphId = null
+            lastUtteranceId = null
         }
-        lastUtteranceId = null
         runCatching { engine.stop() }
     }
 
@@ -1175,14 +1458,12 @@ class EnglishTtsManager(
         return engines
     }
 
-    private fun readSystemDefaultEngine(engine: TextToSpeech?): String? {
+    private fun readSystemDefaultEngine(engine: DeviceTtsEngine?): String? {
         runCatching { engine?.defaultEngine }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
             ?.let { return it }
-        return runCatching {
-            Settings.Secure.getString(appContext.contentResolver, "tts_default_synth")
-        }.getOrNull()?.takeIf { it.isNotBlank() }
+        return systemDefaultEngineReader()
     }
 
     private fun resolveEngineLabel(pkg: String?, engines: List<TtsEngineInfo>): String? {
@@ -1198,6 +1479,27 @@ class EnglishTtsManager(
             "Chưa cài đặt bộ đọc TTS nào trên máy. Hãy cài Google Speech Services hoặc mở Cài đặt TTS hệ thống."
         const val ENGINE_INIT_FAILED_MESSAGE =
             "Không thể khởi tạo TTS Engine. Hãy thử chọn engine khác hoặc mở Cài đặt TTS hệ thống."
+
+        private fun queryAndroidTtsEngines(appContext: Context): List<TtsEngineInfo> {
+            val pm = appContext.packageManager
+            val intent = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentServices(intent, 0)
+            }
+            return resolved.mapNotNull { info ->
+                val pkg = info.serviceInfo?.packageName?.trim().orEmpty()
+                if (pkg.isEmpty()) null
+                else {
+                    val label = runCatching {
+                        info.loadLabel(pm).toString().trim()
+                    }.getOrNull().takeUnless { it.isNullOrBlank() } ?: pkg
+                    TtsEngineInfo(packageName = pkg, label = label)
+                }
+            }
+        }
 
         fun buildMissingVoiceMessage(engineLabel: String?): String {
             val target = engineLabel?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()

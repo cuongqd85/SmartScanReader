@@ -43,6 +43,7 @@ import com.smartscan.reader.data.local.entity.TranslationCacheEntity
 import com.smartscan.reader.data.local.entity.VocabEntity
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.OcrRepository
+import com.smartscan.reader.data.repository.ReviewGrade
 import com.smartscan.reader.data.repository.VocabRepository
 import com.smartscan.reader.domain.ai.AiProviderConfig
 import com.smartscan.reader.domain.ai.AiProviderType
@@ -326,6 +327,55 @@ class SmartScanE2EInstrumentedTest {
             val txtContent = txtFile.readText(StandardCharsets.UTF_8)
             assertTrue(txtContent.contains("mở rộng vốn từ vựng"))
 
+            // v2.3.0: FTS4 tìm kiếm tiếng Việt không dấu ("quyet dinh" -> "QUYẾT ĐỊNH")
+            val viDoc = docRepo.saveScannedDocument(
+                title = "261222_QD_125_Test",
+                pageStreamProviders = listOf { ByteArrayInputStream(bundle.pages.first().jpegBytes) },
+                folderName = "Hành chính"
+            ).getOrThrow()
+            val viPage = docRepo.getPages(viDoc.id).first()
+            db.ocrDao().replacePageOcrResults(
+                pageId = viPage.id,
+                paragraphs = listOf(
+                    com.smartscan.reader.data.local.entity.ParagraphEntity(
+                        id = "vi_para_1",
+                        pageId = viPage.id,
+                        orderIndex = 0,
+                        text = "QUYẾT ĐỊNH phê duyệt dự án nâng cấp SmartScan Reader năm 2026."
+                    )
+                ),
+                sentences = emptyList(),
+                status = OcrStatus.DONE,
+                source = OcrSource.MLKIT
+            )
+            val viHits = ocrRepo.searchContent(rawQuery = "quyet dinh", selectedFolder = "Hành chính")
+            assertTrue("FTS4 should match unaccented Vietnamese query inside folder", viHits.any { it.documentId == viDoc.id })
+
+            // v2.3.0: Split & Insert PDF
+            val docForSplit = docRepo.saveScannedDocument(
+                title = "Split Source",
+                pageStreamProviders = bundle.pages.map { p -> { ByteArrayInputStream(p.jpegBytes) } },
+                folderName = "Tài liệu"
+            ).getOrThrow()
+            assertEquals(2, docForSplit.pageCount)
+            val splitOut = docRepo.splitDocument(
+                sourceDocumentId = docForSplit.id,
+                selectedPageIndices = listOf(1),
+                newTitle = "Split Page 2",
+                folderName = "Tài liệu",
+                removeFromSource = false
+            ).getOrThrow()
+            assertEquals(1, splitOut.pageCount)
+            assertEquals(1, countPdfPages(File(splitOut.pdfPath)))
+            val inserted = docRepo.insertPagesAt(
+                documentId = splitOut.id,
+                insertIndex = 0,
+                pageStreamProviders = listOf { ByteArrayInputStream(bundle.pages.first().jpegBytes) }
+            ).getOrThrow()
+            assertEquals(2, inserted.size)
+            assertEquals(2, countPdfPages(File(docRepo.getDocumentById(splitOut.id)!!.pdfPath)))
+
+            // v2.4.0: Vocab normalizedWord UNIQUE & SM-2 4-grade review
             val savedVocab = vocabRepo.saveWord(
                 word = "vocabulary",
                 meaning = "từ vựng",
@@ -333,6 +383,17 @@ class SmartScanE2EInstrumentedTest {
                 contextSentence = drSentence.text,
                 documentId = doc.id
             ).getOrThrow()
+            assertEquals("vocabulary", savedVocab.normalizedWord)
+            val sm2Good = vocabRepo.recordReview(savedVocab.id, ReviewGrade.GOOD).getOrThrow()
+            assertEquals(1, sm2Good.reviewCount)
+            assertEquals(3, sm2Good.intervalDays)
+            val sm2Easy = vocabRepo.recordReview(savedVocab.id, ReviewGrade.EASY).getOrThrow()
+            assertEquals(2, sm2Easy.reviewCount)
+            assertTrue(sm2Easy.easeFactor > sm2Good.easeFactor)
+            val sm2Again = vocabRepo.recordReview(savedVocab.id, ReviewGrade.AGAIN).getOrThrow()
+            assertEquals(0, sm2Again.reviewCount)
+            assertEquals(1, sm2Again.lapses)
+            assertEquals(1, vocabRepo.count())
             val reviewed = vocabRepo.recordReview(savedVocab.id, remembered = true).getOrThrow()
             assertEquals(1, reviewed.reviewCount)
 
@@ -618,12 +679,12 @@ class SmartScanE2EInstrumentedTest {
             )
             val zipOut = ByteArrayOutputStream()
             val summary = exporter.exportToStream(zipOut, includeApiKey = false).getOrThrow()
-            assertEquals(2, summary.schemaVersion)
+            assertEquals(BackupRestoreManager.CURRENT_SCHEMA_VERSION, summary.schemaVersion)
             assertEquals("Nguyen Hoang Cuong", summary.author)
             assertFalse(summary.includesApiKey)
             val rawZip = zipOut.toByteArray()
             val restored = exporter.restoreFromStream(ByteArrayInputStream(rawZip)).getOrThrow()
-            assertEquals(2, restored.sourceSchemaVersion)
+            assertEquals(BackupRestoreManager.CURRENT_SCHEMA_VERSION, restored.sourceSchemaVersion)
             assertEquals("Nguyen Hoang Cuong", restored.author)
             assertFalse(restored.apiKeyRestored)
         } finally {
@@ -765,6 +826,7 @@ class SmartScanE2EInstrumentedTest {
         composeRule.waitUntilAtLeastOneExists(hasText("Thêm bài học đầu tiên"), timeoutMillis = 5_000)
         composeRule.onNodeWithText("Thêm bài học", useUnmergedTree = true).assertExists()
         composeRule.onNodeWithText("Thêm bài học đầu tiên").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Nhập từ URL bài báo tiếng Anh"), timeoutMillis = 5_000)
         composeRule.waitUntilAtLeastOneExists(hasText("Dán đoạn văn tiếng Anh"), timeoutMillis = 5_000)
         composeRule.onNodeWithText("Dán đoạn văn tiếng Anh").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Tiêu đề bài học (tùy chọn)"), timeoutMillis = 5_000)
@@ -790,6 +852,29 @@ class SmartScanE2EInstrumentedTest {
         composeRule.onNodeWithText("Từ vựng").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Nhập CSV / TSV"), timeoutMillis = 5_000)
         composeRule.onNodeWithContentDescription("Nhập CSV/TSV").assertIsDisplayed()
+
+        // v2.4.0: Thêm 1 từ thủ công -> kiểm tra thống kê học tập & Flashcard SM-2 4 nút (Quên / Khó / Tốt / Dễ)
+        composeRule.onNodeWithContentDescription("Thêm từ vựng").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Thêm từ vựng mới"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Từ / cụm từ tiếng Anh *").performTextInput("resilient")
+        composeRule.onNodeWithText("Nghĩa tiếng Việt *").performTextInput("kiên cường")
+        composeRule.onNodeWithText("Lưu từ").performClick()
+        // Chờ lưu từ xong và tiến clock qua SnackbarDuration.Short (4s) để snackbar "Đã thêm từ ..." ẩn hẳn, tránh phủ lên hàng nút SM-2 phía dưới
+        composeRule.waitUntilAtLeastOneExists(hasText("Đã thêm từ", substring = true), timeoutMillis = 5_000)
+        composeRule.waitUntilAtLeastOneExists(hasText("Đến hạn"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Đã thuộc").assertIsDisplayed()
+        composeRule.onNodeWithText("Chuỗi ôn").assertIsDisplayed()
+        composeRule.mainClock.advanceTimeBy(6_000L)
+        composeRule.waitForIdle()
+        composeRule.waitUntilDoesNotExist(hasText("Đã thêm từ", substring = true), timeoutMillis = 15_000)
+
+        composeRule.onNodeWithText("Flashcard", substring = true).performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Quên"), timeoutMillis = 10_000)
+        composeRule.onNodeWithText("Khó").assertIsDisplayed()
+        composeRule.onNodeWithText("Tốt").assertIsDisplayed()
+        composeRule.onNodeWithText("Dễ").assertIsDisplayed()
+        composeRule.onNodeWithText("Tốt").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Tuyệt vời! Đã hoàn thành phiên ôn"), timeoutMillis = 15_000)
 
         composeRule.onNodeWithText("Thư viện").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("SmartScan Reader"), timeoutMillis = 10_000)
@@ -862,9 +947,13 @@ class SmartScanE2EInstrumentedTest {
         composeRule.onAllNodesWithText("Trang 2", substring = true).onFirst().performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Trang 2 / 2"), timeoutMillis = 10_000)
 
-        // Kiểm tra sheet Sắp xếp trang (v1.3.0): đưa Trang 2 lên đầu -> Lưu thứ tự
-        composeRule.waitUntilAtLeastOneExists(hasText("Sắp xếp"), timeoutMillis = 5_000)
-        composeRule.onNodeWithText("Sắp xếp").performClick()
+        // Kiểm tra menu PDF Pro (v2.3.0) & sheet Sắp xếp trang (v1.3.0): đưa Trang 2 lên đầu -> Lưu thứ tự
+        composeRule.onNodeWithContentDescription("Thêm tùy chọn").performClick()
+        composeRule.waitUntilAtLeastOneExists(hasText("Sắp xếp thứ tự trang"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Chèn trang vào vị trí...").assertIsDisplayed()
+        composeRule.onNodeWithText("Tách trang PDF...").assertIsDisplayed()
+        composeRule.onNodeWithText("Chữ ký tay / Dấu ngày...").assertIsDisplayed()
+        composeRule.onNodeWithText("Sắp xếp thứ tự trang").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Sắp xếp trang"), timeoutMillis = 5_000)
         composeRule.onNodeWithContentDescription("Di chuyển trang 2 lên").performClick()
         composeRule.onNodeWithText("Lưu thứ tự").performClick()
@@ -909,7 +998,7 @@ class SmartScanE2EInstrumentedTest {
         composeRule.onNodeWithText("Giao diện ứng dụng").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Giấy vàng Sepia").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Sao lưu & Khôi phục").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Định dạng: Schema v2 • Nguyen Hoang Cuong").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Định dạng: Schema v${BackupRestoreManager.CURRENT_SCHEMA_VERSION} • ${BackupRestoreManager.DEFAULT_AUTHOR}").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Cập nhật ứng dụng").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Designed & Crafted by Nguyen Hoang Cuong").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithText("v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
@@ -924,8 +1013,10 @@ class SmartScanE2EInstrumentedTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = context.applicationContext as SmartScanApp
-        val tempDir = newTempDir("e2e_share_v210")
+        val exportsRoot = File(context.cacheDir, "exports").apply { mkdirs() }
+        val tempDir = File(exportsRoot, "e2e_share_v210_${UUID.randomUUID()}").apply { mkdirs() }
         val docIdsBefore = app.container.documentRepository.observeAllDocuments().first().map { it.id }.toSet()
+        val sampleDb = inMemoryDb()
 
         try {
             val sampleBundle = SampleDocumentGenerator().generateSampleEnglishDocument()
@@ -933,7 +1024,7 @@ class SmartScanE2EInstrumentedTest {
                 writeBytes(sampleBundle.pages.first().jpegBytes)
             }
             val sampleDocRepo = DocumentRepository(
-                documentDao = inMemoryDb().documentDao(),
+                documentDao = sampleDb.documentDao(),
                 documentsRootDir = File(tempDir, "pdf_gen")
             )
             val savedPdfDoc = sampleDocRepo.saveScannedDocument(
@@ -1037,6 +1128,7 @@ class SmartScanE2EInstrumentedTest {
             (currentDocIds.toSet() - docIdsBefore).forEach { docId ->
                 runCatching { app.container.documentRepository.deleteDocument(docId) }
             }
+            sampleDb.close()
             tempDir.deleteRecursively()
         }
     }

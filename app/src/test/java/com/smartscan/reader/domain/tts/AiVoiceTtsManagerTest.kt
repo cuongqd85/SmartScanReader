@@ -67,11 +67,56 @@ class AiVoiceTtsManagerTest {
             voiceName = "Kore",
             customEndpoint = "https://example.com/tts"
         )
+        val kGeminiProvider = AiVoiceTtsManager.computeCacheKey(
+            text = "Hello world!",
+            accent = TtsAccent.US,
+            model = "gemini-2.5-flash-preview-tts",
+            voiceName = "Kore",
+            providerId = "prov-gemini-1",
+            providerType = "GEMINI"
+        )
+        val kOpenAiProvider = AiVoiceTtsManager.computeCacheKey(
+            text = "Hello world!",
+            accent = TtsAccent.US,
+            model = "tts-1",
+            voiceName = "Kore",
+            providerId = "prov-openai-1",
+            providerType = "OPENAI"
+        )
+        val kSameModelDifferentProvider = AiVoiceTtsManager.computeCacheKey(
+            text = "Hello world!",
+            accent = TtsAccent.US,
+            model = "tts-1",
+            voiceName = "Kore",
+            providerId = "prov-custom-2",
+            providerType = "CUSTOM_OPENAI"
+        )
 
         assertEquals(64, k1.length)
         assertEquals(k1, k2)
         assertNotEquals(k1, kUk)
         assertNotEquals(k1, kEndpoint)
+        assertNotEquals(kGeminiProvider, kOpenAiProvider)
+        assertNotEquals(kOpenAiProvider, kSameModelDifferentProvider)
+    }
+
+    @Test
+    fun wavEncoderPreservesOggOpusAacEvenIfMimeTypeClaimsWavAndWrapsOnlyRawPcm() {
+        val oggBytes = "OggS\u0000\u0002fake-opus-audio-stream-payload-12345678901234567890".toByteArray(Charsets.ISO_8859_1)
+        val aacBytes = byteArrayOf(0xFF.toByte(), 0xF1.toByte(), 0x50, 0x80.toByte(), 0x01, 0x02, 0x03)
+        val bogusWavMime = WavEncoder.ensureWavBytes(oggBytes, mimeType = "audio/wav")
+        assertFalse(WavEncoder.isWavFormat(bogusWavMime))
+        assertEquals(oggBytes.size, bogusWavMime.size)
+        assertEquals("ogg", WavEncoder.detectExtension(bogusWavMime, "audio/wav"))
+
+        val preservedAac = WavEncoder.ensureWavBytes(aacBytes, mimeType = "audio/aac")
+        assertFalse(WavEncoder.isWavFormat(preservedAac))
+        assertEquals("aac", WavEncoder.detectExtension(preservedAac, "audio/aac"))
+
+        val unknownNonPcm = byteArrayOf(10, 20, 30, 40, 50, 60)
+        val untouched = WavEncoder.ensureWavBytes(unknownNonPcm, mimeType = "audio/wav")
+        assertFalse(WavEncoder.isWavFormat(untouched))
+        assertEquals(unknownNonPcm.size, untouched.size)
     }
 
     @Test
@@ -180,5 +225,14 @@ class AiVoiceTtsManagerTest {
         manager.evictIfNeeded()
         assertFalse(oldFile.exists())
         assertTrue(newFile.exists())
+
+        // targetFile đang được bảo vệ KHÔNG bao giờ bị evict dù cũ hơn
+        val protectedFile = File(dir, "current.wav").apply {
+            writeBytes(ByteArray(300))
+            setLastModified(500L)
+        }
+        manager.evictIfNeeded(limitBytes = 100L, protectedFile = protectedFile)
+        assertTrue(protectedFile.exists())
+        assertFalse(newFile.exists())
     }
 }

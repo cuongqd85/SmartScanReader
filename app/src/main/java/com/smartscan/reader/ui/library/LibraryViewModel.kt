@@ -104,7 +104,7 @@ sealed interface LibraryEvent {
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class LibraryViewModel(
     private val repository: DocumentRepository,
-    private val pdfImportHelper: PdfImportHelper,
+    private val pdfImportHelper: PdfImportHelper? = null,
     private val settingsDataStore: SettingsDataStore? = null,
     private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator(),
     private val smartTitleGenerator: SmartTitleGenerator = SmartTitleGenerator(),
@@ -433,6 +433,10 @@ class LibraryViewModel(
     }
 
     fun importPdf(uri: Uri) {
+        val helper = pdfImportHelper ?: run {
+            notifyMessage("Bộ nhập PDF chưa sẵn sàng.")
+            return
+        }
         if (busyMessage.value != null) return
         viewModelScope.launch {
             busyMessage.value = "Đang đọc file PDF..."
@@ -443,7 +447,7 @@ class LibraryViewModel(
             try {
                 val settings = settingsDataStore?.getSettings()
                 val qualityPreset = settings?.pdfQualityPreset ?: PdfQualityPreset.STANDARD
-                val imported = pdfImportHelper.importPdf(
+                val imported = helper.importPdf(
                     sourceUri = uri,
                     documentId = docId,
                     documentDir = repository.documentDirectory(docId),

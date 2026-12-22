@@ -134,10 +134,22 @@ class HybridTranslationService(
         return Result.failure(buildCombinedFailure(aiFailure, offline.exceptionOrNull(), canUseAi))
     }
 
+    suspend fun hasConfiguredOnlineAi(): Boolean {
+        val settings = settingsProvider()
+        return if (aiGateway != null) settings.hasAnyTextAiProvider else settings.hasGeminiApiKey
+    }
+
     suspend fun explainSentenceForLearner(
         sentence: String,
         paragraphContext: String
     ): Result<SentenceExplanation> {
+        return explainSentenceForLearnerWithProvider(sentence, paragraphContext).map { it.first }
+    }
+
+    suspend fun explainSentenceForLearnerWithProvider(
+        sentence: String,
+        paragraphContext: String
+    ): Result<Pair<SentenceExplanation, String>> {
         val settings = settingsProvider()
         val canUseAi = if (aiGateway != null) settings.hasAnyTextAiProvider else settings.hasGeminiApiKey
         if (!canUseAi) {
@@ -151,14 +163,18 @@ class HybridTranslationService(
             aiGateway.explainSentenceForLearner(
                 sentence = sentence,
                 paragraphContext = paragraphContext
-            ).map { it.value }
+            ).map { res ->
+                res.value to TranslationProvider.fromAiProvider(res.providerType)
+            }
         } else {
             geminiApi.explainSentenceForLearner(
                 apiKey = settings.geminiApiKey,
                 model = settings.geminiModel,
                 sentence = sentence,
                 paragraphContext = paragraphContext
-            )
+            ).map { explanation ->
+                explanation to TranslationProvider.GEMINI
+            }
         }
     }
 

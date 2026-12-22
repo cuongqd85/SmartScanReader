@@ -260,7 +260,7 @@ class EnglishTextLessonImporterTest {
     }
 
     @Test
-    fun importFromStream_rejectsUnsupportedExtension() = runTest {
+    fun importFromStream_rejectsUnsupportedExtensionAndAlwaysClosesStream() = runTest {
         val importer = EnglishTextLessonImporter(
             documentDao = FakeDocumentDao(),
             ocrDao = FakeOcrDao(),
@@ -268,10 +268,69 @@ class EnglishTextLessonImporterTest {
             pdfBuilder = fakePdfBuilder,
             pageRenderer = fakeRenderer
         )
+        var closed = false
+        val trackedStream = object : ByteArrayInputStream("hello".toByteArray()) {
+            override fun close() {
+                closed = true
+                super.close()
+            }
+        }
         val res = importer.importFromStream(
-            inputStream = ByteArrayInputStream("hello".toByteArray()),
+            inputStream = trackedStream,
             sourceFileName = "notes.pdf"
         )
         assertTrue(res.isFailure)
+        assertTrue("InputStream must always be closed even on validation error", closed)
+    }
+
+    @Test
+    fun planLesson_paginatesManyShortPoemOrDialogueLinesByEstimatedHeight() {
+        val shortLines = (1..36).joinToString("\n\n") { "Line $it: Hello there!" }
+        val planned = TextLessonPlanner.planLesson(
+            rawContent = shortLines,
+            explicitTitle = "Short Dialogue"
+        ).getOrThrow()
+
+        assertTrue(
+            "36 short spaced paragraphs (~66 height units) must split across >= 2 pages, got ${planned.pages.size}",
+            planned.pages.size >= 2
+        )
+        assertEquals(36, planned.pages.sumOf { it.paragraphs.size })
+    }
+
+    @Test
+    fun importFromText_rollsBackAtomicallyWithoutGhostDocumentWhenTransactionFails() = runTest {
+        val docDao = FakeDocumentDao()
+        val ocrDao = FakeOcrDao()
+        val docsDir = tempFolder.newFolder("docs_tx")
+        val importer = EnglishTextLessonImporter(
+            documentDao = docDao,
+            ocrDao = ocrDao,
+            documentsRootDir = docsDir,
+            pdfBuilder = fakePdfBuilder,
+            pageRenderer = fakeRenderer,
+            runInTransaction = { block ->
+                val docSnap = docDao.docs.toList()
+                val pageSnap = docDao.pages.toList()
+                try {
+                    block()
+                    throw IllegalStateException("Simulated SQLite write failure")
+                } catch (e: Throwable) {
+                    docDao.docs.clear()
+                    docDao.docs.addAll(docSnap)
+                    docDao.pages.clear()
+                    docDao.pages.addAll(pageSnap)
+                    throw e
+                }
+            }
+        )
+
+        val result = importer.importFromText(
+            rawContent = "Short lesson sentence for transaction test.",
+            explicitTitle = "Atomic Lesson"
+        )
+        assertTrue(result.isFailure)
+        assertTrue("Ghost document must not remain after rollback", docDao.docs.isEmpty())
+        assertTrue("Rendered document directory must be cleaned up", docsDir.listFiles().isNullOrEmpty())
     }
 }

@@ -116,15 +116,21 @@ object VocabCsvImporter {
         val firstLine = content.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
         var tabs = 0
         var commas = 0
+        var semicolons = 0
         var inQuotes = false
         for (ch in firstLine) {
             when {
                 ch == '"' -> inQuotes = !inQuotes
                 !inQuotes && ch == '\t' -> tabs++
                 !inQuotes && ch == ',' -> commas++
+                !inQuotes && ch == ';' -> semicolons++
             }
         }
-        return if (tabs > commas) '\t' else ','
+        return when {
+            tabs > commas && tabs >= semicolons && tabs > 0 -> '\t'
+            semicolons > commas && semicolons > 0 -> ';'
+            else -> ','
+        }
     }
 
     internal fun parseDelimitedRows(content: String, delimiter: Char): List<List<String>> {
@@ -150,7 +156,9 @@ object VocabCsvImporter {
                         field.append(ch)
                     }
                 }
-                ch == '"' && field.isEmpty() -> {
+                ch == '"' && field.isBlank() -> {
+                    // Cho phép khoảng trắng thừa trước dấu ngoặc kép mở đầu "..."
+                    field.setLength(0)
                     inQuotes = true
                 }
                 ch == delimiter -> {
@@ -241,11 +249,17 @@ object VocabCsvImporter {
                 }
             }
             else -> {
-                // Hỗ trợ cả (word, ipa, meaning, context) lẫn (word, meaning, ipa, context)
-                if (looksLikeIpa(c1) && c2.isNotBlank()) {
-                    VocabImportItem(word = c0, meaning = c2, ipa = c1, contextSentence = c3)
-                } else {
-                    VocabImportItem(word = c0, meaning = c1, ipa = c2, contextSentence = c3)
+                // Hỗ trợ cả (word, ipa, meaning, context), (word, meaning, ipa, context),
+                // và không gán nhầm cột 3 vào ipa nếu cột 3 không phải phiên âm IPA.
+                when {
+                    looksLikeIpa(c1) && c2.isNotBlank() ->
+                        VocabImportItem(word = c0, meaning = c2, ipa = c1, contextSentence = c3)
+                    looksLikeIpa(c2) ->
+                        VocabImportItem(word = c0, meaning = c1, ipa = c2, contextSentence = c3)
+                    else -> {
+                        val combinedContext = listOf(c2, c3).filter { it.isNotBlank() }.joinToString(" — ")
+                        VocabImportItem(word = c0, meaning = c1, ipa = "", contextSentence = combinedContext)
+                    }
                 }
             }
         }

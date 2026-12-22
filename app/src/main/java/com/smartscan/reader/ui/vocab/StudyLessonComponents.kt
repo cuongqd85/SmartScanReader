@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.UploadFile
@@ -316,6 +317,7 @@ fun AddEnglishLessonSheet(
     onScanBookPages: () -> Unit,
     onPickTextFile: () -> Unit,
     onPasteText: () -> Unit,
+    onImportFromUrl: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -452,6 +454,19 @@ fun AddEnglishLessonSheet(
                     onPasteText()
                 }
             )
+
+            // 5. Nhập từ URL bài báo tiếng Anh (StudyHub 2.0)
+            SheetOptionCard(
+                icon = Icons.Rounded.Language,
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+                title = "Nhập từ URL bài báo tiếng Anh",
+                description = "Tải bài viết trực tiếp từ liên kết web, lọc nội dung sạch & mở thẳng Reader",
+                onClick = {
+                    onDismiss()
+                    onImportFromUrl()
+                }
+            )
         }
     }
 }
@@ -583,6 +598,63 @@ fun PasteEnglishTextDialog(
                 enabled = content.isNotBlank()
             ) {
                 Text("Tạo bài học")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Hủy")
+            }
+        }
+    )
+}
+
+@Composable
+fun ImportUrlLessonDialog(
+    onConfirm: (url: String, explicitTitle: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var url by remember { mutableStateOf("") }
+    var title by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Nhập bài đọc từ URL") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Dán liên kết bài báo tiếng Anh (http/https). Ứng dụng sẽ tự trích xuất tiêu đề, lọc bỏ menu/quảng cáo và mở thẳng Reader.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("URL bài viết *") },
+                    placeholder = { Text("https://example.com/english-article") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Tiêu đề bài học (tùy chọn)") },
+                    placeholder = { Text("Tự lấy từ bài báo nếu để trống") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(url.trim(), title.trim()) },
+                enabled = url.isNotBlank()
+            ) {
+                Text("Tải & Tạo bài học")
             }
         },
         dismissButton = {

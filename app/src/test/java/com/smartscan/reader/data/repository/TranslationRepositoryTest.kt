@@ -42,6 +42,47 @@ class TranslationRepositoryTest {
             store[entry.hashKey] = entry
         }
 
+        override suspend fun updateTranslationOnly(
+            hashKey: String,
+            translatedText: String,
+            provider: String,
+            updatedAt: Long
+        ): Int {
+            val existing = store[hashKey] ?: return 0
+            store[hashKey] = existing.copy(
+                translatedText = translatedText,
+                provider = provider,
+                updatedAt = updatedAt
+            )
+            return 1
+        }
+
+        override suspend fun updateExplanation(
+            hashKey: String,
+            explanationJson: String,
+            translatedText: String,
+            provider: String,
+            updatedAt: Long
+        ): Int {
+            val existing = store[hashKey] ?: return 0
+            store[hashKey] = existing.copy(
+                explanationJson = explanationJson,
+                translatedText = translatedText.ifEmpty { existing.translatedText },
+                provider = provider,
+                updatedAt = updatedAt
+            )
+            return 1
+        }
+
+        override suspend fun pruneOldEntries(maxEntries: Int) {
+            val keep = store.values
+                .sortedByDescending { it.updatedAt }
+                .take(maxEntries)
+                .map { it.hashKey }
+                .toSet()
+            store.keys.retainAll(keep)
+        }
+
         override suspend fun deleteAll() {
             store.clear()
         }
@@ -367,5 +408,84 @@ class TranslationRepositoryTest {
         val second = repo.lookupWordInContext("resilient", "Teams must stay resilient.").getOrThrow()
         assertEquals("kiên cường", second.meaning)
         assertEquals(1, offline.calls)
+
+        // forceRefresh bỏ qua cache
+        offline.translateResult = Result.success("bền bỉ")
+        val refreshed = repo.lookupWordInContext("resilient", "Teams must stay resilient.", forceRefresh = true).getOrThrow()
+        assertEquals("bền bỉ", refreshed.meaning)
+        assertEquals(2, offline.calls)
+    }
+
+    @Test
+    fun autoUpgradesOfflineCacheWhenOnlineAiConfiguredAndPreservesExplanationJsonAndProvider() = runTest {
+        val ocrDao = FakeOcrDao()
+        val cacheDao = FakeTranslationDao()
+        var currentSettings = AppSettings(geminiApiKey = "")
+        val gemini = FakeGeminiTranslationApi(
+            sentenceResult = Result.success("Bản dịch AI chất lượng cao.")
+        )
+        val offline = FakeOfflineTranslator(
+            downloaded = true,
+            translateResult = Result.success("Bản dịch offline tạm.")
+        )
+        var now = 100L
+        val repo = TranslationRepository(
+            ocrDao = ocrDao,
+            translationDao = cacheDao,
+            translationService = HybridTranslationService(gemini, offline) { currentSettings },
+            clock = { ++now },
+            maxCacheEntries = 2
+        )
+
+        val offlineRes = repo.translateSentence("s10", "Knowledge grows daily.", "Knowledge grows daily.").getOrThrow()
+        assertEquals(TranslationProvider.MLKIT_OFFLINE, offlineRes.provider)
+
+        // Khi người dùng cấu hình AI Online -> tự nâng cấp cache offline!
+        currentSettings = AppSettings(geminiApiKey = "AIza-online")
+        val upgraded = repo.translateSentence("s10", "Knowledge grows daily.", "Knowledge grows daily.").getOrThrow()
+        assertEquals(TranslationProvider.GEMINI, upgraded.provider)
+        assertEquals("Bản dịch AI chất lượng cao.", upgraded.translatedText)
+        assertEquals(1, gemini.sentenceCalls)
+
+        // Giải thích câu -> lưu explanationJson -> dịch lại forceRefresh KHÔNG được xóa explanationJson
+        repo.explainSentence("s10", "Knowledge grows daily.", "Knowledge grows daily.").getOrThrow()
+        val key = TranslationRepository.computeCacheKey(
+            "sentence",
+            "Knowledge grows daily.",
+            TranslationRepository.sha256("Knowledge grows daily.")
+        )
+        val beforeRetranslate = cacheDao.getByHash(key)!!
+        assertNotNull(beforeRetranslate.explanationJson)
+
+        gemini.sentenceResult = Result.success("Kiến thức phát triển mỗi ngày.")
+        repo.translateSentence("s10", "Knowledge grows daily.", "Knowledge grows daily.", forceRefresh = true).getOrThrow()
+        val afterRetranslate = cacheDao.getByHash(key)!!
+        assertEquals("Kiến thức phát triển mỗi ngày.", afterRetranslate.translatedText)
+        assertEquals(beforeRetranslate.explanationJson, afterRetranslate.explanationJson)
+
+        // Nếu AI lỗi tạm thời khi đang nâng cấp cache offline -> vẫn trả bản cache offline an toàn
+        val offlineKey = TranslationRepository.computeCacheKey("paragraph", "Short para.", "")
+        cacheDao.upsert(
+            TranslationCacheEntity(
+                hashKey = offlineKey,
+                sourceText = "Short para.",
+                contextHash = "",
+                translatedText = "Đoạn ngắn offline.",
+                provider = TranslationProvider.MLKIT_OFFLINE,
+                updatedAt = 1L
+            )
+        )
+        gemini.paragraphResult = Result.failure(IOException("timeout"))
+        offline.downloaded = false
+        val fallback = repo.translateParagraph("p10", "Short para.").getOrThrow()
+        assertTrue(fallback.fromCache)
+        assertEquals("Đoạn ngắn offline.", fallback.translatedText)
+
+        // Kiểm chứng cắt tỉa LRU (maxCacheEntries = 2)
+        gemini.paragraphResult = Result.success("Đoạn A")
+        repo.translateParagraph("pA", "Paragraph A").getOrThrow()
+        gemini.paragraphResult = Result.success("Đoạn B")
+        repo.translateParagraph("pB", "Paragraph B").getOrThrow()
+        assertEquals(2, cacheDao.count())
     }
 }

@@ -72,6 +72,11 @@ object TextLessonPlanner {
     const val MAX_PAGE_CHARS = 2200
     const val MAX_INPUT_BYTES = 5 * 1024 * 1024 // 5 MB
     const val MAX_TITLE_LENGTH = 60
+    // Thông số ước lượng chiều cao đồng bộ với AndroidLessonPageRenderer (1240×1754, cỡ chữ nhỏ nhất 20px–26px thoải mái đọc)
+    internal const val DEFAULT_ESTIMATED_CHARS_PER_LINE = 66
+    internal const val FIRST_PAGE_BODY_UNITS = 29f
+    internal const val NEXT_PAGE_BODY_UNITS = 34f
+    internal const val PARAGRAPH_GAP_UNITS = 0.85f
 
     private val SUPPORTED_EXTENSIONS = setOf("txt", "md", "markdown")
     private val MARKDOWN_HEADING_REGEX = Regex("""^\s{0,3}#{1,6}\s+""")
@@ -175,9 +180,22 @@ object TextLessonPlanner {
         return fallbackDateLabel.ifBlank { "English Lesson" }
     }
 
+    internal fun estimateParagraphHeightUnits(
+        paragraph: String,
+        charsPerLine: Int = DEFAULT_ESTIMATED_CHARS_PER_LINE
+    ): Float {
+        val safeWidth = charsPerLine.coerceAtLeast(20)
+        val lines = paragraph.split('\n').sumOf { segment ->
+            val trimmedLen = segment.trim().length
+            if (trimmedLen == 0) 1 else ((trimmedLen + safeWidth - 1) / safeWidth).coerceAtLeast(1)
+        }.coerceAtLeast(1)
+        return lines.toFloat() + PARAGRAPH_GAP_UNITS
+    }
+
     fun paginateParagraphs(
         paragraphs: List<String>,
-        maxCharsPerPage: Int = MAX_PAGE_CHARS
+        maxCharsPerPage: Int = MAX_PAGE_CHARS,
+        charsPerLine: Int = DEFAULT_ESTIMATED_CHARS_PER_LINE
     ): List<PlannedLessonPage> {
         val safeMax = maxCharsPerPage.coerceAtLeast(300)
         val expanded = mutableListOf<String>()
@@ -195,11 +213,16 @@ object TextLessonPlanner {
         val pages = mutableListOf<PlannedLessonPage>()
         val currentParagraphs = mutableListOf<String>()
         var currentChars = 0
+        var currentHeightUnits = 0f
 
         for (para in expanded) {
+            val pageMaxHeight = if (pages.isEmpty()) FIRST_PAGE_BODY_UNITS else NEXT_PAGE_BODY_UNITS
             val separatorCost = if (currentParagraphs.isEmpty()) 0 else 2
-            val projected = currentChars + separatorCost + para.length
-            if (currentParagraphs.isNotEmpty() && projected > safeMax) {
+            val projectedChars = currentChars + separatorCost + para.length
+            val paraUnits = estimateParagraphHeightUnits(para, charsPerLine)
+            val projectedHeight = currentHeightUnits + paraUnits
+
+            if (currentParagraphs.isNotEmpty() && (projectedChars > safeMax || projectedHeight > pageMaxHeight)) {
                 pages.add(
                     PlannedLessonPage(
                         pageIndex = pages.size,
@@ -208,9 +231,11 @@ object TextLessonPlanner {
                 )
                 currentParagraphs.clear()
                 currentChars = 0
+                currentHeightUnits = 0f
             }
             currentParagraphs.add(para)
             currentChars += (if (currentParagraphs.size == 1) 0 else 2) + para.length
+            currentHeightUnits += paraUnits
         }
 
         if (currentParagraphs.isNotEmpty()) {
@@ -416,17 +441,17 @@ class AndroidLessonPageRenderer : LessonPageRenderer {
                     .setIncludePad(false)
                     .build()
 
-                val topPx = cursorY
-                val bottomPx = (cursorY + layout.height).coerceAtMost(maxBottomY)
+                val topPx = cursorY.coerceAtMost(maxBottomY - 18f)
+                val bottomPx = (topPx + layout.height).coerceIn(topPx + 14f, maxBottomY)
                 canvas.save()
-                canvas.translate(marginX, cursorY)
+                canvas.translate(marginX, topPx)
                 layout.draw(canvas)
                 canvas.restore()
 
-                val leftNorm = (marginX / PAGE_WIDTH_PX).coerceIn(0f, 1f)
-                val topNorm = (topPx / PAGE_HEIGHT_PX).coerceIn(0f, 1f)
-                val rightNorm = ((marginX + contentWidth) / PAGE_WIDTH_PX).coerceIn(0f, 1f)
-                val bottomNorm = (bottomPx / PAGE_HEIGHT_PX).coerceIn(0f, 1f)
+                val leftNorm = (marginX / PAGE_WIDTH_PX).coerceIn(0f, 0.96f)
+                val topNorm = (topPx / PAGE_HEIGHT_PX).coerceIn(0f, 0.97f)
+                val rightNorm = ((marginX + contentWidth) / PAGE_WIDTH_PX).coerceIn(leftNorm + 0.02f, 1f)
+                val bottomNorm = (bottomPx / PAGE_HEIGHT_PX).coerceIn(topNorm + 0.01f, 1f)
 
                 renderedParagraphs.add(
                     RenderedLessonParagraph(
@@ -434,11 +459,11 @@ class AndroidLessonPageRenderer : LessonPageRenderer {
                         text = paragraphText,
                         bboxLeft = leftNorm,
                         bboxTop = topNorm,
-                        bboxRight = rightNorm.coerceAtLeast(leftNorm + 0.02f),
-                        bboxBottom = bottomNorm.coerceAtLeast(topNorm + 0.01f)
+                        bboxRight = rightNorm,
+                        bboxBottom = bottomNorm
                     )
                 )
-                cursorY += layout.height + chosenFontSpec.paragraphGap
+                cursorY = topPx + layout.height + chosenFontSpec.paragraphGap
             }
 
             // Footer nhẹ cuối trang
@@ -530,7 +555,8 @@ class EnglishTextLessonImporter(
     private val pageRenderer: LessonPageRenderer = AndroidLessonPageRenderer(),
     private val clock: () -> Long = System::currentTimeMillis,
     private val idGenerator: () -> String = { UUID.randomUUID().toString() },
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val runInTransaction: suspend (suspend () -> Unit) -> Unit = { block -> block() }
 ) {
 
     suspend fun importFromStream(
@@ -540,18 +566,20 @@ class EnglishTextLessonImporter(
         folderName: String = TextLessonPlanner.DEFAULT_ENGLISH_FOLDER,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): Result<DocumentEntity> = withContext(ioDispatcher) {
-        runCatching {
-            if (!sourceFileName.isNullOrBlank() && !TextLessonPlanner.isSupportedTextFileName(sourceFileName)) {
-                error("Chỉ hỗ trợ file văn bản .txt hoặc .md.")
+        inputStream.use { stream ->
+            runCatching {
+                if (!sourceFileName.isNullOrBlank() && !TextLessonPlanner.isSupportedTextFileName(sourceFileName)) {
+                    error("Chỉ hỗ trợ file văn bản .txt hoặc .md.")
+                }
+                val rawText = TextLessonPlanner.readUtf8StreamSafely(stream)
+                importFromTextInternal(
+                    rawContent = rawText,
+                    explicitTitle = explicitTitle,
+                    sourceFileName = sourceFileName,
+                    folderName = folderName,
+                    onProgress = onProgress
+                )
             }
-            val rawText = inputStream.use { TextLessonPlanner.readUtf8StreamSafely(it) }
-            importFromTextInternal(
-                rawContent = rawText,
-                explicitTitle = explicitTitle,
-                sourceFileName = sourceFileName,
-                folderName = folderName,
-                onProgress = onProgress
-            )
         }
     }
 
@@ -687,12 +715,14 @@ class EnglishTextLessonImporter(
                 updatedAt = now
             )
 
-            documentDao.insertDocumentWithPages(document, pageEntities)
-            if (allParagraphs.isNotEmpty()) {
-                ocrDao.upsertParagraphsWithFts(allParagraphs)
-            }
-            if (allSentences.isNotEmpty()) {
-                ocrDao.upsertSentences(allSentences)
+            runInTransaction {
+                documentDao.insertDocumentWithPages(document, pageEntities)
+                if (allParagraphs.isNotEmpty()) {
+                    ocrDao.upsertParagraphsWithFts(allParagraphs)
+                }
+                if (allSentences.isNotEmpty()) {
+                    ocrDao.upsertSentences(allSentences)
+                }
             }
             return document
         } catch (e: Throwable) {

@@ -271,6 +271,11 @@ fun AppNavGraph(
                             ocrRepository = container.ocrRepository,
                             pdfImportHelper = container.pdfImportHelper,
                             englishTextLessonImporter = container.englishTextLessonImporter,
+                            webArticleLessonImporter = container.webArticleLessonImporter,
+                            smartTitleGenerator = container.smartTitleGenerator,
+                            aiDocumentNamingService = container.aiDocumentNamingService,
+                            postScanSaveCoordinator = container.postScanSaveCoordinator,
+                            safStorageConnector = container.safStorageConnector,
                             ttsManager = container.ttsManager,
                             settingsDataStore = container.settingsDataStore,
                             exportsDir = container.exportsCacheDir

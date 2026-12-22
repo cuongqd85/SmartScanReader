@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Style
@@ -83,9 +85,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartscan.reader.data.local.entity.VocabEntity
+import com.smartscan.reader.data.repository.ReviewGrade
+import com.smartscan.reader.data.repository.Sm2Scheduler
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.ui.common.BusyProgressDialog
 import com.smartscan.reader.ui.common.ConfirmDeleteDialog
+import com.smartscan.reader.ui.common.PostScanSaveSheet
+import com.smartscan.reader.ui.common.PreparedPdfExport
 import com.smartscan.reader.ui.common.ShareHelper
 import kotlinx.coroutines.launch
 
@@ -104,7 +110,29 @@ fun VocabScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var showAddLessonSheet by remember { mutableStateOf(false) }
     var showPasteLessonDialog by remember { mutableStateOf(false) }
+    var showImportUrlDialog by remember { mutableStateOf(false) }
     var vocabToDelete by remember { mutableStateOf<VocabEntity?>(null) }
+    var pendingSafExport by remember { mutableStateOf<Pair<PreparedPdfExport, String?>?>(null) }
+
+    val safCreateLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        val pending = pendingSafExport
+        pendingSafExport = null
+        if (uri != null && pending != null) {
+            viewModel.writePreparedPdfToSafUri(uri, pending.first, pending.second)
+        } else if (pending != null && pending.first.isTemporary) {
+            runCatching { pending.first.file.delete() }
+        }
+    }
+
+    val safTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.saveDefaultSafTree(uri)
+        }
+    }
 
     val importCsvLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -199,6 +227,19 @@ fun VocabScreen(
                 }
                 is VocabEvent.OpenDocument -> {
                     onOpenDocument(event.documentId, event.openReader)
+                }
+                is VocabEvent.LaunchSafCreate -> {
+                    pendingSafExport = event.prepared to event.openDocumentId
+                    safCreateLauncher.launch(event.prepared.suggestedFileName)
+                }
+                is VocabEvent.SharePdf -> {
+                    ShareHelper.sharePdf(context, event.filePath, event.title)
+                        .onFailure { err ->
+                            scope.launch {
+                                snackbarHostState.showSnackbar(err.message ?: "Không thể chia sẻ file PDF.")
+                            }
+                        }
+                    onOpenDocument(event.documentId, false)
                 }
             }
         }
@@ -320,9 +361,9 @@ fun VocabScreen(
                             )
                         } else {
                             VocabListTab(
-                                items = state.filteredItems,
-                                searchQuery = state.searchQuery,
+                                state = state,
                                 onSearchChange = viewModel::setSearchQuery,
+                                onSelectLessonFilter = viewModel::selectLessonFilter,
                                 onSpeak = viewModel::speak,
                                 onDeleteRequest = { vocabToDelete = it }
                             )
@@ -339,6 +380,7 @@ fun VocabScreen(
                             FlashcardReviewTab(
                                 state = state,
                                 onSelectFilter = viewModel::setFlashcardFilter,
+                                onSelectLessonFilter = viewModel::selectLessonFilter,
                                 onSpeak = viewModel::speak,
                                 onAnswer = viewModel::answerFlashcard,
                                 onRestart = viewModel::resetReviewSession
@@ -359,6 +401,7 @@ fun VocabScreen(
                 importLessonTextLauncher.launch(arrayOf("text/plain", "text/markdown", "*/*"))
             },
             onPasteText = { showPasteLessonDialog = true },
+            onImportFromUrl = { showImportUrlDialog = true },
             onDismiss = { showAddLessonSheet = false }
         )
     }
@@ -370,6 +413,29 @@ fun VocabScreen(
                 viewModel.importEnglishPastedText(title, content)
             },
             onDismiss = { showPasteLessonDialog = false }
+        )
+    }
+
+    if (showImportUrlDialog) {
+        ImportUrlLessonDialog(
+            onConfirm = { url, title ->
+                showImportUrlDialog = false
+                viewModel.importEnglishFromUrl(url, title)
+            },
+            onDismiss = { showImportUrlDialog = false }
+        )
+    }
+
+    state.postScanDraft?.let { draft ->
+        PostScanSaveSheet(
+            draft = draft,
+            existingFolders = state.allFolders,
+            safDefaultFolderLabel = state.settings.safDefaultFolderLabel,
+            hasSafDefaultFolder = state.settings.safDefaultTreeUri.isNotBlank(),
+            cloudAccounts = state.settings.cloudAccounts,
+            onConfirm = viewModel::confirmPostScanSave,
+            onPickSafFolderFirst = { safTreeLauncher.launch(null) },
+            onDismissOpenViewer = viewModel::dismissPostScanDraftAndOpen
         )
     }
 
@@ -471,21 +537,153 @@ private fun EmptyVocabState(
 }
 
 @Composable
+private fun StudyProgressSummaryCard(
+    dueCount: Int,
+    masteredCount: Int,
+    streakDays: Int,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudyMetricItem(
+                label = "Đến hạn",
+                value = dueCount.toString(),
+                accent = if (dueCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            StudyMetricItem(
+                label = "Đã thuộc",
+                value = masteredCount.toString(),
+                accent = MaterialTheme.colorScheme.tertiary,
+                modifier = Modifier.weight(1f)
+            )
+            StudyMetricItem(
+                label = "Chuỗi ôn",
+                value = "$streakDays ngày",
+                accent = if (streakDays > 0) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                showFlame = streakDays > 0,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun StudyMetricItem(
+    label: String,
+    value: String,
+    accent: androidx.compose.ui.graphics.Color,
+    showFlame: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                if (showFlame) {
+                    Icon(
+                        imageVector = Icons.Rounded.LocalFireDepartment,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = accent,
+                    maxLines = 1
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun LessonFilterChipRow(
+    options: List<VocabLessonFilterOption>,
+    totalCount: Int,
+    selectedLessonId: String?,
+    onSelectLesson: (String?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (options.size <= 1) return
+    LazyRow(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item(key = "__ALL__") {
+            FilterChip(
+                selected = selectedLessonId == null,
+                onClick = { onSelectLesson(null) },
+                label = { Text("Tất cả ($totalCount)", maxLines = 1) }
+            )
+        }
+        items(items = options, key = { it.id }) { opt ->
+            FilterChip(
+                selected = selectedLessonId == opt.id,
+                onClick = { onSelectLesson(opt.id) },
+                label = {
+                    val shortTitle = if (opt.label.length > 22) opt.label.take(21) + "…" else opt.label
+                    Text("$shortTitle (${opt.wordCount})", maxLines = 1)
+                }
+            )
+        }
+    }
+}
+
+@Composable
 private fun VocabListTab(
-    items: List<VocabEntity>,
-    searchQuery: String,
+    state: VocabUiState,
     onSearchChange: (String) -> Unit,
+    onSelectLessonFilter: (String?) -> Unit,
     onSpeak: (String) -> Unit,
     onDeleteRequest: (VocabEntity) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
+        StudyProgressSummaryCard(
+            dueCount = state.dueCount,
+            masteredCount = state.masteredCount,
+            streakDays = state.streakDays,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+        )
+
         OutlinedTextField(
-            value = searchQuery,
+            value = state.searchQuery,
             onValueChange = onSearchChange,
             placeholder = { Text("Tìm từ, nghĩa hoặc câu ví dụ...") },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
+                if (state.searchQuery.isNotEmpty()) {
                     IconButton(onClick = { onSearchChange("") }) {
                         Icon(Icons.Rounded.Close, contentDescription = "Xóa tìm kiếm")
                     }
@@ -498,7 +696,15 @@ private fun VocabListTab(
                 .padding(horizontal = 16.dp, vertical = 6.dp)
         )
 
-        if (items.isEmpty()) {
+        LessonFilterChipRow(
+            options = state.lessonFilterOptions,
+            totalCount = state.allItems.size,
+            selectedLessonId = state.selectedLessonFilterId,
+            onSelectLesson = onSelectLessonFilter,
+            modifier = Modifier.padding(bottom = 4.dp)
+        )
+
+        if (state.filteredItems.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -506,7 +712,11 @@ private fun VocabListTab(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "Không tìm thấy từ vựng khớp với \"$searchQuery\"",
+                    text = if (state.searchQuery.isNotBlank()) {
+                        "Không tìm thấy từ vựng khớp với \"${state.searchQuery}\""
+                    } else {
+                        "Chưa có từ vựng nào trong bộ lọc này."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -517,7 +727,7 @@ private fun VocabListTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(items = items, key = { it.id }) { item ->
+                items(items = state.filteredItems, key = { it.id }) { item ->
                     VocabItemCard(
                         item = item,
                         onSpeakWord = { onSpeak(item.word) },
@@ -644,18 +854,35 @@ private fun VocabItemCard(
 private fun FlashcardReviewTab(
     state: VocabUiState,
     onSelectFilter: (FlashcardFilter) -> Unit,
+    onSelectLessonFilter: (String?) -> Unit,
     onSpeak: (String) -> Unit,
-    onAnswer: (VocabEntity, Boolean) -> Unit,
+    onAnswer: (VocabEntity, ReviewGrade) -> Unit,
     onRestart: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+            .padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        StudyProgressSummaryCard(
+            dueCount = state.dueCount,
+            masteredCount = state.masteredCount,
+            streakDays = state.streakDays,
+            modifier = Modifier.padding(horizontal = 16.dp)
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        LessonFilterChipRow(
+            options = state.lessonFilterOptions,
+            totalCount = state.allItems.size,
+            selectedLessonId = state.selectedLessonFilterId,
+            onSelectLesson = onSelectLessonFilter,
+            modifier = Modifier.padding(bottom = 4.dp)
+        )
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -691,7 +918,8 @@ private fun FlashcardReviewTab(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Card(
@@ -772,6 +1000,7 @@ private fun FlashcardReviewTab(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
                     .graphicsLayer {
                         rotationY = rotation
                         cameraDistance = 14f * density
@@ -895,31 +1124,102 @@ private fun FlashcardReviewTab(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+
+            val gradePreviews = remember(
+                currentCard.id,
+                currentCard.reviewCount,
+                currentCard.easeFactor,
+                currentCard.intervalDays,
+                currentCard.lapses
+            ) {
+                Sm2Scheduler.previewLabels(currentCard)
+            }
 
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
                     .padding(bottom = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedButton(
-                    onClick = { onAnswer(currentCard, false) },
+                Sm2GradeButton(
+                    grade = ReviewGrade.AGAIN,
+                    intervalLabel = gradePreviews[ReviewGrade.AGAIN].orEmpty(),
+                    enabled = !state.isAnsweringCard,
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    onClick = { onAnswer(currentCard, ReviewGrade.AGAIN) },
                     modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Ôn lại")
-                }
-                Button(
-                    onClick = { onAnswer(currentCard, true) },
+                )
+                Sm2GradeButton(
+                    grade = ReviewGrade.HARD,
+                    intervalLabel = gradePreviews[ReviewGrade.HARD].orEmpty(),
+                    enabled = !state.isAnsweringCard,
+                    containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                    onClick = { onAnswer(currentCard, ReviewGrade.HARD) },
                     modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Nhớ rồi")
-                }
+                )
+                Sm2GradeButton(
+                    grade = ReviewGrade.GOOD,
+                    intervalLabel = gradePreviews[ReviewGrade.GOOD].orEmpty(),
+                    enabled = !state.isAnsweringCard,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    onClick = { onAnswer(currentCard, ReviewGrade.GOOD) },
+                    modifier = Modifier.weight(1f)
+                )
+                Sm2GradeButton(
+                    grade = ReviewGrade.EASY,
+                    intervalLabel = gradePreviews[ReviewGrade.EASY].orEmpty(),
+                    enabled = !state.isAnsweringCard,
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    onClick = { onAnswer(currentCard, ReviewGrade.EASY) },
+                    modifier = Modifier.weight(1f)
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun Sm2GradeButton(
+    grade: ReviewGrade,
+    intervalLabel: String,
+    enabled: Boolean,
+    containerColor: androidx.compose.ui.graphics.Color,
+    contentColor: androidx.compose.ui.graphics.Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        color = if (enabled) containerColor else containerColor.copy(alpha = 0.5f),
+        contentColor = contentColor,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = grade.label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+            Text(
+                text = intervalLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = contentColor.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

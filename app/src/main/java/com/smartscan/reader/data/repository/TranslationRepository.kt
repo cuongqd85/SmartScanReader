@@ -9,6 +9,7 @@ import com.smartscan.reader.domain.translate.SentenceExplanation
 import com.smartscan.reader.domain.translate.TranslationProvider
 import com.smartscan.reader.domain.translate.TranslationResult
 import com.smartscan.reader.domain.translate.WordLookupResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -29,7 +30,8 @@ class TranslationRepository(
     private val translationDao: TranslationDao,
     private val translationService: HybridTranslationService,
     private val json: Json = GeminiClient.defaultJson(),
-    private val clock: () -> Long = { System.currentTimeMillis() }
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val maxCacheEntries: Int = DEFAULT_MAX_CACHE_ENTRIES
 ) {
 
     suspend fun translateSentence(
@@ -45,39 +47,66 @@ class TranslationRepository(
         val contextHash = sha256(normalizeForHash(paragraphContext))
         val hashKey = computeCacheKey(KIND_SENTENCE, cleanSentence, contextHash)
 
-        if (!forceRefresh) {
-            val cached = translationDao.getByHash(hashKey)
-            if (cached != null && cached.translatedText.isNotBlank()) {
-                if (sentenceId != null) {
-                    ocrDao.updateSentenceTranslation(sentenceId, cached.translatedText)
-                }
-                return@withContext Result.success(
-                    TranslationResult(
-                        translatedText = cached.translatedText,
-                        provider = cached.provider,
-                        fromCache = true
-                    )
-                )
-            }
-        }
+        val cached = translationDao.getByHash(hashKey)
+        val hasUsableCache = cached != null && cached.translatedText.isNotBlank()
+        val shouldUpgradeOfflineCache = hasUsableCache &&
+            cached.provider == TranslationProvider.MLKIT_OFFLINE &&
+            translationService.hasConfiguredOnlineAi()
 
-        translationService.translateSentence(cleanSentence, paragraphContext).onSuccess { result ->
-            val existing = translationDao.getByHash(hashKey)
-            translationDao.upsert(
-                TranslationCacheEntity(
-                    hashKey = hashKey,
-                    sourceText = cleanSentence,
-                    contextHash = contextHash,
-                    translatedText = result.translatedText,
-                    explanationJson = existing?.explanationJson,
-                    provider = result.provider,
-                    updatedAt = clock()
+        if (!forceRefresh && hasUsableCache && !shouldUpgradeOfflineCache) {
+            if (sentenceId != null) {
+                ocrDao.updateSentenceTranslation(sentenceId, cached.translatedText)
+            }
+            return@withContext Result.success(
+                TranslationResult(
+                    translatedText = cached.translatedText,
+                    provider = cached.provider,
+                    fromCache = true
                 )
             )
+        }
+
+        val serviceResult = try {
+            translationService.translateSentence(cleanSentence, paragraphContext)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        }
+
+        if (serviceResult.isSuccess) {
+            val result = serviceResult.getOrThrow()
+            translationDao.upsertTranslationPreservingExplanation(
+                hashKey = hashKey,
+                sourceText = cleanSentence,
+                contextHash = contextHash,
+                translatedText = result.translatedText,
+                provider = result.provider,
+                updatedAt = clock()
+            )
+            pruneIfNeeded()
             if (sentenceId != null) {
                 ocrDao.updateSentenceTranslation(sentenceId, result.translatedText)
             }
+            return@withContext Result.success(result)
         }
+
+        // Nếu đang nâng cấp bản dịch offline mà AI lỗi tạm thời (mất mạng), vẫn trả lại bản cache offline.
+        if (!forceRefresh && shouldUpgradeOfflineCache && cached != null) {
+            if (sentenceId != null) {
+                ocrDao.updateSentenceTranslation(sentenceId, cached.translatedText)
+            }
+            return@withContext Result.success(
+                TranslationResult(
+                    translatedText = cached.translatedText,
+                    provider = cached.provider,
+                    fromCache = true,
+                    fallbackNote = "AI tạm không khả dụng — đang dùng bản dịch Offline đã lưu."
+                )
+            )
+        }
+
+        serviceResult
     }
 
     suspend fun translateParagraph(
@@ -91,38 +120,65 @@ class TranslationRepository(
         }
         val hashKey = computeCacheKey(KIND_PARAGRAPH, cleanParagraph, "")
 
-        if (!forceRefresh) {
-            val cached = translationDao.getByHash(hashKey)
-            if (cached != null && cached.translatedText.isNotBlank()) {
-                if (paragraphId != null) {
-                    ocrDao.updateParagraphTranslationAndFts(paragraphId, cached.translatedText)
-                }
-                return@withContext Result.success(
-                    TranslationResult(
-                        translatedText = cached.translatedText,
-                        provider = cached.provider,
-                        fromCache = true
-                    )
-                )
-            }
-        }
+        val cached = translationDao.getByHash(hashKey)
+        val hasUsableCache = cached != null && cached.translatedText.isNotBlank()
+        val shouldUpgradeOfflineCache = hasUsableCache &&
+            cached.provider == TranslationProvider.MLKIT_OFFLINE &&
+            translationService.hasConfiguredOnlineAi()
 
-        translationService.translateParagraph(cleanParagraph).onSuccess { result ->
-            translationDao.upsert(
-                TranslationCacheEntity(
-                    hashKey = hashKey,
-                    sourceText = cleanParagraph,
-                    contextHash = "",
-                    translatedText = result.translatedText,
-                    explanationJson = null,
-                    provider = result.provider,
-                    updatedAt = clock()
+        if (!forceRefresh && hasUsableCache && !shouldUpgradeOfflineCache) {
+            if (paragraphId != null) {
+                ocrDao.updateParagraphTranslationAndFts(paragraphId, cached.translatedText)
+            }
+            return@withContext Result.success(
+                TranslationResult(
+                    translatedText = cached.translatedText,
+                    provider = cached.provider,
+                    fromCache = true
                 )
             )
+        }
+
+        val serviceResult = try {
+            translationService.translateParagraph(cleanParagraph)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        }
+
+        if (serviceResult.isSuccess) {
+            val result = serviceResult.getOrThrow()
+            translationDao.upsertTranslationPreservingExplanation(
+                hashKey = hashKey,
+                sourceText = cleanParagraph,
+                contextHash = "",
+                translatedText = result.translatedText,
+                provider = result.provider,
+                updatedAt = clock()
+            )
+            pruneIfNeeded()
             if (paragraphId != null) {
                 ocrDao.updateParagraphTranslationAndFts(paragraphId, result.translatedText)
             }
+            return@withContext Result.success(result)
         }
+
+        if (!forceRefresh && shouldUpgradeOfflineCache && cached != null) {
+            if (paragraphId != null) {
+                ocrDao.updateParagraphTranslationAndFts(paragraphId, cached.translatedText)
+            }
+            return@withContext Result.success(
+                TranslationResult(
+                    translatedText = cached.translatedText,
+                    provider = cached.provider,
+                    fromCache = true,
+                    fallbackNote = "AI tạm không khả dụng — đang dùng bản dịch Offline đã lưu."
+                )
+            )
+        }
+
+        serviceResult
     }
 
     suspend fun translatePageParagraphs(
@@ -211,33 +267,40 @@ class TranslationRepository(
             }
         }
 
-        translationService.explainSentenceForLearner(cleanSentence, paragraphContext).onSuccess { explanation ->
+        val serviceResult = try {
+            translationService.explainSentenceForLearnerWithProvider(cleanSentence, paragraphContext)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        }
+
+        serviceResult.map { (explanation, provider) ->
             val encoded = json.encodeToString(explanation)
-            val existing = translationDao.getByHash(hashKey)
-            val bestTranslation = explanation.translation.ifBlank { existing?.translatedText.orEmpty() }
-            translationDao.upsert(
-                TranslationCacheEntity(
-                    hashKey = hashKey,
-                    sourceText = cleanSentence,
-                    contextHash = contextHash,
-                    translatedText = bestTranslation,
-                    explanationJson = encoded,
-                    provider = TranslationProvider.GEMINI,
-                    updatedAt = clock()
-                )
+            translationDao.upsertExplanationPreservingTranslation(
+                hashKey = hashKey,
+                sourceText = cleanSentence,
+                contextHash = contextHash,
+                translatedText = explanation.translation,
+                explanationJson = encoded,
+                provider = provider,
+                updatedAt = clock()
             )
+            pruneIfNeeded()
             if (sentenceId != null) {
                 ocrDao.updateSentenceExplanation(sentenceId, encoded)
-                if (bestTranslation.isNotBlank()) {
-                    ocrDao.updateSentenceTranslation(sentenceId, bestTranslation)
+                if (explanation.translation.isNotBlank()) {
+                    ocrDao.updateSentenceTranslation(sentenceId, explanation.translation)
                 }
             }
+            explanation
         }
     }
 
     suspend fun lookupWordInContext(
         word: String,
-        sentence: String
+        sentence: String,
+        forceRefresh: Boolean = false
     ): Result<WordLookupResult> = withContext(Dispatchers.IO) {
         val cleanWord = word.trim()
         if (cleanWord.isEmpty()) {
@@ -247,15 +310,27 @@ class TranslationRepository(
         val hashKey = computeCacheKey(KIND_WORD, cleanWord.lowercase(), contextHash)
 
         val cached = translationDao.getByHash(hashKey)
-        val cachedJson = cached?.explanationJson
-        if (!cachedJson.isNullOrBlank()) {
-            val parsed = runCatching { json.decodeFromString<WordLookupResult>(cachedJson) }.getOrNull()
-            if (parsed != null) {
-                return@withContext Result.success(parsed)
-            }
+        val cachedParsed = cached?.explanationJson?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { json.decodeFromString<WordLookupResult>(raw) }.getOrNull()
+        }
+        val shouldUpgradeOffline = cachedParsed != null &&
+            cached.provider == TranslationProvider.MLKIT_OFFLINE &&
+            translationService.hasConfiguredOnlineAi()
+
+        if (!forceRefresh && cachedParsed != null && !shouldUpgradeOffline) {
+            return@withContext Result.success(cachedParsed)
         }
 
-        translationService.lookupWordInContext(cleanWord, sentence).map { (lookup, provider) ->
+        val serviceResult = try {
+            translationService.lookupWordInContext(cleanWord, sentence)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        }
+
+        if (serviceResult.isSuccess) {
+            val (lookup, provider) = serviceResult.getOrThrow()
             val encoded = json.encodeToString(lookup)
             translationDao.upsert(
                 TranslationCacheEntity(
@@ -268,7 +343,21 @@ class TranslationRepository(
                     updatedAt = clock()
                 )
             )
-            lookup
+            pruneIfNeeded()
+            return@withContext Result.success(lookup)
+        }
+
+        if (!forceRefresh && shouldUpgradeOffline && cachedParsed != null) {
+            return@withContext Result.success(cachedParsed)
+        }
+
+        serviceResult.map { it.first }
+    }
+
+    private suspend fun pruneIfNeeded() {
+        val limit = maxCacheEntries.coerceAtLeast(1)
+        if (translationDao.count() > limit) {
+            translationDao.pruneOldEntries(limit)
         }
     }
 
@@ -286,6 +375,7 @@ class TranslationRepository(
     }
 
     companion object {
+        const val DEFAULT_MAX_CACHE_ENTRIES = 5_000
         private const val KIND_SENTENCE = "sentence"
         private const val KIND_PARAGRAPH = "paragraph"
         private const val KIND_WORD = "word"

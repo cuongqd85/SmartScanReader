@@ -91,4 +91,17 @@ object ReadAlongController {
     fun toggleReadAlongSpeed(currentSpeed: Float): Float {
         return if (kotlin.math.abs(currentSpeed - 0.75f) < 0.05f) 1.0f else 0.75f
     }
+
+    fun formatSpeedLabel(speed: Float): String {
+        val rounded = kotlin.math.round(speed * 100f) / 100f
+        return when {
+            kotlin.math.abs(rounded - 0.6f) < 0.01f -> "0.6x"
+            kotlin.math.abs(rounded - 0.75f) < 0.01f -> "0.75x"
+            kotlin.math.abs(rounded - 1.0f) < 0.01f -> "1.0x"
+            kotlin.math.abs(rounded - 1.25f) < 0.01f -> "1.25x"
+            kotlin.math.abs(rounded - 1.5f) < 0.01f -> "1.5x"
+            rounded == rounded.toInt().toFloat() -> "${rounded.toInt()}.0x"
+            else -> "${String.format(java.util.Locale.US, "%.2f", rounded).trimEnd('0').trimEnd('.')}x"
+        }
+    }
 }

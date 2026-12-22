@@ -72,7 +72,8 @@ fun ReadAlongCaptionBar(
     onRequestTranslate: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isSlow = kotlin.math.abs(currentSpeed - 0.75f) < 0.05f
+    val isNonDefaultSpeed = kotlin.math.abs(currentSpeed - 1.0f) >= 0.05f
+    val speedLabel = ReadAlongController.formatSpeedLabel(currentSpeed)
     val isPlayingCurrent = activeParagraph != null &&
         ttsState.isSpeaking &&
         ttsState.activeParagraphId == activeParagraph.paragraph.id
@@ -335,11 +336,11 @@ fun ReadAlongCaptionBar(
                         }
                     )
                     FilterChip(
-                        selected = isSlow,
+                        selected = isNonDefaultSpeed,
                         onClick = onToggleSpeed,
                         label = {
                             Text(
-                                text = if (isSlow) "0.75x" else "1.0x",
+                                text = speedLabel,
                                 style = MaterialTheme.typography.labelSmall
                             )
                         },

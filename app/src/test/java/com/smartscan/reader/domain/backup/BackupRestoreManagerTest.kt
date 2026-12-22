@@ -102,18 +102,40 @@ class BackupRestoreManagerTest {
         override fun observeByDocument(documentId: String): Flow<List<VocabEntity>> =
             state.map { it.values.filter { v -> v.documentId == documentId } }
         override suspend fun getById(id: String): VocabEntity? = state.value[id]
-        override suspend fun findByWordIgnoreCase(word: String): VocabEntity? =
-            state.value.values.firstOrNull { it.word.equals(word, ignoreCase = true) }
+        override suspend fun findByNormalizedWord(normalizedWord: String): VocabEntity? =
+            state.value.values.firstOrNull { it.normalizedWord == normalizedWord }
+        override suspend fun getAllNormalizedWords(): List<String> =
+            state.value.values.map { it.normalizedWord }
         override suspend fun getAll(): List<VocabEntity> = state.value.values.sortedByDescending { it.createdAt }
         override suspend fun upsert(entry: VocabEntity) {
             state.value = state.value + (entry.id to entry)
         }
+        override suspend fun upsertAll(entries: List<VocabEntity>) {
+            val next = state.value.toMutableMap()
+            entries.forEach { next[it.id] = it }
+            state.value = next
+        }
         override suspend fun deleteById(id: String) {
             state.value = state.value - id
         }
-        override suspend fun updateReviewProgress(id: String, reviewCount: Int, nextReviewAt: Long) {
+        override suspend fun updateReviewProgress(
+            id: String,
+            reviewCount: Int,
+            nextReviewAt: Long,
+            easeFactor: Float,
+            intervalDays: Int,
+            lapses: Int
+        ) {
             val existing = state.value[id] ?: return
-            state.value = state.value + (id to existing.copy(reviewCount = reviewCount, nextReviewAt = nextReviewAt))
+            state.value = state.value + (
+                id to existing.copy(
+                    reviewCount = reviewCount,
+                    nextReviewAt = nextReviewAt,
+                    easeFactor = easeFactor,
+                    intervalDays = intervalDays,
+                    lapses = lapses
+                )
+            )
         }
         override suspend fun count(): Int = state.value.size
     }
@@ -124,6 +146,40 @@ class BackupRestoreManagerTest {
         override suspend fun getByHash(hashKey: String): TranslationCacheEntity? = store[hashKey]
         override suspend fun upsert(entry: TranslationCacheEntity) {
             store[entry.hashKey] = entry
+        }
+        override suspend fun updateTranslationOnly(
+            hashKey: String,
+            translatedText: String,
+            provider: String,
+            updatedAt: Long
+        ): Int {
+            val existing = store[hashKey] ?: return 0
+            store[hashKey] = existing.copy(
+                translatedText = translatedText,
+                provider = provider,
+                updatedAt = updatedAt
+            )
+            return 1
+        }
+        override suspend fun updateExplanation(
+            hashKey: String,
+            explanationJson: String,
+            translatedText: String,
+            provider: String,
+            updatedAt: Long
+        ): Int {
+            val existing = store[hashKey] ?: return 0
+            store[hashKey] = existing.copy(
+                explanationJson = explanationJson,
+                translatedText = translatedText.ifEmpty { existing.translatedText },
+                provider = provider,
+                updatedAt = updatedAt
+            )
+            return 1
+        }
+        override suspend fun pruneOldEntries(maxEntries: Int) {
+            val keep = store.values.sortedByDescending { it.updatedAt }.take(maxEntries).map { it.hashKey }.toSet()
+            store.keys.retainAll(keep)
         }
         override suspend fun deleteAll() {
             store.clear()

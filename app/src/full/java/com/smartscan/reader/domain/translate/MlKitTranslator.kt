@@ -7,7 +7,10 @@ import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
@@ -17,12 +20,14 @@ class MlKitTranslator : OfflineTranslator {
     private val viModel: TranslateRemoteModel by lazy {
         TranslateRemoteModel.Builder(TranslateLanguage.VIETNAMESE).build()
     }
+    private val lifecycleMutex = Mutex()
+    private val translatorLock = Any()
 
     @Volatile
     private var translator: Translator? = null
 
     private fun getOrCreateTranslator(): Translator {
-        return translator ?: synchronized(this) {
+        return translator ?: synchronized(translatorLock) {
             translator ?: Translation.getClient(
                 TranslatorOptions.Builder()
                     .setSourceLanguage(TranslateLanguage.ENGLISH)
@@ -32,38 +37,64 @@ class MlKitTranslator : OfflineTranslator {
         }
     }
 
+    private fun closeTranslatorLocked() {
+        val current = synchronized(translatorLock) {
+            val existing = translator
+            translator = null
+            existing
+        }
+        runCatching { current?.close() }
+    }
+
     override suspend fun isModelDownloaded(): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             modelManager.isModelDownloaded(viModel).await()
-        }.getOrDefault(false)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     override suspend fun downloadModel(requireWifi: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val conditionsBuilder = DownloadConditions.Builder()
-            if (requireWifi) {
-                conditionsBuilder.requireWifi()
+        lifecycleMutex.withLock {
+            try {
+                val conditionsBuilder = DownloadConditions.Builder()
+                if (requireWifi) {
+                    conditionsBuilder.requireWifi()
+                }
+                val conditions = conditionsBuilder.build()
+                getOrCreateTranslator().downloadModelIfNeeded(conditions).await()
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                Result.failure(
+                    IllegalStateException(
+                        "Không thể tải gói dịch Offline Anh–Việt. Hãy kiểm tra kết nối mạng (${err.message ?: "lỗi không rõ"}).",
+                        err
+                    )
+                )
             }
-            val conditions = conditionsBuilder.build()
-            getOrCreateTranslator().downloadModelIfNeeded(conditions).await()
-            Unit
-        }.recoverCatching { err ->
-            throw IllegalStateException(
-                "Không thể tải gói dịch Offline Anh–Việt. Hãy kiểm tra kết nối mạng (${err.message ?: "lỗi không rõ"}).",
-                err
-            )
         }
     }
 
     override suspend fun deleteModel(): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            modelManager.deleteDownloadedModel(viModel).await()
-            Unit
-        }.recoverCatching { err ->
-            throw IllegalStateException(
-                "Không thể xóa gói dịch Offline (${err.message ?: "lỗi không rõ"}).",
-                err
-            )
+        lifecycleMutex.withLock {
+            try {
+                closeTranslatorLocked()
+                modelManager.deleteDownloadedModel(viModel).await()
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                Result.failure(
+                    IllegalStateException(
+                        "Không thể xóa gói dịch Offline (${err.message ?: "lỗi không rõ"}).",
+                        err
+                    )
+                )
+            }
         }
     }
 
@@ -76,27 +107,30 @@ class MlKitTranslator : OfflineTranslator {
             return@withContext Result.failure(IllegalArgumentException("Không có nội dung để dịch."))
         }
 
-        runCatching {
-            val downloaded = modelManager.isModelDownloaded(viModel).await()
-            if (!downloaded) {
-                if (!autoDownloadIfNeeded) {
-                    throw OfflineModelNotDownloadedException()
+        lifecycleMutex.withLock {
+            try {
+                val downloaded = modelManager.isModelDownloaded(viModel).await()
+                if (!downloaded) {
+                    if (!autoDownloadIfNeeded) {
+                        throw OfflineModelNotDownloadedException()
+                    }
+                    val conditions = DownloadConditions.Builder().build()
+                    getOrCreateTranslator().downloadModelIfNeeded(conditions).await()
                 }
-                val conditions = DownloadConditions.Builder().build()
-                getOrCreateTranslator().downloadModelIfNeeded(conditions).await()
+                val translated = getOrCreateTranslator().translate(cleanText).await().trim()
+                if (translated.isEmpty()) {
+                    throw IllegalStateException("Bộ dịch Offline không trả về nội dung.")
+                }
+                Result.success(translated)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                Result.failure(err)
             }
-            val translated = getOrCreateTranslator().translate(cleanText).await().trim()
-            if (translated.isEmpty()) {
-                throw IllegalStateException("Bộ dịch Offline không trả về nội dung.")
-            }
-            translated
         }
     }
 
     override fun close() {
-        synchronized(this) {
-            translator?.close()
-            translator = null
-        }
+        closeTranslatorLocked()
     }
 }

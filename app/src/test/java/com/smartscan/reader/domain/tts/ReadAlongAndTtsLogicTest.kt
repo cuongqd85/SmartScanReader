@@ -118,6 +118,11 @@ class ReadAlongAndTtsLogicTest {
         )
         assertEquals(0.75f, ReadAlongController.toggleReadAlongSpeed(1.0f), 0.001f)
         assertEquals(1.0f, ReadAlongController.toggleReadAlongSpeed(0.75f), 0.001f)
+        assertEquals("0.6x", ReadAlongController.formatSpeedLabel(0.6f))
+        assertEquals("0.75x", ReadAlongController.formatSpeedLabel(0.75f))
+        assertEquals("1.0x", ReadAlongController.formatSpeedLabel(1.0f))
+        assertEquals("1.25x", ReadAlongController.formatSpeedLabel(1.25f))
+        assertEquals("1.5x", ReadAlongController.formatSpeedLabel(1.5f))
     }
 
     @Test
