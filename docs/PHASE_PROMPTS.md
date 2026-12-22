@@ -17,7 +17,7 @@ $headers = @{
 $body = @{
     projectId = $env:ANTIGRAVITY_PROJECT_ID
     title = "<TIÊU ĐỀ ĐỢT TIẾP THEO>"
-    model = "pro"
+    model = "<MODEL_ID THEO MỤC ĐỢT TIẾP THEO, VD: gemini-4-neon-high / gemini-4-neon-xhigh / gemini-4-carbon-high / gemini-4-carbon-medium>"
     tags  = @("SmartScanReader", "phase-<N>")
     prompt = @(@{ text = "<NỘI DUNG PROMPT ĐỢT TIẾP THEO>" })
 } | ConvertTo-Json -Depth 5 -Compress
@@ -954,3 +954,262 @@ Invoke-RestMethod -Method Post `
 >    - Xác minh chữ ký `apksigner verify --verbose --print-certs` cho đủ 6 Release APKs (`standard` & `full`), tính SHA-256 và đo dung lượng thực tế.
 >    - Viết `docs/TEST_REPORT_v2.4.0.md`, cập nhật `PROJECT_PLAN.md` (hoàn thành 100% Đợt 16–19) & `README.md` (cập nhật tính năng mới `v2.1.0`–`v2.4.0`).
 >    - Commit, `git push origin main`, tạo & đẩy tag `v2.4.0` (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`), và báo cáo tổng kết đầy đủ toàn bộ chuỗi nâng cấp `v2.1.0` → `v2.4.0` kèm link tạo GitHub Release `v2.4.0` cho người dùng.
+
+---
+
+## ĐỢT 20 (v2.5.0) — Sửa Lỗi Lõi Scan, Nâng Chất Lượng Ảnh 300 DPI, Chỉnh Tay, Watermark & Xuất JPG/Ảnh Dài
+
+- **Title:** `Đợt 20 (v2.5.0): SmartScan Reader — Nâng Chất Lượng Ảnh 300 DPI, Chỉnh Tay, Watermark & Xuất JPG/Ảnh Dài`
+- **Model đề xuất:** `gemini-4-neon-high` (*Gemini 4 Neon — High*)
+- **Tag:** `SmartScanReader`, `phase-20`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 20 (v2.5.0)** — chặng mở đầu chuỗi nâng cấp **Chuẩn Scan Pro & Lõi PDF Nén Sâu (`v2.5.0` → `v2.8.0`)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md` (phần ĐỢT 20), và rà soát code hiện tại từ `v2.4.0` trước khi bắt đầu.
+>
+> **Lưu ý môi trường & quy chuẩn chung:**
+> - Tự chọn `$env:JAVA_HOME` (`C:\Program Files\Android\Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`. Khi `git push`, đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - Kiểm tra không bao giờ commit `local.properties` hay `*.jks`. Chạy các lệnh Gradle Debug / Test / Lint / Release / Flavor **tuần tự** (tránh KSP race condition).
+> - Giữ triết lý siêu nhẹ: **0 thư viện native nặng**, giữ APK `standard` `arm64-v8a` quanh ~3.9–4.2 MB.
+> - **Không đổi Room Schema** ở Đợt này (giữ `SCHEMA_VERSION = 4`).
+>
+> **Phạm vi Đợt 20 (`v2.5.0`, `versionCode = 20`):**
+>
+> 1. **Sửa Triệt Để Các Lỗi & Điểm Nghẽn Scan Phát Hiện Ở `v2.4.0`:**
+>    - **`DocumentDetailScreen.kt`:** Xóa cụm 4 nút bị khai báo trùng lặp (`Chèn`, `Tách`, `Ký/Dấu`, `Bỏ dấu`) ở thanh `LazyRow` dưới cùng (lặp sau nút `Sắp xếp`), sắp xếp thứ tự nút hợp lý gọn gàng.
+>    - **Đồng bộ độ phân giải lọc ảnh đạt chuẩn 300 DPI (`2480 px`):** Cập nhật `ImageFilterProcessor.renderFilteredPage(...)` nhận tham số `maxDimension: Int` (mặc định tối thiểu `2480` thay vì chặn cứng `DEFAULT_MAX_DIMENSION = 2200`) và truyền theo `qualityPreset.maxBitmapDimension.coerceAtLeast(2200)` trong `DocumentRepository` để chế độ *Sắc nét in ấn* (`HIGH = 2480 px`) không bao giờ bị tụt phân giải khi áp bộ lọc `SHARP_TEXT` / `MAGIC_COLOR` / `BW_DOCUMENT` / `GRAYSCALE`.
+>    - **Chống Double-Enhancement cho `SHARP_TEXT` (`ImageFilterProcessor.kt`):** Viết hàm thuần Kotlin `isAlreadyCleanWhiteBackground(pixels, width, height)` kiểm tra nhanh tỉ lệ điểm nền sáng đều & độ lệch màu nền trước khi chia lưới nền: nếu ảnh từ ML Kit `SCANNER_MODE_FULL` đã có nền trắng phẳng sẵn, bỏ qua bước chia lưới nền gắt & chỉ áp giãn tương phản nhẹ + USM dịu (`amount = 1.0f`, `threshold = 8`) để tránh cháy sáng / viền hào quang (*halo*) quanh chữ hoặc làm bạc hình minh họa.
+>    - **Nâng chất lượng `BW_DOCUMENT` (hết nhiễu viền JPEG):**
+>      - Cải tiến `applyBlackAndWhitePixels` với vùng chuyển tiếp mềm chống răng cưa nhẹ quanh ngưỡng (soft-threshold / anti-aliased 3–4 mức xám sát biên hoặc tùy chọn nhị phân sạch) để nét chữ mảnh/dấu tiếng Việt sắc gọn, không đứt nét.
+>      - Khi `filter == PageFilter.BW_DOCUMENT`, lưu file hiển thị ra đuôi **`.png` (lossless)** thay vì `.jpg` Q=90 trong `DocumentRepository` (`renderPageWithFilter`, `saveScannedDocument`, `appendScannedPages`, `replacePage`, `insertPagesAt`, `applyFilterToPagesInternal`, `rotatePage`, `restoreOriginalPage`), triệt tiêu hoàn toàn *JPEG mosquito ringing*.
+>    - **Bảo vệ trang đã đóng dấu & chống suy hao xoay lặp:**
+>      - Trong `DocumentDetailScreen` / `DocumentDetailViewModel`: nếu trang hiện tại đã có dấu/chữ ký (`imagePath.contains("_stamped_")`), hiện hộp thoại xác nhận rõ khi người dùng bấm đổi bộ lọc, *"Áp hết"*, hoặc xoay trang (tránh mất chữ ký âm thầm).
+>      - Kiểm tra `rotateImageFile` luôn dùng `jpegQuality = 96` (hoặc PNG lossless nếu nguồn là PNG) và bảo toàn kích thước gốc tới `SAFE_ORIGINAL_MAX_DIMENSION`.
+>
+> 2. **Thanh Kéo Tinh Chỉnh Ảnh Thủ Công (`PageImageAdjustments`):**
+>    - Tạo data class thuần Kotlin `ImageAdjustments(brightness: Float = 0f, contrast: Float = 1f, sharpnessOrThreshold: Float = 0f)` kèm hàm `ImageFilterProcessor.applyAdjustmentsPixels(...)` (chạy thuần `IntArray`, dễ unit test JVM).
+>    - Trong `DocumentDetailScreen` (tab `Ảnh/PDF`), thêm nút **"Chỉnh sáng/nét"** mở panel gọn ngay dưới trang ảnh gồm 3 thanh trượt **Độ sáng (`-40..+40`)**, **Tương phản (`0.7..1.5`)**, **Độ sắc nét / Ngưỡng Đen-Trắng (`-1..+1`)** kèm xem trước nhanh trên bitmap thu nhỏ (< 60 ms), nút **Đặt lại** và nút **Áp dụng** (ghi đè display file + tái tạo PDF, vẫn giữ nguyên `originalImagePath`).
+>
+> 3. **Watermark Bảo Mật Chéo + Tùy Chọn Khổ Giấy, Lề & Đánh Số Trang PDF:**
+>    - Tạo `PdfExportOptions` (thuần Kotlin) gồm:
+>      - `pageSizeMode`: `A4` (mặc định), `AUTO_FIT` (khít tỉ lệ từng ảnh, không dải trắng thừa), `LETTER`.
+>      - `marginPreset`: `NONE` (0 pt), `NARROW` (18 pt), `NORMAL` (32 pt).
+>      - `showPageNumbers`: `Boolean = false` (in chân trang gọn `1 / N`).
+>      - `watermarkText`: `String = ""` (ví dụ preset nhanh *"CHỈ DÙNG ĐỂ ĐỐI CHIẾU"*, *"BẢN SAO"*, *"BẢO MẬT"* hoặc nhập tùy ý + ngày hôm nay) với góc chéo `-35°`, độ mờ `alpha` tinh tế lặp lưới đều không che mất chữ gốc.
+>    - Mở rộng `PdfLayoutCalculator`, `AndroidPdfWriterBackend`, `PdfBuilder` và `ExportDocumentSheet` (thêm mục mở rộng gọn *"Tùy chọn trang & Watermark bảo mật"* để không làm rối giao diện mặc định).
+>
+> 4. **Xuất Ảnh JPG Ra Thư Viện (Gallery) & Ghép Ảnh Dài (`Long Image`) Gửi Zalo:**
+>    - Tạo `ImageGalleryExporter` (`domain/export/ImageGalleryExporter.kt`):
+>      - **Lưu ảnh trang hiện tại / Toàn bộ trang ra Thư viện máy** (`MediaStore.Images.Media` vào thư mục `Pictures/SmartScanReader`, API 26+ an toàn, API 29+ dùng `RELATIVE_PATH` + `IS_PENDING`).
+>      - **Xuất Ảnh dài (`Long Image`):** Nối dọc các trang đã chọn (hoặc toàn bộ tài liệu, tự tính scale an toàn để tổng chiều cao không vượt trần bộ nhớ/Canvas ~16.000 px, tối đa 15 trang/ảnh dài, có khoảng ngăn mảnh giữa các trang) rồi mở Share Sheet hoặc lưu Gallery — cực tiện gửi hợp đồng/hóa đơn nhiều trang qua Zalo.
+>    - Tích hợp 2 tùy chọn xuất này vào `ExportDocumentSheet` & `DocumentDetailViewModel`.
+>
+> 5. **Unit Tests, Build Tuần Tự, Commit, Push & Bàn Giao Đợt 21:**
+>    - Viết unit tests mới cho: `ImageFilterProcessor` (`isAlreadyCleanWhiteBackground`, `applyAdjustmentsPixels`, `BW_DOCUMENT` không vỡ biên, `maxDimension = 2480`), `PdfLayoutCalculator` (`AUTO_FIT`, `LETTER`, `marginPreset`), `PdfWatermarkLayout` & `LongImageLayoutCalculator` (tính chiều cao an toàn chống OOM), và `DocumentRepository` (lưu `.png` cho `BW_DOCUMENT`).
+>    - Nâng `versionCode = 20`, `versionName = "2.5.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>      5. `.\gradlew.bat :app:assembleFullRelease`
+>    - Kiểm tra dung lượng `app-standard-arm64-v8a-release.apk` (mục tiêu < 4.2 MB), cập nhật checkbox Đợt 20 trong `PROJECT_PLAN.md`, commit & `git push origin main`.
+>    - **Chỉ khi build + test + push thành công**, tự động khởi tạo **New Conversation cho Đợt 21 (`v2.6.0`)** bằng `ConversationService/CreateConversation` với:
+>      - `projectId = $env:ANTIGRAVITY_PROJECT_ID`
+>      - `title = "Đợt 21 (v2.6.0): SmartScan Reader — Crop 4 Góc Phối Cảnh, CCCD 2 Mặt & Tách Sách Đôi"`
+>      - `model = "gemini-4-neon-xhigh"` *(Gemini 4 Neon — Extra)*
+>      - `tags = @("SmartScanReader", "phase-21")`
+>      - `prompt`: nội dung mục **ĐỢT 21** trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 21 (v2.6.0) — Crop 4 Góc Phối Cảnh (`Matrix.setPolyToPoly`), Chế Độ CCCD 2 Mặt & Tách Đôi Trang Sách
+
+- **Title:** `Đợt 21 (v2.6.0): SmartScan Reader — Crop 4 Góc Phối Cảnh, CCCD 2 Mặt & Tách Sách Đôi`
+- **Model đề xuất:** `gemini-4-neon-xhigh` (*Gemini 4 Neon — Extra*)
+- **Tag:** `SmartScanReader`, `phase-21`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 21 (v2.6.0)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md` (phần ĐỢT 21), và rà soát code từ Đợt 20 (`v2.5.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường & quy chuẩn chung:**
+> - Tự chọn `$env:JAVA_HOME` (`C:\Program Files\Android\Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`. Khi `git push`, đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - Không commit `local.properties` hay `*.jks`. Chạy các lệnh Gradle Debug / Test / Lint / Release / Flavor **tuần tự**.
+> - **0 thư viện native nặng (KHÔNG nhúng OpenCV):** Toàn bộ xử lý phối cảnh dùng thuần Kotlin + `android.graphics.Matrix.setPolyToPoly` có sẵn của Android để giữ APK Standard < 4.3 MB.
+> - **Không đổi Room Schema** ở Đợt này (giữ `SCHEMA_VERSION = 4`).
+>
+> **Phạm vi Đợt 21 (`v2.6.0`, `versionCode = 21`):**
+>
+> 1. **Lõi Hình Học & Trình Cắt 4 Góc Phối Cảnh (`domain/scanner/PerspectiveCropEngine.kt` & `ui/viewer/PerspectiveCropSheet.kt`):**
+>    - **Thuật toán thuần Kotlin (dễ unit test trên JVM):**
+>      - `NormalizedQuad(topLeft, topRight, bottomRight, bottomLeft)` trong hệ `[0f..1f]`, kèm hàm kiểm tra tính lồi (`isConvex`), chuẩn hóa thứ tự 4 đỉnh theo chiều kim đồng hồ (`orderCornersClockwise`), chống tự cắt.
+>      - `estimateOutputDimensions(quad, srcW, srcH, maxDimension)`: tính kích thước hình chữ nhật đích chuẩn từ độ dài cạnh trên/dưới/trái/phải của tứ giác (tránh kéo dãn méo chữ) và giữ tỷ lệ hình học chính xác.
+>      - `autoDetectDocumentQuad(pixels, width, height)`: bộ ước lượng 4 góc khởi tạo nhẹ thuần Kotlin trên ảnh lấy mẫu ~320 px (gradient Sobel + quét biên tương phản giấy/nền + fallback an toàn `0.06f..0.94f` nếu ảnh đã sạch biên sẵn — tuyệt đối không cắt mất nội dung).
+>      - `warpPerspectiveBitmap(sourceFile, quad, outputFile, maxDimension = 2480)`: dùng `Matrix.setPolyToPoly` + `Paint(ANTI_ALIAS_FLAG or FILTER_BITMAP_FLAG)` trên `Canvas` để nắn thẳng 4 góc sắc nét, ghi nguyên tử.
+>    - **Giao diện `PerspectiveCropDialog / Screen` (Jetpack Compose):**
+>      - Vẽ khung tứ giác có 4 điểm kéo góc + 4 điểm kéo trung điểm cạnh, tự ngăn tạo tứ giác lõm/chồng chéo.
+>      - **Kính lúp phóng đại góc (`Corner Loupe`):** Khi ngón tay đang kéo 1 góc, hiển thị ô tròn zoom 2.5× vùng quanh góc đó ở góc trên đối diện kèm tâm chữ thập để đặt chính xác từng milimet.
+>      - Nút **Tự dò góc**, **Toàn ảnh (Reset)**, **Xoay 90°**, **Hủy** và **Áp dụng**.
+>    - **Tích hợp vào 3 luồng thực tế:**
+>      1. `DocumentDetailScreen` + `DocumentRepository.cropPagePerspective(...)`: nút **"Cắt góc"** trên thanh công cụ trang (cập nhật lại trang hiển thị + ảnh gốc đã cắt an toàn, xóa OCR cũ để tránh lệch bbox, tái tạo PDF).
+>      2. `IncomingShareSheet` (`AppSessionViewModel`): thêm nút **"Cắt góc"** trên từng ảnh nhận từ Share Intent (Zalo/Messenger/Thư viện) trước khi lưu thành PDF!
+>      3. `InsertPagesSheet` / luồng chèn ảnh từ Thư viện: cho phép cắt góc nhanh ngay sau khi chèn hoặc từ trình xem.
+>
+> 2. **Chế Độ Quét & Ghép CCCD / Giấy Tờ 2 Mặt (`domain/scanner/IdCardComposer.kt` & `ui/library/IdCardScanDialog.kt`):**
+>    - Bổ sung lối vào rõ ràng trên `LibraryScreen` (menu trên FAB Quét hoặc nút chọn chế độ Quét: **Quét tài liệu** | **Quét CCCD / Thẻ 2 mặt** | **Tách 2 trang sách**).
+>    - **Luồng CCCD 2 mặt:**
+>      - Cho phép quét bằng ML Kit single-page (hoặc chọn từ Thư viện + cắt 4 góc) cho **Mặt trước** và **Mặt sau**.
+>      - Cho phép đổi vị trí Trên/Dưới, chọn kiểu khung (**A4 dọc — 2 mặt xếp dọc chuẩn CR-80 `85.6 × 53.98 mm`**, có khoảng cách căn giữa đẹp + viền mờ tinh tế), chọn bộ lọc (`ORIGINAL` / `SHARP_TEXT` / `MAGIC_COLOR`), và bật ngay **Watermark bảo mật chéo** (ví dụ *"CHỈ DÙNG ĐỂ ĐỐI CHIẾU • dd/MM/yyyy"*).
+>      - Lưu thành 1 tài liệu PDF 1 trang hoàn chỉnh vào thư viện + mở `PostScanSaveSheet` (hoặc chia sẻ ngay).
+>
+> 3. **Chế Độ Tách Đôi Trang Sách (`domain/scanner/BookSplitHelper.kt` & `ui/viewer/BookSplitDialog.kt`):**
+>    - Hoạt động ở cả 2 chỗ: (a) nút **"Tách đôi trang sách"** trên `DocumentDetailScreen` cho trang đang xem (khi chụp ảnh ngang 2 trang sách liền nhau), và (b) lối vào nhanh từ `LibraryScreen` (quét 1 hoặc nhiều tờ đôi → tách thành từng trang đơn liên tiếp).
+>    - Giao diện hiển thị đường chia dọc màu nổi ở giữa ảnh cho người dùng **kéo chỉnh vị trí gáy sách (`splitRatio` từ `0.25f..0.75f`)**, tùy chọn hướng đọc (**Trái → Phải** mặc định hoặc **Phải → Trái**), tùy chọn chừa/cắt biên gáy (`gutterMargin`) và bật **Auto-Deskew** cho từng nửa trang.
+>    - Khi áp dụng trên 1 trang trong `DocumentDetailScreen`: thay 1 trang đôi thành 2 trang đơn liên tiếp ngay tại vị trí `pageIndex` (`DocumentRepository.splitPageIntoTwo(...)`), cập nhật lại `pageIndex` & tái tạo PDF.
+>
+> 4. **Unit Tests, Build Tuần Tự, Commit, Push & Bàn Giao Đợt 22:**
+>    - Viết unit tests toàn diện cho: `PerspectiveCropEngine` (`isConvex`, `orderCornersClockwise`, `estimateOutputDimensions`, `autoDetectDocumentQuad` trên ảnh synthetic nền tối/giấy sáng), `IdCardComposer` (tính layout CR-80 trên A4, khoảng cách đối xứng, không tràn lề), `BookSplitHelper` (tính vùng crop trái/phải, hướng đọc, `gutterMargin`), và `DocumentRepository.splitPageIntoTwo`.
+>    - Nâng `versionCode = 21`, `versionName = "2.6.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>      5. `.\gradlew.bat :app:assembleFullRelease`
+>    - Kiểm tra dung lượng `app-standard-arm64-v8a-release.apk`, cập nhật checkbox Đợt 21 trong `PROJECT_PLAN.md`, commit & `git push origin main`.
+>    - **Chỉ khi build + test + push thành công**, tự động khởi tạo **New Conversation cho Đợt 22 (`v2.7.0`)** bằng `ConversationService/CreateConversation` với:
+>      - `projectId = $env:ANTIGRAVITY_PROJECT_ID`
+>      - `title = "Đợt 22 (v2.7.0): SmartScan Reader — CompactPdfWriter (1-bit/AES-128), Annotation Layer & Line-level Searchable PDF"`
+>      - `model = "gemini-4-carbon-high"` *(Gemini 4 Carbon — High)*
+>      - `tags = @("SmartScanReader", "phase-22")`
+>      - `prompt`: nội dung mục **ĐỢT 22** trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 22 (v2.7.0) — Lõi Nén PDF Thuần Kotlin (`CompactPdfWriter`), Mật Khẩu PDF AES-128, Lớp Chú Thích Không Phá Hủy (`Room v4 → v5`) & Searchable PDF Cấp Dòng
+
+- **Title:** `Đợt 22 (v2.7.0): SmartScan Reader — CompactPdfWriter (1-bit/AES-128), Annotation Layer & Line-level Searchable PDF`
+- **Model đề xuất:** `gemini-4-carbon-high` (*Gemini 4 Carbon — High*)
+- **Tag:** `SmartScanReader`, `phase-22`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 22 (v2.7.0)** — chặng lõi kỹ thuật sâu nhất của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md` (phần ĐỢT 22), và rà soát code từ Đợt 20–21 (`v2.5.0`–`v2.6.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường & quy chuẩn chung:**
+> - Tự chọn `$env:JAVA_HOME` (`C:\Program Files\Android\Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`. Khi `git push`, đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - Không commit `local.properties` hay `*.jks`. Chạy các lệnh Gradle Debug / Test / Lint / Release / Flavor **tuần tự**.
+> - **Đợt này có Room Migration `v4 → v5` (`exportSchema = true`):** bắt buộc tạo và commit file schema `app/schemas/com.smartscan.reader.data.local.AppDatabase/5.json` khớp 100% SQL tạo bảng.
+> - **0 thư viện PDF nặng bên ngoài:** Cài đặt `CompactPdfWriter` & `PdfAes128Encryptor` bằng thuần Kotlin + `java.util.zip.Deflater` + `javax.crypto.Cipher` có sẵn trong Android SDK.
+>
+> **Phạm vi Đợt 22 (`v2.7.0`, `versionCode = 22`):**
+>
+> 1. **Lõi Ghi PDF Nén Sâu Thuần Kotlin (`domain/scanner/CompactPdfWriter.kt`):**
+>    - Xây dựng trình sinh PDF chuẩn **PDF 1.6 (ISO 32000-1)** thuần Kotlin có bảng `xref` tính byte offset chính xác tuyệt đối, `trailer`, `/Info`, `/Root`, `/Pages`, `/Page`, `/Resources`, `/XObject`:
+>      - **JPEG Passthrough (`/Filter /DCTDecode`):** Nếu ảnh nguồn là JPEG có kích thước `<= maxBitmapDimension` và không cần vẽ watermark/số trang lên ảnh → nhúng trực tiếp byte JPEG vào `/XObject` mà **không decode/re-encode lại**; nếu cần resize thì nén JPEG đúng hệ số theo `PdfQualityPreset` (`COMPACT` Q=72, `STANDARD` Q=82, `HIGH` Q=90).
+>      - **Nén 1-bit Thực Sự Cho Trang Đen-Trắng (`BW_DOCUMENT`):** Đọc pixel ảnh đen trắng, đóng gói 8 pixel/byte (MSB-first, pad byte cuối mỗi hàng theo chuẩn PDF §8.9.3), nén bằng `Deflater(BEST_COMPRESSION)` thành `/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode` → giảm 60–80% dung lượng PDF so với Skia JPEG mà chữ sắc tuyệt đối!
+>      - **Hỗ trợ đầy đủ `PdfExportOptions`:** Khổ giấy (`A4` / `AUTO_FIT` / `LETTER`), lề trắng, số trang (vector PDF text hoặc raster sạch), và Watermark bảo mật chéo.
+>      - **Mã Hóa Mật Khẩu PDF (`PdfAes128Encryptor` — Standard Security Handler V=4, R=4, AESV2 128-bit theo ISO 32000-1 §7.6.3):**
+>        - Hỗ trợ đặt mật khẩu mở file (`userPassword`, dùng `SecureRandom` cho file `/ID` và IV 16 byte mỗi stream/string; mã hóa từng đối tượng theo object/generation number `MD5(key + objNum[3] + genNum[2] + "sAlT")` + `AES/CBC/PKCS5Padding`).
+>        - Tích hợp tùy chọn **"Đặt mật khẩu bảo vệ PDF"** (có ô nhập & xác nhận mật khẩu) vào `ExportDocumentSheet` & `PostScanSaveSheet` (mặc định tắt).
+>      - Dùng `CompactPdfWriter` làm backend mặc định cho `PdfBuilder` (kèm fallback an toàn về `AndroidPdfWriterBackend` nếu gặp định dạng đặc biệt). Xác minh PDF sinh ra đọc ngon lành bằng Android `PdfRenderer` trong test!
+>
+> 2. **Kiến Trúc Lớp Chú Thích & Chỉnh Sửa Không Phá Hủy (`Room Migration v4 → v5`):**
+>    - Nâng `AppDatabase.SCHEMA_VERSION = 5` với `MIGRATION_4_5`:
+>      - Thêm cột vào bảng `pages`: `annotationsJson TEXT NOT NULL DEFAULT ''`, `adjustmentsJson TEXT NOT NULL DEFAULT ''`.
+>      - Thêm cột vào bảng `paragraphs`: `linesJson TEXT NOT NULL DEFAULT ''` (phục vụ Searchable PDF cấp dòng ở mục 3).
+>    - Thiết kế `PageAnnotation` (`@Serializable sealed interface` trong `domain/scanner/PageAnnotations.kt`):
+>      - `ImageStamp` (chữ ký tay PNG hoặc con dấu ngày, có tọa độ chuẩn hóa `normCenterX/Y`, `normWidth`, `rotationDeg`, `opacity`).
+>      - `TextBox` (chèn chữ điền biểu mẫu PDF: nội dung, màu mực, cỡ chữ tương đối, căn lề).
+>      - `RedactBox` (che mờ / bôi đen / làm nhòe kiểu Mosaic bảo mật để che số CCCD, số tài khoản, số điện thoại).
+>      - `HighlightRect` (tô sáng bán trong suốt màu vàng/xanh/hồng).
+>    - **Pipeline render không phá hủy (`PageRenderPipeline`):**
+>      - Luôn giữ `originalImagePath` sạch 100%; khi áp bộ lọc, xoay trang, chỉnh sáng/tối (`adjustmentsJson`), hoặc thêm/sửa/xóa bất kỳ annotation nào trong `annotationsJson` → luôn render từ `originalImagePath` → áp `filter` → áp `adjustments` → vẽ tuần tự toàn bộ `annotations`!
+>      - **Đổi bộ lọc hoặc xoay trang KHÔNG BAO GIỜ làm mất chữ ký/chú thích** (tự chuyển đổi tọa độ `normCenterX/Y` theo góc xoay 90°!).
+>    - **Mở rộng UI Chú Thích trong `DocumentDetailScreen`:**
+>      - Cho phép đặt **nhiều** đối tượng trên 1 trang, chạm để chọn/kéo/zoom hoặc xóa từng đối tượng riêng lẻ, hoàn tác gọn gàng.
+>      - Bổ sung vào `SignatureStampSheet`: tab/nút **"Chụp chữ ký từ giấy"** (chọn/chụp ảnh chữ ký viết bút xanh/đen trên giấy trắng → tự tách nền thành PNG trong suốt bằng thuật toán ước lượng nền cục bộ trong `ImageFilterProcessor`!).
+>      - Cập nhật `BackupRestoreManager` (vẫn tương thích ngược v1/v2/v3) sao lưu & khôi phục trọn vẹn `annotationsJson`, `adjustmentsJson`, `linesJson`.
+>
+> 3. **Nâng Cấp Searchable PDF Lên Cấp Dòng (`Line-level Bbox`):**
+>    - Mở rộng `OcrBlock` & `MlKitOcrEngine`: trích xuất danh sách `OcrLine(text, bbox)` từ `block.lines` của ML Kit và lưu JSON gọn vào `ParagraphEntity.linesJson`.
+>    - Nâng cấp `SearchablePdfLayoutPlanner` & `AndroidSearchablePdfBackend`: ưu tiên vẽ từng `OcrLine` đúng tọa độ `bbox` thực tế của từng dòng (fallback về thuật toán wrap cấp đoạn cũ nếu `linesJson` rỗng, ví dụ với tài liệu OCR cũ hoặc từ AI Vision) → mở trên Chrome / Adobe Acrobat bôi đen copy chữ chuẩn khớp sát từng dòng!
+>
+> 4. **Unit Tests, Build Tuần Tự, Commit, Push & Bàn Giao Đợt 23:**
+>    - Viết unit tests toàn diện cho:
+>      - `CompactPdfWriterTest`: kiểm tra header `%PDF-1.6`, bảng `xref` offset hợp lệ, `%%EOF`, kích thước PDF 1-bit `BW_DOCUMENT` nhỏ hơn nhiều so với JPEG, JPEG passthrough giữ nguyên luồng bytes, watermark/lề/số trang.
+>      - `PdfAes128EncryptorTest`: kiểm tra chuẩn khóa mã hóa MD5 + padding key theo vector chuẩn ISO 32000-1, output có `/Encrypt` + `/V 4 /R 4 /CFM /AESV2`, giải mã ngược lại stream khớp 100% plaintext.
+>      - `PageAnnotationsTest`: serialize/deserialize, xoay tọa độ 90° CW/CCW bảo toàn vị trí chữ ký/che mờ, tách nền chữ ký giấy thành alpha trong suốt.
+>      - `SearchablePdfExporterTest`: xác minh ưu tiên `linesJson` cấp dòng & fallback mượt khi rỗng.
+>      - `AppDatabaseMigrationTest`: kiểm tra chuỗi `v1 → v2 → v3 → v4 → v5` giữ trọn dữ liệu cũ.
+>    - Nâng `versionCode = 22`, `versionName = "2.7.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>      5. `.\gradlew.bat :app:assembleFullRelease`
+>    - Kiểm tra dung lượng `app-standard-arm64-v8a-release.apk`, cập nhật checkbox Đợt 22 trong `PROJECT_PLAN.md`, commit & `git push origin main`.
+>    - **Chỉ khi build + test + push thành công**, tự động khởi tạo **New Conversation cho Đợt 23 (`v2.8.0`)** bằng `ConversationService/CreateConversation` với:
+>      - `projectId = $env:ANTIGRAVITY_PROJECT_ID`
+>      - `title = "Đợt 23 (v2.8.0): SmartScan Reader — Grid Drag&Drop, Biometric Lock, Trash, AI Table/vCard, WebDAV & E2E v2.8.0"`
+>      - `model = "gemini-4-carbon-medium"` *(Gemini 4 Carbon — Medium)*
+>      - `tags = @("SmartScanReader", "phase-23")`
+>      - `prompt`: nội dung mục **ĐỢT 23** trong `docs/PHASE_PROMPTS.md`.
+
+---
+
+## ĐỢT 23 (v2.8.0) — Lưới Kéo-Thả Trang, Khóa Sinh Trắc Học, Thùng Rác 30 Ngày, AI Trích Bảng/Danh Thiếp, WebDAV & Phát Hành `v2.8.0`
+
+- **Title:** `Đợt 23 (v2.8.0): SmartScan Reader — Grid Drag&Drop, Biometric Lock, Trash, AI Table/vCard, WebDAV & E2E v2.8.0`
+- **Model đề xuất:** `gemini-4-carbon-medium` (*Gemini 4 Carbon — Medium*)
+- **Tag:** `SmartScanReader`, `phase-23`
+- **Prompt:**
+
+> Bạn đang triển khai **Đợt 23 (v2.8.0)** — chặng hoàn thiện chuỗi nâng cấp **Chuẩn Scan Pro & PDF Nén Sâu (`v2.5.0` → `v2.8.0`)** của dự án Android **SmartScan Reader** tại `G:\My Drive\Ca nhan\Antigravaty\SmartScanReader`.
+> Hãy đọc `PROJECT_PLAN.md`, `docs/PHASE_PROMPTS.md` (phần ĐỢT 23), và rà soát code từ Đợt 20–22 (`v2.5.0`–`v2.7.0`) trước khi bắt đầu.
+>
+> **Lưu ý môi trường & quy chuẩn chung:**
+> - Tự chọn `$env:JAVA_HOME` (`C:\Program Files\Android\Android Studio\jbr` hoặc `$env:LOCALAPPDATA\Android\jdk-17`), dùng `git` trong PATH hoặc `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`. Khi `git push`, đặt `$env:GIT_TERMINAL_PROMPT = "0"` và `$env:GCM_INTERACTIVE = "never"`.
+> - Kiểm tra không bao giờ commit `local.properties` hay `*.jks`. Keystore ký Release ở `keystore/smartscan-release.jks`.
+> - Chạy các lệnh Gradle Debug / Test / Lint / AndroidTest / StandardRelease / FullRelease **tuần tự**.
+> - **Đợt này có Room Migration `v5 → v6` (`exportSchema = true`):** bắt buộc commit file schema `app/schemas/com.smartscan.reader.data.local.AppDatabase/6.json`.
+> - Nếu máy có AVD (`SmartScan_API34` hoặc `medium_phone`), chạy trọn bộ `SmartScanE2EInstrumentedTest` kiểm chứng `0 FATAL EXCEPTION / 0 ANR` rồi tắt emulator gọn.
+>
+> **Phạm vi Đợt 23 (`v2.8.0`, `versionCode = 23`):**
+>
+> 1. **Lưới Quản Lý & Kéo-Thả Trang Trực Quan (`PageOrganizerSheet` / nâng cấp `ReorderPagesSheet`):**
+>    - Nâng cấp màn hình sắp xếp trang sang **lưới thumbnail 3 cột (`LazyVerticalGrid`)** hỗ trợ **nhấn giữ kéo-thả (Drag & Drop)** trực tiếp đổi thứ tự trang (vẫn giữ nút hỗ trợ accessibility / chọn vị trí nhanh), kèm chế độ **Chọn nhiều trang** để **Xoay hàng loạt**, **Tách thành PDF mới**, hoặc **Xóa nhiều trang cùng lúc** (chặn xóa sạch trang cuối).
+>
+> 2. **Thùng Rác 30 Ngày (Soft Delete) & Khóa Ứng Dụng Sinh Trắc Học (`Room Migration v5 → v6`):**
+>    - Nâng `AppDatabase.SCHEMA_VERSION = 6` với `MIGRATION_5_6`:
+>      - Thêm cột `deletedAt INTEGER` (nullable, mặc định `NULL`) vào bảng `documents` kèm index `deletedAt`.
+>      - Mọi truy vấn hiển thị thư viện chính & FTS4 chỉ lấy `deletedAt IS NULL`; xóa tài liệu chuyển vào **Thùng rác** (giữ nguyên file đĩa) thay vì xóa mất ngay.
+>      - Thêm mục **Thùng rác** trong `LibraryScreen` (menu đầu trang) cho phép **Khôi phục (Restore)**, **Xóa vĩnh viễn**, **Dọn sạch Thùng rác**, và tự động dọn tài liệu quá 30 ngày khi khởi động app.
+>    - **Khóa Ứng Dụng bằng Sinh Trắc Học (`androidx.biometric:biometric` — ~150 KB):**
+>      - Thêm cài đặt `appLockEnabled: Boolean = false` và `appLockTimeoutSeconds: Int = 60` trong `SettingsDataStore` & `SettingsScreen` (chỉ bật được khi thiết bị đã cài vân tay/khuôn mặt/PIN qua `BiometricManager.canAuthenticate(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)`).
+>      - Khi bật: dùng `FragmentActivity` (cập nhật nhẹ `MainActivity : FragmentActivity()` tương thích 100% Jetpack Compose) + màn che bảo mật (`AppLockOverlay`) tự hiện khi mở app hoặc quay lại sau thời gian chờ; hỗ trợ mở khóa bằng vân tay / khuôn mặt / PIN hệ thống.
+>
+> 3. **AI Trích Xuất Bảng Biểu → CSV/Excel & Danh Thiếp → Danh Bạ (`domain/ai/AiStructuredExtractors.kt`):**
+>    - Tận dụng trực tiếp `AiServiceGateway` (8 AI Vision Providers sẵn có — **0 KB model offline**):
+>      - **Trích Bảng → `.csv` (mở trực tiếp Excel / Google Sheets):** Prompt JSON trích bảng gồm `headers` + `rows` từ ảnh trang hóa đơn/bảng kê/báo giá → xem trước dạng bảng trong BottomSheet → xuất file `.csv` (UTF-8 BOM, chống CSV Formula Injection) & chia sẻ ngay.
+>      - **Quét Danh Thiếp → Danh Bạ (`.vcf` / `ContactsContract`):** Prompt JSON trích `fullName`, `organization`, `title`, `phones`, `emails`, `website`, `address` → cho kiểm tra/chỉnh sửa nhanh → bấm **Lưu vào Danh bạ** (mở `Intent(ContactsContract.Intents.Insert.ACTION)` không cần xin quyền `WRITE_CONTACTS`) hoặc chia sẻ file `.vcf`.
+>    - Thêm 2 hành động này vào menu công cụ thông minh của `DocumentDetailScreen` (ẩn lịch sự hoặc nhắc thêm API Key nếu chưa cấu hình AI Vision).
+>
+> 4. **Đẩy File Qua WebDAV (`domain/cloud/WebDavConnector.kt`):**
+>    - Tận dụng `OkHttpClient` dùng chung sẵn có (~250 dòng thuần Kotlin, **0 KB dependency**): hỗ trợ cấu hình URL máy chủ WebDAV (Nextcloud, Synology NAS, Paperless-ngx, OwnCloud...), Username + Password mã hóa bằng **Android Keystore (`AES-256-GCM`)**, kiểm tra kết nối (`PROPFIND`), tạo thư mục (`MKCOL`), tải file lên (`PUT`) và tích hợp thẳng vào `CloudUploadWorker` / `PostScanSaveSheet` / `ExportDocumentSheet`.
+>
+> 5. **Unit Tests, Kiểm Thử E2E Trên AVD, Xác Minh 6 Release APKs & Phát Hành `v2.8.0`:**
+>    - Viết unit tests cho: `AppDatabaseMigrationTest` (`v1 → v2 → v3 → v4 → v5 → v6`), Soft Delete / Restore / Auto-purge 30 ngày trong `DocumentRepository`, `AiTableExtractor` (CSV BOM + chống formula injection) & `BusinessCardVcardBuilder` (escape chuẩn RFC 6350), `WebDavConnector` (URL join, Basic auth header, `MKCOL`/`PUT` status handling), và `AppLockController` (timeout lock/unlock).
+>    - Cập nhật `SmartScanE2EInstrumentedTest.kt` bổ sung kiểm chứng chuỗi `v2.5.0`–`v2.8.0`: bộ lọc 300 DPI + `BW_DOCUMENT` PNG, Crop 4 góc phối cảnh (`setPolyToPoly`), ghép CCCD 2 mặt + Watermark, `CompactPdfWriter` (đọc lại bằng Android `PdfRenderer` 0 lỗi, kể cả B&W 1-bit & file có mật khẩu/không mật khẩu), lớp chú thích không mất khi đổi filter/xoay, Thùng rác khôi phục tài liệu, `0 FATAL EXCEPTION / 0 ANR`.
+>    - Nâng `versionCode = 23`, `versionName = "2.8.0"`.
+>    - Chạy **tuần tự**:
+>      1. `.\gradlew.bat :app:assembleStandardDebug :app:testStandardDebugUnitTest`
+>      2. `.\gradlew.bat :app:testFullDebugUnitTest`
+>      3. `.\gradlew.bat :app:lintStandardDebug`
+>      4. `.\gradlew.bat :app:assembleStandardRelease`
+>      5. `.\gradlew.bat :app:assembleFullRelease`
+>    - Xác minh chữ ký `apksigner verify --verbose --print-certs` cho đủ 6 Release APKs (`standard` & `full`), tính SHA-256 và đo dung lượng thực tế (mục tiêu `standard` `arm64-v8a` < 4.5 MB).
+>    - Viết `docs/TEST_REPORT_v2.8.0.md`, cập nhật `PROJECT_PLAN.md` (hoàn thành 100% Đợt 20–23) & `README.md` (cập nhật tính năng `v2.5.0`–`v2.8.0`).
+>    - Commit, `git push origin main`, tạo & đẩy tag `v2.8.0` (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`), và báo cáo tổng kết toàn bộ chuỗi nâng cấp `v2.5.0` → `v2.8.0` kèm bảng so sánh dung lượng & link tạo GitHub Release `v2.8.0` cho người dùng.
