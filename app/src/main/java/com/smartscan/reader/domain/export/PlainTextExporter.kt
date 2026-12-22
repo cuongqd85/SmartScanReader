@@ -9,7 +9,7 @@ object PlainTextExporter {
         pages: List<ExportPageData>
     ): String {
         val hasAnyTranslation = pages.any { page ->
-            page.paragraphs.any { !it.paragraph.translatedText.isNullOrBlank() }
+            page.paragraphs.any { ExportTranslationHelper.resolveParagraphTranslation(it) != null }
         }
         val sb = StringBuilder()
         sb.append(documentTitle.trim().ifBlank { "SmartScan Document" }).append("\n")
@@ -20,7 +20,7 @@ object PlainTextExporter {
             sb.append("--- Trang ${exportPage.page.pageIndex + 1} ---\n\n")
             exportPage.paragraphs.forEachIndexed { idx, item ->
                 sb.append(item.paragraph.text.trim()).append("\n")
-                val vi = item.paragraph.translatedText?.trim()
+                val vi = ExportTranslationHelper.resolveParagraphTranslation(item)
                 if (hasAnyTranslation && !vi.isNullOrEmpty()) {
                     sb.append("[VI] ").append(vi).append("\n")
                 }

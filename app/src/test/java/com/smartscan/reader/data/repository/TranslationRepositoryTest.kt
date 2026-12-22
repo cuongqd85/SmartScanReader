@@ -4,9 +4,11 @@ import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.dao.DocumentOcrTextRow
 import com.smartscan.reader.data.local.dao.DocumentPageStatsRow
 import com.smartscan.reader.data.local.dao.OcrDao
+import com.smartscan.reader.data.local.dao.OcrSearchTrigger
 import com.smartscan.reader.data.local.dao.ParagraphSearchRow
 import com.smartscan.reader.data.local.dao.TranslationDao
 import com.smartscan.reader.data.local.entity.ParagraphEntity
+import com.smartscan.reader.data.local.entity.ParagraphFtsEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.data.local.entity.TranslationCacheEntity
 import com.smartscan.reader.data.remote.GeminiTranslationApi
@@ -54,8 +56,12 @@ class TranslationRepositoryTest {
 
         override fun observeParagraphs(pageId: String): Flow<List<ParagraphEntity>> = flowOf(emptyList())
         override suspend fun getParagraphsForPage(pageId: String): List<ParagraphEntity> = emptyList()
+        override suspend fun getParagraphsForDocument(documentId: String): List<ParagraphEntity> = emptyList()
         override suspend fun getParagraphById(paragraphId: String): ParagraphEntity? = null
         override suspend fun upsertParagraphs(paragraphs: List<ParagraphEntity>) = Unit
+        override suspend fun insertParagraphFts(entries: List<ParagraphFtsEntity>) = Unit
+        override suspend fun deleteParagraphFts(paragraphId: String) = Unit
+        override suspend fun deleteParagraphFtsByIds(paragraphIds: List<String>) = Unit
         override suspend fun deleteParagraphsForPage(pageId: String) = Unit
         override suspend fun updateParagraphText(paragraphId: String, text: String) = Unit
         override suspend fun updateParagraphTextAndClearTranslation(paragraphId: String, text: String) = Unit
@@ -66,6 +72,7 @@ class TranslationRepositoryTest {
         override fun observeSentences(paragraphId: String): Flow<List<SentenceEntity>> = flowOf(emptyList())
         override fun observeSentencesForPage(pageId: String): Flow<List<SentenceEntity>> = flowOf(emptyList())
         override suspend fun getSentencesForPage(pageId: String): List<SentenceEntity> = emptyList()
+        override suspend fun getSentencesForDocument(documentId: String): List<SentenceEntity> = emptyList()
         override suspend fun getSentencesForParagraph(paragraphId: String): List<SentenceEntity> = emptyList()
         override suspend fun upsertSentences(sentences: List<SentenceEntity>) = Unit
         override suspend fun deleteSentencesForParagraph(paragraphId: String) = Unit
@@ -81,9 +88,19 @@ class TranslationRepositoryTest {
 
         override fun observeDocumentLeadParagraphs(): Flow<List<DocumentOcrTextRow>> = flowOf(emptyList())
         override fun observeDocumentPageStats(): Flow<List<DocumentPageStatsRow>> = flowOf(emptyList())
+        override fun observeOcrSearchTrigger(): Flow<OcrSearchTrigger> = flowOf(OcrSearchTrigger(0, 0, 0))
+
+        override suspend fun searchParagraphsFts(
+            ftsQuery: String,
+            selectedFolder: String?,
+            uncategorizedSentinel: String,
+            limit: Int
+        ): List<ParagraphSearchRow> = emptyList()
 
         override suspend fun searchParagraphs(
             escapedQuery: String,
+            selectedFolder: String?,
+            uncategorizedSentinel: String,
             limit: Int
         ): List<ParagraphSearchRow> = emptyList()
     }

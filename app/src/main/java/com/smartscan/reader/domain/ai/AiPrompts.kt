@@ -6,7 +6,11 @@ import com.smartscan.reader.data.remote.GeminiTranslationPayloadDto
 import com.smartscan.reader.domain.translate.SentenceExplanation
 import com.smartscan.reader.domain.translate.VocabSuggestion
 import com.smartscan.reader.domain.translate.WordLookupResult
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 /**
  * Prompt chuẩn dùng chung cho mọi AI provider (Gemini, OpenAI-compatible, Anthropic)
@@ -166,9 +170,13 @@ object AiJsonUtils {
         if (unwrapped.isEmpty()) {
             throw IllegalStateException("AI trả về bản dịch trống.")
         }
+        val looksLikeJson = unwrapped.startsWith("{") || unwrapped.startsWith("[")
         val translated = runCatching {
             json.decodeFromString<GeminiTranslationPayloadDto>(unwrapped).translation
-        }.getOrElse {
+        }.getOrElse { err ->
+            if (looksLikeJson) {
+                throw SerializationException("Phản hồi JSON bản dịch từ AI bị lỗi hoặc không hợp lệ.", err)
+            }
             unwrapped
         }.trim()
         if (translated.isEmpty()) {
@@ -255,15 +263,21 @@ object AiJsonUtils {
         if (unwrapped.isEmpty()) {
             throw IllegalStateException("AI trả về nội dung tóm tắt trống.")
         }
+        val looksLikeJson = unwrapped.startsWith("{") || unwrapped.startsWith("[")
         val summary = runCatching {
-            val obj = json.decodeFromString<kotlinx.serialization.json.JsonObject>(unwrapped)
+            val obj = json.decodeFromString<JsonObject>(unwrapped)
             val content = obj["summary"]
-            if (content is kotlinx.serialization.json.JsonPrimitive) {
-                content.content
+            if (content is JsonPrimitive && content.isString) {
+                content.contentOrNull.orEmpty()
+            } else if (content is JsonPrimitive) {
+                ""
             } else {
                 ""
             }
-        }.getOrElse {
+        }.getOrElse { err ->
+            if (looksLikeJson) {
+                throw SerializationException("Phản hồi JSON tóm tắt từ AI bị lỗi hoặc không hợp lệ.", err)
+            }
             unwrapped
         }.trim()
         if (summary.isEmpty()) {
@@ -282,6 +296,7 @@ object AiJsonUtils {
         return when (code) {
             400 -> "Yêu cầu hoặc API Key $providerName không hợp lệ$hint"
             401, 403 -> "$providerName API Key không đúng hoặc không có quyền truy cập model \"$model\"."
+            402 -> "$providerName đã hết credit / số dư tài khoản (402). Hãy nạp thêm hoặc dùng provider dự phòng."
             404 -> "Model \"$model\" trên $providerName không tồn tại hoặc đã ngừng hỗ trợ (404). Hãy bấm \"Tải danh sách Model\" để chọn model mới."
             429 -> "Đã vượt giới hạn lượt gọi / hết quota trên $providerName (429). Vui lòng chờ ít phút hoặc dùng provider dự phòng."
             in 500..599 -> "Máy chủ $providerName đang tạm bận ($code). Vui lòng thử lại sau."

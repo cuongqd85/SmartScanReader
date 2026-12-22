@@ -200,4 +200,29 @@ class SentenceSplitterTest {
             SentenceSplitter.split(normalized)
         )
     }
+
+    @Test
+    fun case17_vietnameseAbbreviationsAndNumberedHeadingsDoNotSplit() {
+        val input = "TP. Hà Nội giao TS. Nguyễn An, ThS. Trần Bình, GS. Lê Cường, PGS. Phạm Dũng, " +
+            "KS. Hoàng Em, BS. Vũ Giang (VD. Q. 1, P. Bến Nghé, TX. Sơn Tây, TT. Đông Anh, STT. 1). " +
+            "Kết quả đã rõ."
+        assertEquals(
+            listOf(
+                "TP. Hà Nội giao TS. Nguyễn An, ThS. Trần Bình, GS. Lê Cường, PGS. Phạm Dũng, " +
+                    "KS. Hoàng Em, BS. Vũ Giang (VD. Q. 1, P. Bến Nghé, TX. Sơn Tây, TT. Đông Anh, STT. 1).",
+                "Kết quả đã rõ."
+            ),
+            SentenceSplitter.split(input)
+        )
+
+        val headings = "1. Mở đầu dự án. Điều 1. Phạm vi điều chỉnh. Nội dung tiếp theo."
+        assertEquals(
+            listOf(
+                "1. Mở đầu dự án.",
+                "Điều 1. Phạm vi điều chỉnh.",
+                "Nội dung tiếp theo."
+            ),
+            SentenceSplitter.split(headings)
+        )
+    }
 }

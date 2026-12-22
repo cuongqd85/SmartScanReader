@@ -130,11 +130,15 @@ class LibraryViewModel(
     private val activeOcrFlow: StateFlow<Map<String, OcrProgress>> =
         ocrRepository?.activeDocumentOcr ?: MutableStateFlow(emptyMap())
 
+    private val ocrSearchTriggerFlow: Flow<com.smartscan.reader.data.local.dao.OcrSearchTrigger?> =
+        ocrRepository?.observeOcrSearchTrigger() ?: flowOf(null)
+
     private val contentSearchFlow = combine(
         searchQuery.debounce(160).distinctUntilChanged(),
         selectedFolder,
-        repository.observeAllDocuments()
-    ) { query, folder, _ ->
+        repository.observeAllDocuments(),
+        ocrSearchTriggerFlow
+    ) { query, folder, _, _ ->
         query.trim() to folder
     }.flatMapLatest { (trimmedQuery, folder) ->
         val repo = ocrRepository

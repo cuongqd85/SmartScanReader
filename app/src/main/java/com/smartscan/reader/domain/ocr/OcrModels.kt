@@ -2,6 +2,7 @@ package com.smartscan.reader.domain.ocr
 
 import com.smartscan.reader.data.local.OcrMode
 import java.io.File
+import kotlin.math.roundToInt
 
 /**
  * Bounding box chuẩn hóa theo tỉ lệ [0f..1f] so với kích thước ảnh trang.
@@ -49,14 +50,29 @@ data class NormalizedRect(
         }
 
         /**
-         * Chuyển đổi tọa độ box_2d [ymin, xmin, ymax, xmax] theo thang 0..1000 của Gemini.
+         * Quy đổi `box_2d` `[ymin, xmin, ymax, xmax]` dạng `List<Double>?` sang thang `0..1000` (Int).
+         * Nếu toàn bộ tọa độ nằm trong `[0.0..1.0]` (GPT-4o / Claude / Qwen-VL / Pixtral),
+         * tự nhân 1000 trước khi làm tròn về `Int`.
          */
-        fun fromGeminiBox2d(box2d: List<Int>?): NormalizedRect {
-            if (box2d == null || box2d.size != 4) return EMPTY
-            val yMin = box2d[0] / 1000f
-            val xMin = box2d[1] / 1000f
-            val yMax = box2d[2] / 1000f
-            val xMax = box2d[3] / 1000f
+        fun normalizeBox2dTo1000(box2d: List<Double>?): List<Int>? {
+            if (box2d == null || box2d.size != 4) return null
+            if (box2d.any { !it.isFinite() }) return null
+            val minVal = box2d.minOrNull() ?: return null
+            val maxVal = box2d.maxOrNull() ?: return null
+            val isUnitScale = minVal >= 0.0 && maxVal <= 1.0 && maxVal > 0.0
+            val factor = if (isUnitScale) 1000.0 else 1.0
+            return box2d.map { (it * factor).roundToInt() }
+        }
+
+        /**
+         * Chuyển đổi tọa độ box_2d [ymin, xmin, ymax, xmax] (tự hỗ trợ cả 0..1 và 0..1000, số thực hoặc số nguyên).
+         */
+        fun fromGeminiBox2d(box2d: List<Double>?): NormalizedRect {
+            val scaled = normalizeBox2dTo1000(box2d) ?: return EMPTY
+            val yMin = scaled[0] / 1000f
+            val xMin = scaled[1] / 1000f
+            val yMax = scaled[2] / 1000f
+            val xMax = scaled[3] / 1000f
             return NormalizedRect(xMin, yMin, xMax, yMax).clamped()
         }
     }

@@ -123,4 +123,56 @@ class AiConfigPortabilityTest {
         assertTrue(cipher.isEncrypted(groq.encryptedApiKey))
         assertEquals("gsk_NEW_KEY_333", cipher.decrypt(groq.encryptedApiKey))
     }
+
+    @Test
+    fun replaceModeNormalizesUrlDeduplicatesIdsAndRejectsUnsupportedCryptoParams() {
+        val bundle = AiConfigExportBundle(
+            providers = listOf(
+                PortableAiProvider(
+                    id = "same-id",
+                    type = AiProviderType.OPENAI,
+                    displayName = "OpenAI A",
+                    baseUrl = "https://api.openai.com/v1/",
+                    apiKey = "sk-1",
+                    selectedModel = "  gpt-4o-mini  "
+                ),
+                PortableAiProvider(
+                    id = "same-id",
+                    type = AiProviderType.GROQ,
+                    displayName = "Groq B",
+                    baseUrl = "https://api.groq.com/openai/v1///",
+                    apiKey = "gsk-2",
+                    selectedModel = "llama-3.3-70b-versatile"
+                )
+            )
+        )
+        val replaced = AiConfigPortability.mergeProviders(
+            existing = emptyList(),
+            existingRouting = AiTaskRouting(),
+            importedBundle = bundle,
+            encryptKey = cipher::encrypt,
+            decryptKey = cipher::decrypt,
+            replaceExisting = true
+        )
+        assertEquals(2, replaced.mergedProviders.size)
+        assertEquals(2, replaced.mergedProviders.map { it.id }.toSet().size)
+        assertEquals("gpt-4o-mini", replaced.mergedProviders[0].selectedModel)
+        assertFalse(replaced.mergedProviders[0].baseUrl.endsWith("/"))
+        assertFalse(replaced.mergedProviders[1].baseUrl.endsWith("/"))
+
+        val tamperedEnvelope = """
+            {
+              "version": 1,
+              "encrypted": true,
+              "kdf": "WeakKdf",
+              "cipher": "AES/GCM/NoPadding",
+              "iterations": 120000,
+              "saltBase64": "AAAA",
+              "ivBase64": "AAAA",
+              "ciphertextBase64": "AAAA"
+            }
+        """.trimIndent()
+        val failKdf = AiConfigPortability.importFromJson(tamperedEnvelope, password = "pw")
+        assertTrue(failKdf.isFailure)
+    }
 }

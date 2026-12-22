@@ -84,40 +84,48 @@ object SearchablePdfLayoutPlanner {
         val words = cleanText.split(' ').filter { it.isNotEmpty() }
         if (words.isEmpty()) return emptyList()
 
-        // Tìm cỡ chữ lớn nhất mà toàn bộ dòng wrap vừa khít chiều cao bbox.
+        // Tìm cỡ chữ lớn nhất bằng binary search để toàn bộ dòng wrap vừa khít chiều cao bbox.
+        val maxCandidate = boxHeight.coerceAtMost(MAX_FONT_SIZE_PT).coerceAtLeast(MIN_FONT_SIZE_PT)
+        var low = MIN_FONT_SIZE_PT
+        var high = maxCandidate
         var chosenFontSize = MIN_FONT_SIZE_PT
         var chosenLines: List<String> = wrapWords(words, boxWidth, MIN_FONT_SIZE_PT, measureTextWidth)
 
-        var candidateSize = (boxHeight.coerceAtMost(MAX_FONT_SIZE_PT)).coerceAtLeast(MIN_FONT_SIZE_PT)
-        // Bước giảm dần chính xác để ưu tiên khớp tối đa khung chữ gốc.
-        val step = 0.5f
-        while (candidateSize >= MIN_FONT_SIZE_PT) {
-            val wrapped = wrapWords(words, boxWidth, candidateSize, measureTextWidth)
-            val totalHeight = wrapped.size * candidateSize * LINE_HEIGHT_RATIO
-            if (totalHeight <= boxHeight * 1.05f) {
-                chosenFontSize = candidateSize
-                chosenLines = wrapped
-                break
+        if (chosenLines.size * MIN_FONT_SIZE_PT * LINE_HEIGHT_RATIO <= boxHeight * 1.05f) {
+            repeat(10) {
+                val mid = (low + high) / 2f
+                val wrapped = wrapWords(words, boxWidth, mid, measureTextWidth)
+                val totalHeight = wrapped.size * mid * LINE_HEIGHT_RATIO
+                if (totalHeight <= boxHeight * 1.05f) {
+                    chosenFontSize = mid
+                    chosenLines = wrapped
+                    low = mid
+                } else {
+                    high = mid
+                }
             }
-            candidateSize -= step
         }
 
-        val lineHeight = (boxHeight / chosenLines.size.coerceAtLeast(1)).coerceAtLeast(chosenFontSize)
+        // Phân bổ đều chiều cao dòng bên trong bbox, đảm bảo baseline không chồng chéo khi văn bản dày.
+        val lineCount = chosenLines.size.coerceAtLeast(1)
+        val lineHeight = boxHeight / lineCount.toFloat()
+        val effectiveFontSize = minOf(chosenFontSize, lineHeight / 1.05f).coerceAtLeast(1.5f)
+        val effectiveAscent = effectiveFontSize * ASCENT_RATIO
         return chosenLines.mapIndexed { idx, line ->
-            val measuredW = measureTextWidth(line, chosenFontSize).coerceAtLeast(1f)
+            val measuredW = measureTextWidth(line, effectiveFontSize).coerceAtLeast(1f)
             val scaleX = if (chosenLines.size > 1 && idx < chosenLines.lastIndex) {
                 (boxWidth / measuredW).coerceIn(MIN_SCALE_X, MAX_SCALE_X)
             } else {
                 // Dòng cuối hoặc khổ chỉ có 1 dòng: chỉ thu nhỏ nếu vượt bbox, tránh kéo giãn quá mức.
                 if (measuredW > boxWidth) (boxWidth / measuredW).coerceIn(MIN_SCALE_X, 1f) else 1f
             }
-            val baselineY = (boxTop + idx * lineHeight + chosenFontSize * ASCENT_RATIO)
-                .coerceAtMost(boxTop + boxHeight)
+            val baselineY = (boxTop + idx * lineHeight + effectiveAscent)
+                .coerceAtMost(boxTop + boxHeight - (lineCount - 1 - idx) * lineHeight * 0.05f)
             HiddenTextLine(
                 text = line,
                 xPt = boxLeft,
                 baselineYPt = baselineY,
-                fontSizePt = chosenFontSize,
+                fontSizePt = effectiveFontSize,
                 boxWidthPt = boxWidth,
                 horizontalScaleX = scaleX
             )

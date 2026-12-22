@@ -1,6 +1,7 @@
 package com.smartscan.reader.ui.viewer
 
 import android.content.ContentResolver
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -30,8 +31,11 @@ import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.ocr.DocumentLanguage
 import com.smartscan.reader.domain.ocr.DocumentLanguageDetector
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.scanner.ScanResultData
+import com.smartscan.reader.domain.scanner.SignatureStore
+import com.smartscan.reader.domain.scanner.StampPlacement
 import com.smartscan.reader.ui.common.PostScanOutputFormat
 import com.smartscan.reader.ui.common.PostScanSaveCoordinator
 import com.smartscan.reader.ui.common.PreparedPdfExport
@@ -122,6 +126,7 @@ data class DocumentDetailUiState(
 
 sealed interface DocumentDetailEvent {
     data class ShowMessage(val message: String) : DocumentDetailEvent
+    data class OpenDocument(val documentId: String) : DocumentDetailEvent
     data class ShareExportedFile(
         val filePath: String,
         val mimeType: String,
@@ -148,6 +153,8 @@ class DocumentDetailViewModel(
     private val cloudUploadManager: CloudUploadManager? = null,
     private val postScanSaveCoordinator: PostScanSaveCoordinator? = null,
     private val aiServiceGateway: AiServiceGateway? = null,
+    private val pdfImportHelper: PdfImportHelper? = null,
+    private val signatureStore: SignatureStore? = null,
     initialPageIndex: Int = 0
 ) : ViewModel() {
 
@@ -171,6 +178,7 @@ class DocumentDetailViewModel(
     private var activeWordLookupJob: Job? = null
 
     var pagePendingReplace: PageEntity? = null
+    var pendingInsertIndex: Int? = null
     var pendingSafCreate: PreparedPdfExport? = null
 
     private val _events = Channel<DocumentDetailEvent>(Channel.BUFFERED)
@@ -1444,6 +1452,233 @@ class DocumentDetailViewModel(
         }
     }
 
+    fun splitDocument(
+        selectedPageIndices: List<Int>,
+        newTitle: String,
+        removeFromSource: Boolean
+    ) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang tách ${selectedPageIndices.size} trang thành PDF mới..."
+            val settings = settingsDataStore.getSettings()
+            val result = repository.splitDocument(
+                sourceDocumentId = documentId,
+                selectedPageIndices = selectedPageIndices,
+                newTitle = newTitle,
+                removeFromSource = removeFromSource,
+                qualityPreset = settings.pdfQualityPreset,
+                onProgress = { cur, tot ->
+                    busyMessage.value = "Đang tách trang $cur/$tot..."
+                }
+            )
+            busyMessage.value = null
+            result.onSuccess { created ->
+                if (settings.autoOcrAfterImport) {
+                    ocrRepository.enqueueBackgroundOcr(created.id, OcrMode.MLKIT_OFFLINE)
+                }
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã tách thành \"${created.title}\" (${created.pageCount} trang)"
+                    )
+                )
+                _events.send(DocumentDetailEvent.OpenDocument(created.id))
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(err.message ?: "Không thể tách trang PDF.")
+                )
+            }
+        }
+    }
+
+    fun insertImageUrisAt(
+        contentResolver: ContentResolver,
+        uris: List<Uri>,
+        insertIndex: Int
+    ) {
+        if (uris.isEmpty() || busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang chèn ${uris.size} ảnh..."
+            val settings = settingsDataStore.getSettings()
+            val targetFilter = if (settings.autoEnhanceTextOnImport) {
+                PageFilter.SHARP_TEXT
+            } else {
+                settings.defaultPageFilter
+            }
+            val result = repository.insertPagesAt(
+                documentId = documentId,
+                insertIndex = insertIndex,
+                pageStreamProviders = uris.map { uri ->
+                    { contentResolver.openInputStream(uri) }
+                },
+                initialFilter = targetFilter,
+                autoDeskew = settings.autoEnhanceTextOnImport,
+                qualityPreset = settings.pdfQualityPreset,
+                onProgress = { cur, tot ->
+                    busyMessage.value = "Đang chèn trang $cur/$tot..."
+                }
+            )
+            busyMessage.value = null
+            result.onSuccess { allPages ->
+                if (settings.autoOcrAfterImport) {
+                    ocrRepository.enqueueBackgroundOcr(documentId, OcrMode.MLKIT_OFFLINE, skipAlreadyDone = true)
+                }
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã chèn ${uris.size} trang vào vị trí ${insertIndex + 1} (tổng ${allPages.size} trang)"
+                    )
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage("Lỗi chèn ảnh: ${err.message ?: "Không rõ"}")
+                )
+            }
+        }
+    }
+
+    fun insertScannedPagesAt(
+        contentResolver: ContentResolver,
+        scanResult: ScanResultData,
+        insertIndex: Int
+    ) {
+        if (scanResult.pageUris.isEmpty() || busyMessage.value != null || ocrProgress.value != null) return
+        insertImageUrisAt(contentResolver, scanResult.pageUris, insertIndex)
+    }
+
+    fun insertPdfAt(pdfUri: Uri, insertIndex: Int) {
+        val importer = pdfImportHelper ?: run {
+            notifyMessage("Bộ đọc PDF chưa sẵn sàng.")
+            return
+        }
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang đọc file PDF cần chèn..."
+            val settings = settingsDataStore.getSettings()
+            val tempDir = File(exportsDir, "insert_pdf_${System.currentTimeMillis()}")
+            try {
+                val renderedFiles = importer.renderPdfToTempJpegFiles(
+                    sourceUri = pdfUri,
+                    tempDir = tempDir,
+                    maxRenderDimension = settings.pdfQualityPreset.maxBitmapDimension,
+                    onProgress = { cur, tot ->
+                        busyMessage.value = "Đang chuyển trang PDF $cur/$tot..."
+                    }
+                )
+                val result = repository.insertPagesAt(
+                    documentId = documentId,
+                    insertIndex = insertIndex,
+                    pageStreamProviders = renderedFiles.map { file ->
+                        { file.inputStream() }
+                    },
+                    initialFilter = PageFilter.ORIGINAL,
+                    autoDeskew = false,
+                    qualityPreset = settings.pdfQualityPreset,
+                    onProgress = { cur, tot ->
+                        busyMessage.value = "Đang chèn trang PDF $cur/$tot..."
+                    }
+                )
+                result.onSuccess { allPages ->
+                    if (settings.autoOcrAfterImport) {
+                        ocrRepository.enqueueBackgroundOcr(documentId, OcrMode.MLKIT_OFFLINE, skipAlreadyDone = true)
+                    }
+                    _events.send(
+                        DocumentDetailEvent.ShowMessage(
+                            "Đã chèn ${renderedFiles.size} trang từ PDF (tổng ${allPages.size} trang)"
+                        )
+                    )
+                }.onFailure { err ->
+                    _events.send(
+                        DocumentDetailEvent.ShowMessage("Lỗi chèn PDF: ${err.message ?: "Không rõ"}")
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                _events.send(
+                    DocumentDetailEvent.ShowMessage("Không thể đọc file PDF cần chèn: ${err.message ?: "Không rõ"}")
+                )
+            } finally {
+                withContext(Dispatchers.IO) { runCatching { tempDir.deleteRecursively() } }
+                busyMessage.value = null
+            }
+        }
+    }
+
+    fun listSavedSignatures(): List<File> = signatureStore?.listSignatures().orEmpty()
+
+    suspend fun saveSignaturePng(pngBytes: ByteArray): Result<File> = withContext(Dispatchers.IO) {
+        val store = signatureStore
+            ?: return@withContext Result.failure(IllegalStateException("Bộ lưu chữ ký chưa sẵn sàng."))
+        store.saveSignaturePng(pngBytes)
+    }
+
+    fun deleteSignatureFile(file: File): Boolean = signatureStore?.deleteSignature(file) == true
+
+    suspend fun writeTempDateStampPng(pngBytes: ByteArray): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val stampDir = File(exportsDir, "stamps").apply { mkdirs() }
+            val outFile = File(stampDir, "date_stamp_${System.currentTimeMillis()}.png")
+            outFile.writeBytes(pngBytes)
+            outFile
+        }
+    }
+
+    fun applyStampToPage(
+        page: PageEntity,
+        stampFile: File,
+        placement: StampPlacement,
+        deleteStampAfter: Boolean = false
+    ) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang áp dụng chữ ký / con dấu lên trang ${page.pageIndex + 1}..."
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            val res = repository.applyStampToPage(
+                documentId = documentId,
+                pageId = page.id,
+                stampImageFile = stampFile,
+                placement = placement,
+                qualityPreset = preset
+            )
+            if (deleteStampAfter) {
+                withContext(Dispatchers.IO) { runCatching { stampFile.delete() } }
+            }
+            busyMessage.value = null
+            res.onSuccess {
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã áp dụng chữ ký / con dấu (bạn vẫn có thể khôi phục ảnh gốc bất cứ lúc nào)"
+                    )
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage("Lỗi đóng dấu/ký tên: ${err.message ?: "Không rõ"}")
+                )
+            }
+        }
+    }
+
+    fun restoreOriginalPage(page: PageEntity) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang khôi phục trang ${page.pageIndex + 1} gốc..."
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            repository.restoreOriginalPage(
+                documentId = documentId,
+                pageId = page.id,
+                qualityPreset = preset
+            ).onSuccess {
+                _events.send(
+                    DocumentDetailEvent.ShowMessage("Đã khôi phục trang ${page.pageIndex + 1} về bản gốc sạch!")
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage("Không thể khôi phục: ${err.message ?: "Không rõ"}")
+                )
+            }
+            busyMessage.value = null
+        }
+    }
+
     fun appendScannedPages(contentResolver: ContentResolver, scanResult: ScanResultData) {
         if (busyMessage.value != null || ocrProgress.value != null) return
         viewModelScope.launch {
@@ -1562,6 +1797,8 @@ class DocumentDetailViewModel(
             cloudUploadManager: CloudUploadManager? = null,
             postScanSaveCoordinator: PostScanSaveCoordinator? = null,
             aiServiceGateway: AiServiceGateway? = null,
+            pdfImportHelper: PdfImportHelper? = null,
+            signatureStore: SignatureStore? = null,
             initialPageIndex: Int = 0
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -1581,6 +1818,8 @@ class DocumentDetailViewModel(
                     cloudUploadManager = cloudUploadManager,
                     postScanSaveCoordinator = postScanSaveCoordinator,
                     aiServiceGateway = aiServiceGateway,
+                    pdfImportHelper = pdfImportHelper,
+                    signatureStore = signatureStore,
                     initialPageIndex = initialPageIndex
                 ) as T
             }

@@ -5,6 +5,8 @@ import com.smartscan.reader.domain.ocr.OcrEngine
 import java.io.File
 import java.text.Normalizer
 import java.text.SimpleDateFormat
+import java.time.DateTimeException
+import java.time.LocalDate
 import java.util.Date
 import java.util.Locale
 
@@ -84,12 +86,48 @@ class SmartTitleGenerator(
         private val NUMERIC_DMY_DATE_REGEX = Regex(
             """\b(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})\b"""
         )
-        // Nhận diện số hiệu văn bản: "Số: 125/QĐ-UBND", "So 48/2026/HD-ABC", "Số: 001234"
-        private val DOC_NUMBER_REGEX = Regex(
-            """(?:^|\s)so\s*[:.]?\s*([0-9][0-9A-Za-z\-]{0,12})(?:\s*/\s*([0-9A-Za-zĐđ\-]{1,20}))?(?:\s*/\s*([0-9A-Za-zĐđ\-]{1,20}))?""",
+        // Nhận diện ngày ISO: YYYY-MM-DD hoặc YYYY/MM/DD
+        private val ISO_YMD_DATE_REGEX = Regex(
+            """\b(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})\b"""
+        )
+        // Nhận diện ngày tiếng Anh: "21 Dec 2026", "21 December 2026" hoặc "Dec 21, 2026"
+        private val EN_MONTH_MAP = mapOf(
+            "jan" to 1, "january" to 1,
+            "feb" to 2, "february" to 2,
+            "mar" to 3, "march" to 3,
+            "apr" to 4, "april" to 4,
+            "may" to 5,
+            "jun" to 6, "june" to 6,
+            "jul" to 7, "july" to 7,
+            "aug" to 8, "august" to 8,
+            "sep" to 9, "sept" to 9, "september" to 9,
+            "oct" to 10, "october" to 10,
+            "nov" to 11, "november" to 11,
+            "dec" to 12, "december" to 12
+        )
+        private val EN_DMY_DATE_REGEX = Regex(
+            """\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[,.]?\s+(\d{4})\b""",
             RegexOption.IGNORE_CASE
         )
-        // Nhận diện trích yếu "V/v ..." hoặc "Về việc ..."
+        private val EN_MDY_DATE_REGEX = Regex(
+            """\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})[,.]?\s+(\d{4})\b""",
+            RegexOption.IGNORE_CASE
+        )
+        // Nhận diện số hiệu văn bản: "Số: 125/QĐ-UBND", "So 48/2026/HD-ABC", "Số: 001234"
+        // Loại trừ Mã số, Số ĐT, Số TK, Số nhà, Số lượng.
+        private val DOC_NUMBER_REGEX = Regex(
+            """(?<!\bma\s)(?:^|\s)so\s*[:.]?\s*(?!(?:dt|dien\s+thoai|tk|tai\s+khoan|nha|luong|cmnd|cccd|thu\s+tu)\b)([0-9][0-9A-Za-z\-]{0,12})(?:\s*/\s*([0-9A-Za-zĐđ\-]{1,20}))?(?:\s*/\s*([0-9A-Za-zĐđ\-]{1,20}))?""",
+            RegexOption.IGNORE_CASE
+        )
+        private val EXCLUDED_NUMBER_PREFIX_REGEX = Regex(
+            """\b(?:ma\s+so|so\s+dt|so\s+dien\s+thoai|so\s+tk|so\s+tai\s+khoan|so\s+nha|so\s+luong|so\s+thue|mst|so\s+cmnd|so\s+cccd|so\s+thu\s+tu)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        // Nhận diện trích yếu "V/v ..." hoặc "Về việc ..." (giữ dấu gốc khi match NFC)
+        private val SUBJECT_PREFIX_UNICODE_REGEX = Regex(
+            """^(?:v\s*/\s*v|về\s+việc|ve\s+viec|trích\s+yếu|trich\s+yeu|chủ\s+đề|chu\s+de)\s*[:\-–—.]?\s*(.+)$""",
+            setOf(RegexOption.IGNORE_CASE)
+        )
         private val SUBJECT_PREFIX_REGEX = Regex(
             """^(?:v\s*/\s*v|ve\s+viec|trich\s+yeu|chu\s+de)\s*[:\-–—.]?\s*(.+)$""",
             RegexOption.IGNORE_CASE
@@ -105,8 +143,9 @@ class SmartTitleGenerator(
             Regex("""^ky\s+hieu\b""", RegexOption.IGNORE_CASE),
             Regex("""^dieu\s+\d+\b""", RegexOption.IGNORE_CASE)
         )
-        private val AGENCY_HEADER_REGEX = Regex(
-            """^(?:uy\s+ban\s+nhan\s+dan|ubnd|hdnd|hoi\s+dong\s+nhan\s+dan|bo\s+[a-z]|so\s+[a-z]|phong\s+[a-z]|ban\s+quan\s+ly|cong\s+ty\s+(?:tnhh|co\s+phan|cp))\b""",
+        // So khớp tiêu đề cơ quan CÓ XÉT DẤU TIẾNG VIỆT (không xóa nhầm "Số liệu...", "Phong cách...", "So sánh...").
+        private val AGENCY_HEADER_UNICODE_REGEX = Regex(
+            """^(?:ủy\s+ban\s+nhân\s+dân|uy\s+ban\s+nhan\s+dan|ubnd|hđnd|hdnd|hội\s+đồng\s+nhân\s+dân|hoi\s+dong\s+nhan\s+dan|bộ\s+\p{L}|sở\s+\p{L}|phòng\s+\p{L}|ban\s+quản\s+lý|ban\s+quan\s+ly|công\s+ty\s+(?:tnhh|cổ\s+phần|cp)|cong\s+ty\s+(?:tnhh|co\s+phan|cp))""",
             RegexOption.IGNORE_CASE
         )
         private val PURE_TYPE_HEADINGS = setOf(
@@ -348,9 +387,27 @@ class SmartTitleGenerator(
             }
             // Chỉ lấy ngày hợp lệ đầu tiên ở nửa đầu văn bản để tránh nhầm ngày tham chiếu phía cuối
             val headText = ascii.take(1200)
+            for (match in ISO_YMD_DATE_REGEX.findAll(headText)) {
+                val year = match.groupValues[1].toIntOrNull()
+                val month = match.groupValues[2].toIntOrNull()
+                val day = match.groupValues[3].toIntOrNull()
+                formatValidDate(year, month, day)?.let { return it }
+            }
             for (match in NUMERIC_DMY_DATE_REGEX.findAll(headText)) {
                 val day = match.groupValues[1].toIntOrNull()
                 val month = match.groupValues[2].toIntOrNull()
+                val year = match.groupValues[3].toIntOrNull()
+                formatValidDate(year, month, day)?.let { return it }
+            }
+            for (match in EN_DMY_DATE_REGEX.findAll(headText)) {
+                val day = match.groupValues[1].toIntOrNull()
+                val month = EN_MONTH_MAP[match.groupValues[2].lowercase(Locale.ROOT)]
+                val year = match.groupValues[3].toIntOrNull()
+                formatValidDate(year, month, day)?.let { return it }
+            }
+            for (match in EN_MDY_DATE_REGEX.findAll(headText)) {
+                val month = EN_MONTH_MAP[match.groupValues[1].lowercase(Locale.ROOT)]
+                val day = match.groupValues[2].toIntOrNull()
                 val year = match.groupValues[3].toIntOrNull()
                 formatValidDate(year, month, day)?.let { return it }
             }
@@ -360,15 +417,21 @@ class SmartTitleGenerator(
         private fun formatValidDate(year: Int?, month: Int?, day: Int?): String? {
             if (year == null || month == null || day == null) return null
             if (year !in 1990..2099 || month !in 1..12 || day !in 1..31) return null
-            val yy = year % 100
-            return String.format(Locale.US, "%02d%02d%02d", yy, month, day)
+            val validDate = try {
+                LocalDate.of(year, month, day)
+            } catch (_: DateTimeException) {
+                return null
+            }
+            val yy = validDate.year % 100
+            return String.format(Locale.ROOT, "%02d%02d%02d", yy, validDate.monthValue, validDate.dayOfMonth)
         }
 
         internal fun extractDocNumberAndType(lines: List<String>): Pair<String, String> {
             for (line in lines.take(18)) {
                 val ascii = stripVietnameseAccents(line)
                 if (ascii.contains("mau so", ignoreCase = true)) continue
-                val match = DOC_NUMBER_REGEX.find(ascii) ?: continue
+                val cleanedForMatch = EXCLUDED_NUMBER_PREFIX_REGEX.replace(ascii, "   ")
+                val match = DOC_NUMBER_REGEX.find(cleanedForMatch) ?: continue
                 val numberCandidate = sanitizeDocNumber(match.groupValues[1])
                 if (numberCandidate.isEmpty()) continue
                 val segments = listOf(match.groupValues[2], match.groupValues[3])
@@ -378,7 +441,7 @@ class SmartTitleGenerator(
                     val parts = seg.split('-').map { it.trim() }.filter { it.isNotEmpty() }
                     for (part in parts) {
                         if (part.matches(Regex("""^\d{4}$"""))) continue
-                        val upper = part.uppercase(Locale.US)
+                        val upper = part.uppercase(Locale.ROOT)
                         val mapped = TYPE_CODE_MAP[upper]
                         if (mapped != null) {
                             detectedType = mapped
@@ -420,23 +483,23 @@ class SmartTitleGenerator(
 
         private fun extractSubjectAfterVv(lines: List<String>): String? {
             for (i in lines.indices) {
-                val ascii = stripVietnameseAccents(lines[i])
-                val match = SUBJECT_PREFIX_REGEX.find(ascii) ?: continue
-                // Lấy phần sau dấu `V/v` / `Về việc` trên dòng GỐC để giữ dấu nếu stripAccents = false
-                val original = lines[i]
-                val colonIdx = original.indexOf(':').takeIf { it in 0..18 }
-                val content = when {
-                    colonIdx != null -> original.substring(colonIdx + 1)
-                    else -> {
-                        val vvIdx = original.lowercase(Locale.US).indexOf("v/v")
-                        if (vvIdx >= 0) {
-                            original.substring(vvIdx + 3)
-                        } else {
-                            match.groupValues[1]
-                        }
+                // Match trực tiếp trên chuỗi NFC gốc để giữ trọn dấu tiếng Việt khi stripAccents = false
+                val originalNfc = Normalizer.normalize(lines[i].trim(), Normalizer.Form.NFC)
+                val unicodeMatch = SUBJECT_PREFIX_UNICODE_REGEX.find(originalNfc)
+                val rawContent = if (unicodeMatch != null) {
+                    unicodeMatch.groupValues[1]
+                } else {
+                    val ascii = stripVietnameseAccents(originalNfc)
+                    if (!SUBJECT_PREFIX_REGEX.containsMatchIn(ascii)) continue
+                    val colonIdx = originalNfc.indexOf(':').takeIf { it in 0..18 }
+                    if (colonIdx != null) {
+                        originalNfc.substring(colonIdx + 1)
+                    } else {
+                        val vvIdx = originalNfc.lowercase(Locale.ROOT).indexOf("v/v")
+                        if (vvIdx >= 0) originalNfc.substring(vvIdx + 3) else continue
                     }
                 }.trim()
-                val cleaned = cleanCandidateLine(content)
+                val cleaned = cleanCandidateLine(rawContent)
                 if (cleaned.length >= 3) return cleaned
             }
             return null
@@ -486,15 +549,20 @@ class SmartTitleGenerator(
 
         private fun isUsefulSummaryLine(line: String, skipAgencyHeader: Boolean): Boolean {
             if (!isMeaningfulHeading(line)) return false
-            val ascii = stripVietnameseAccents(line)
+            val lineNfc = Normalizer.normalize(line, Normalizer.Form.NFC)
+            val ascii = stripVietnameseAccents(lineNfc)
             if (NATIONAL_OR_BOILERPLATE_PATTERNS.any { it.containsMatchIn(ascii) }) return false
             if (VI_LONG_DATE_REGEX.containsMatchIn(ascii)) return false
-            if (DOC_NUMBER_REGEX.find(ascii)?.range?.first == 0) return false
-            if (ascii.lowercase(Locale.US).startsWith("so:") || ascii.lowercase(Locale.US).startsWith("so ")) {
-                if (ascii.contains('/')) return false
+            val cleanedForDocNo = EXCLUDED_NUMBER_PREFIX_REGEX.replace(ascii, "   ")
+            if (cleanedForDocNo.trimStart() == ascii.trimStart() &&
+                DOC_NUMBER_REGEX.find(cleanedForDocNo)?.range?.first == 0
+            ) return false
+            val lowerAscii = ascii.lowercase(Locale.ROOT)
+            if (lowerAscii.startsWith("so:") || lowerAscii.startsWith("so ")) {
+                if (ascii.contains('/') && !EXCLUDED_NUMBER_PREFIX_REGEX.containsMatchIn(lowerAscii)) return false
             }
-            if (ascii.lowercase(Locale.US) in PURE_TYPE_HEADINGS) return false
-            if (skipAgencyHeader && AGENCY_HEADER_REGEX.containsMatchIn(ascii)) return false
+            if (lowerAscii in PURE_TYPE_HEADINGS) return false
+            if (skipAgencyHeader && AGENCY_HEADER_UNICODE_REGEX.containsMatchIn(lineNfc)) return false
             return true
         }
         // endregion

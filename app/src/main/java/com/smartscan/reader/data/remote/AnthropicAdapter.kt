@@ -1,5 +1,6 @@
 package com.smartscan.reader.data.remote
 
+import com.smartscan.reader.data.remote.SharedHttpClient.awaitResponse
 import com.smartscan.reader.domain.ai.AiCapability
 import com.smartscan.reader.domain.ai.AiDocumentNamingPayload
 import com.smartscan.reader.domain.ai.AiJsonUtils
@@ -12,6 +13,7 @@ import com.smartscan.reader.domain.ai.ResolvedAiProvider
 import com.smartscan.reader.domain.translate.SentenceExplanation
 import com.smartscan.reader.domain.translate.WordLookupResult
 import com.smartscan.reader.domain.tts.SynthesizedAudio
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -19,26 +21,26 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.Base64
 
 /**
  * Adapter 3: Anthropic Messages API (`v1/messages`, `v1/models`).
- * Hỗ trợ Vision base64 image block và structured JSON prompt.
+ * Hỗ trợ Vision base64 image block, phân trang `listModels`, kiểm tra `stop_reason == max_tokens`
+ * và structured JSON prompt.
  */
 class AnthropicAdapter(
-    private val httpClient: OkHttpClient = GeminiClient.defaultHttpClient(),
+    private val httpClient: OkHttpClient = SharedHttpClient.forAi(),
     private val json: Json = AiJsonUtils.defaultJson()
 ) : AiProviderClient {
 
@@ -49,34 +51,55 @@ class AnthropicAdapter(
                     IllegalArgumentException("Vui lòng nhập API Key cho Anthropic (Claude).")
                 )
             }
-            val url = "${normalizeRootUrl(provider.effectiveBaseUrl)}/v1/models"
-            runCatching {
-                val request = buildRequest(provider, url).get().build()
-                httpClient.newCall(request).execute().use { response ->
-                    val body = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        throw AiRequestException(
-                            code = response.code,
-                            providerType = AiProviderType.ANTHROPIC,
-                            message = AiJsonUtils.mapHttpErrorMessage(
-                                providerName = provider.config.displayName,
-                                code = response.code,
-                                model = "models",
-                                detail = parseErrorMessage(body)
-                            )
-                        )
+            val rootUrl = normalizeRootUrl(provider.effectiveBaseUrl)
+            try {
+                val collected = mutableListOf<AiModelInfo>()
+                var afterId: String? = null
+                var pages = 0
+                do {
+                    val url = buildString {
+                        append(rootUrl)
+                        append("/v1/models?limit=100")
+                        if (!afterId.isNullOrBlank()) {
+                            append("&after_id=")
+                            append(URLEncoder.encode(afterId, "UTF-8"))
+                        }
                     }
-                    parseModelsResponse(body, json)
-                }
-            }.recoverCatching { err ->
-                throw when (err) {
-                    is AiRequestException -> err
-                    is IOException -> IOException(
+                    val request = buildRequest(provider, url).get().build()
+                    val (pageModels, nextCursor) = httpClient.awaitResponse(request).use { response ->
+                        val body = response.body?.string().orEmpty()
+                        if (!response.isSuccessful) {
+                            throw AiRequestException(
+                                code = response.code,
+                                providerType = AiProviderType.ANTHROPIC,
+                                message = AiJsonUtils.mapHttpErrorMessage(
+                                    providerName = provider.config.displayName,
+                                    code = response.code,
+                                    model = "models",
+                                    detail = parseErrorMessage(body)
+                                )
+                            )
+                        }
+                        parseModelsPage(body, json)
+                    }
+                    collected.addAll(pageModels)
+                    afterId = nextCursor
+                    pages++
+                } while (afterId != null && pages < MAX_MODEL_PAGES)
+                Result.success(collected.distinctBy { it.id })
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: AiRequestException) {
+                Result.failure(err)
+            } catch (err: IOException) {
+                Result.failure(
+                    IOException(
                         "Không thể kết nối tới Anthropic để tải danh sách model.",
                         err
                     )
-                    else -> err
-                }
+                )
+            } catch (err: Throwable) {
+                Result.failure(err)
             }
         }
 
@@ -240,7 +263,7 @@ class AnthropicAdapter(
         )
     }
 
-    private fun executeMessage(
+    private suspend fun executeMessage(
         provider: ResolvedAiProvider,
         userContent: JsonElement,
         maxTokens: Int
@@ -270,9 +293,9 @@ class AnthropicAdapter(
         }
         val reqBody = bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE)
 
-        return runCatching {
+        return try {
             val request = buildRequest(provider, url).post(reqBody).build()
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.awaitResponse(request).use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw AiRequestException(
@@ -286,17 +309,21 @@ class AnthropicAdapter(
                         )
                     )
                 }
-                extractMessageText(rawBody, json)
+                Result.success(extractMessageText(rawBody, json))
             }
-        }.recoverCatching { err ->
-            throw when (err) {
-                is AiRequestException -> err
-                is IOException -> IOException(
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: AiRequestException) {
+            Result.failure(err)
+        } catch (err: IOException) {
+            Result.failure(
+                IOException(
                     "Không thể kết nối tới Anthropic API. Hãy kiểm tra mạng và thử lại.",
                     err
                 )
-                else -> err
-            }
+            )
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 
@@ -333,10 +360,10 @@ class AnthropicAdapter(
     private fun parseErrorMessage(rawBody: String): String? {
         if (rawBody.isBlank()) return null
         return runCatching {
-            val root = json.parseToJsonElement(rawBody).jsonObject
+            val root = json.parseToJsonElement(rawBody) as? JsonObject ?: return@runCatching null
             val errObj = root["error"]
             when (errObj) {
-                is JsonObject -> errObj["message"]?.jsonPrimitive?.contentOrNull
+                is JsonObject -> (errObj["message"] as? JsonPrimitive)?.contentOrNull
                 is JsonPrimitive -> errObj.contentOrNull
                 else -> null
             }
@@ -345,6 +372,7 @@ class AnthropicAdapter(
 
     companion object {
         const val ANTHROPIC_VERSION = "2023-06-01"
+        private const val MAX_MODEL_PAGES = 5
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         private fun normalizeRootUrl(baseUrl: String): String {
@@ -355,37 +383,57 @@ class AnthropicAdapter(
             responseBody: String,
             json: Json = AiJsonUtils.defaultJson()
         ): String {
-            val root = json.parseToJsonElement(responseBody).jsonObject
-            val contentArray = root["content"]?.jsonArray
+            val root = json.parseToJsonElement(responseBody) as? JsonObject
+                ?: throw IllegalStateException("Anthropic trả về phản hồi JSON không hợp lệ.")
+            val stopReason = (root["stop_reason"] as? JsonPrimitive)?.contentOrNull
+            if (stopReason == "max_tokens") {
+                throw AiRequestException(
+                    code = 502,
+                    providerType = AiProviderType.ANTHROPIC,
+                    message = "Anthropic dừng phản hồi do vượt giới hạn max_tokens.",
+                    isRetryableFallbackError = true
+                )
+            }
+            val contentArray = root["content"] as? JsonArray
                 ?: throw IllegalStateException("Anthropic không trả về nội dung phản hồi.")
             return contentArray.mapNotNull { block ->
                 val obj = block as? JsonObject ?: return@mapNotNull null
-                if (obj["type"]?.jsonPrimitive?.contentOrNull == "text") {
-                    obj["text"]?.jsonPrimitive?.contentOrNull
+                if ((obj["type"] as? JsonPrimitive)?.contentOrNull == "text") {
+                    (obj["text"] as? JsonPrimitive)?.contentOrNull
                 } else {
                     null
                 }
             }.joinToString("\n").trim()
         }
 
-        internal fun parseModelsResponse(
+        internal fun parseModelsPage(
             responseBody: String,
             json: Json = AiJsonUtils.defaultJson()
-        ): List<AiModelInfo> {
-            val root = json.parseToJsonElement(responseBody).jsonObject
-            val data = root["data"]?.jsonArray ?: JsonArray(emptyList())
-            return data.mapNotNull { item ->
+        ): Pair<List<AiModelInfo>, String?> {
+            val root = json.parseToJsonElement(responseBody) as? JsonObject ?: return emptyList<AiModelInfo>() to null
+            val data = root["data"] as? JsonArray ?: JsonArray(emptyList())
+            val models = data.mapNotNull { item ->
                 val obj = item as? JsonObject ?: return@mapNotNull null
-                val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 if (id.isEmpty()) return@mapNotNull null
-                val displayName = obj["display_name"]?.jsonPrimitive?.contentOrNull?.trim()
+                val displayName = (obj["display_name"] as? JsonPrimitive)?.contentOrNull?.trim()
                     ?.takeIf { it.isNotBlank() } ?: id
                 AiModelInfo(
                     id = id,
                     displayName = displayName,
                     capabilities = setOf(AiCapability.TEXT, AiCapability.VISION)
                 )
-            }.distinctBy { it.id }
+            }
+            val hasMore = (root["has_more"] as? JsonPrimitive)?.booleanOrNull == true
+            val lastId = (root["last_id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+            return models to (if (hasMore) lastId else null)
+        }
+
+        internal fun parseModelsResponse(
+            responseBody: String,
+            json: Json = AiJsonUtils.defaultJson()
+        ): List<AiModelInfo> {
+            return parseModelsPage(responseBody, json).first.distinctBy { it.id }
         }
     }
 }

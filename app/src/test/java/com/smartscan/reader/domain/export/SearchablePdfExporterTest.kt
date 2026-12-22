@@ -153,4 +153,31 @@ class SearchablePdfExporterTest {
         assertEquals("old-searchable", existingFile.readText())
         assertFalse(File(dir, "Sample_searchable.pdf.tmp").exists())
     }
+
+    @Test
+    fun planHiddenTextLinesUsesBinarySearchAndPreventsBaselineOverlapOnDenseText() {
+        val placement = PdfLayoutCalculator.calculatePlacement(1000, 1414, 0f)
+        val denseParagraph = ParagraphEntity(
+            id = "dense",
+            pageId = "page_0",
+            orderIndex = 0,
+            text = (1..40).joinToString(" ") { "DenseWord$it" },
+            bboxLeft = 0.05f,
+            bboxTop = 0.10f,
+            bboxRight = 0.95f,
+            bboxBottom = 0.22f
+        )
+        val lines = SearchablePdfLayoutPlanner.planHiddenTextLines(
+            paragraph = denseParagraph,
+            paragraphIndex = 0,
+            totalParagraphs = 1,
+            placement = placement,
+            measureTextWidth = { text, size -> text.length * size * 0.55f }
+        )
+        assertTrue(lines.size >= 2)
+        for (i in 1 until lines.size) {
+            val delta = lines[i].baselineYPt - lines[i - 1].baselineYPt
+            assertTrue("Expected non-overlapping baselines, got delta=$delta font=${lines[i].fontSizePt}", delta >= lines[i].fontSizePt * 0.95f)
+        }
+    }
 }

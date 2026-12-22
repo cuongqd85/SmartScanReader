@@ -11,9 +11,11 @@ import com.smartscan.reader.data.remote.OpenAiCompatibleAdapter
 import com.smartscan.reader.domain.translate.SentenceExplanation
 import com.smartscan.reader.domain.translate.WordLookupResult
 import com.smartscan.reader.domain.tts.SynthesizedAudio
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.SerializationException
 import java.io.IOException
 
 /**
@@ -98,10 +100,17 @@ class AiServiceGateway(
         pageText: String,
         jpegBytes: ByteArray?
     ): Result<AiGatewayResult<AiDocumentNamingPayload>> {
-        val task = if (pageText.trim().length < 40 && jpegBytes != null && jpegBytes.isNotEmpty()) {
-            AiTaskType.VISION_OCR
-        } else {
-            AiTaskType.TEXT_TRANSLATE_NAME
+        val settings = settingsProvider()
+        val wantsVision = pageText.trim().length < 40 && jpegBytes != null && jpegBytes.isNotEmpty()
+        val task = when {
+            wantsVision && resolveCandidates(settings, AiTaskType.VISION_OCR).isNotEmpty() ->
+                AiTaskType.VISION_OCR
+            pageText.isNotBlank() ->
+                AiTaskType.TEXT_TRANSLATE_NAME
+            wantsVision ->
+                AiTaskType.VISION_OCR
+            else ->
+                AiTaskType.TEXT_TRANSLATE_NAME
         }
         return executeWithFallback(task) { client, provider ->
             val imageForProvider = if (provider.config.type.supportsVision) jpegBytes else null
@@ -129,7 +138,17 @@ class AiServiceGateway(
         customEndpoint: String = ""
     ): Result<AiGatewayResult<SynthesizedAudio>> {
         val settings = settingsProvider()
-        val candidates = resolveCandidates(settings, AiTaskType.AUDIO_TTS, allowCustomEndpointWithoutKey = customEndpoint.isNotBlank())
+        val cleanEndpoint = customEndpoint.trim()
+        val resolvedCandidates = resolveCandidates(
+            settings = settings,
+            task = AiTaskType.AUDIO_TTS,
+            allowCustomEndpointWithoutKey = cleanEndpoint.isNotBlank()
+        )
+        val candidates = if (resolvedCandidates.isEmpty() && cleanEndpoint.isNotBlank()) {
+            listOf(buildKeylessCustomTtsProvider(cleanEndpoint, modelOverride))
+        } else {
+            resolvedCandidates
+        }
         if (candidates.isEmpty()) {
             return Result.failure(
                 IllegalStateException("Chưa cấu hình AI Provider hỗ trợ giọng đọc TTS.")
@@ -146,14 +165,20 @@ class AiServiceGateway(
             } else {
                 rawCandidate
             }
+            // Chỉ áp dụng customEndpoint cho provider chính — không gửi API key của provider dự phòng sang endpoint tùy chỉnh.
+            val endpointForCandidate = if (index == 0) cleanEndpoint else ""
             val client = clientFactory(effectiveCandidate.config.type)
-            val result = runCatching {
+            val result = try {
                 client.synthesizeSpeech(
                     provider = effectiveCandidate,
                     text = text,
                     voiceName = voiceName,
-                    customEndpoint = customEndpoint
-                ).getOrThrow()
+                    customEndpoint = endpointForCandidate
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                Result.failure(err)
             }
             if (result.isSuccess) {
                 val usedFallback = index > 0
@@ -178,6 +203,7 @@ class AiServiceGateway(
                 )
             }
             val err = result.exceptionOrNull()!!
+            if (err is CancellationException) throw err
             if (firstFailure == null) {
                 firstFailure = err
                 firstFailureSummary = summarizeFailure(effectiveCandidate, err)
@@ -189,6 +215,24 @@ class AiServiceGateway(
         }
         return Result.failure(
             firstFailure ?: IllegalStateException("Không thể tổng hợp giọng đọc AI: ${errors.joinToString(" | ")}")
+        )
+    }
+
+    private fun buildKeylessCustomTtsProvider(endpoint: String, modelOverride: String): ResolvedAiProvider {
+        val looksLikeGemini = endpoint.contains("generativelanguage", ignoreCase = true) ||
+            endpoint.contains(":generateContent", ignoreCase = true)
+        val type = if (looksLikeGemini) AiProviderType.GEMINI else AiProviderType.CUSTOM_OPENAI
+        val baseUrl = endpoint.substringBefore("/models/").substringBefore("/audio/").trimEnd('/')
+        return ResolvedAiProvider(
+            config = AiProviderConfig(
+                id = "custom_tts_endpoint",
+                type = type,
+                displayName = "Custom TTS",
+                baseUrl = baseUrl.ifBlank { type.defaultBaseUrl },
+                audioModel = modelOverride.trim().ifEmpty { type.suggestedAudioModel },
+                enabled = true
+            ),
+            apiKey = ""
         )
     }
 
@@ -217,7 +261,13 @@ class AiServiceGateway(
 
         for ((index, candidate) in candidates.withIndex()) {
             val client = clientFactory(candidate.config.type)
-            val attempt = runCatching { block(client, candidate).getOrThrow() }
+            val attempt = try {
+                block(client, candidate)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                Result.failure(err)
+            }
             if (attempt.isSuccess) {
                 val usedFallback = index > 0
                 val fallbackReason = if (usedFallback && firstFailureSummary != null) {
@@ -241,6 +291,7 @@ class AiServiceGateway(
                 )
             }
             val err = attempt.exceptionOrNull()!!
+            if (err is CancellationException) throw err
             if (firstFailure == null) {
                 firstFailure = err
                 firstFailureSummary = summarizeFailure(candidate, err)
@@ -322,6 +373,7 @@ class AiServiceGateway(
             return when (err) {
                 is AiRequestException -> err.isRetryableFallbackError
                 is IOException -> true
+                is SerializationException -> true
                 is UnsupportedOperationException -> true
                 is IllegalStateException -> true
                 else -> false
@@ -331,11 +383,11 @@ class AiServiceGateway(
         fun createDefault(
             geminiClient: GeminiClient,
             settingsProvider: suspend () -> AppSettings,
-            secretCipher: SecretCipher
+            secretCipher: SecretCipher,
+            openAiAdapter: OpenAiCompatibleAdapter = OpenAiCompatibleAdapter(),
+            anthropicAdapter: AnthropicAdapter = AnthropicAdapter()
         ): AiServiceGateway {
             val geminiAdapter = GeminiNativeAdapter(geminiClient)
-            val openAiAdapter = OpenAiCompatibleAdapter()
-            val anthropicAdapter = AnthropicAdapter()
             return AiServiceGateway(
                 settingsProvider = settingsProvider,
                 secretCipher = secretCipher,

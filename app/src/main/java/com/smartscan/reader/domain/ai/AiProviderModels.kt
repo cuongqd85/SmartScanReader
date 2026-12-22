@@ -235,7 +235,7 @@ class AiRequestException(
     val code: Int,
     val providerType: AiProviderType,
     override val message: String,
-    val isRetryableFallbackError: Boolean = code in setOf(401, 403, 404, 408, 429) || code in 500..599
+    val isRetryableFallbackError: Boolean = code in setOf(401, 402, 403, 404, 408, 429) || code in 500..599
 ) : Exception(message)
 
 data class AiGatewayResult<T>(

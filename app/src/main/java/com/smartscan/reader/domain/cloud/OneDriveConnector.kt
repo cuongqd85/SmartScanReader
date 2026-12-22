@@ -1,5 +1,7 @@
 package com.smartscan.reader.domain.cloud
 
+import com.smartscan.reader.data.remote.SharedHttpClient.awaitResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -48,7 +50,7 @@ class OneDriveConnector(
         codeVerifier: String,
         redirectUri: String
     ): Result<CloudTokenBundle> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val form = FormBody.Builder()
                 .add("client_id", clientId.trim())
                 .add("code", code.trim())
@@ -74,7 +76,7 @@ class OneDriveConnector(
         clientId: String,
         refreshToken: String
     ): Result<CloudTokenBundle> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             require(refreshToken.isNotBlank()) { "Thiếu refresh token của OneDrive." }
             val form = FormBody.Builder()
                 .add("client_id", clientId.trim())
@@ -96,7 +98,7 @@ class OneDriveConnector(
     }
 
     override suspend fun fetchAccountLabel(accessToken: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val req = Request.Builder()
                 .url("$graphBaseUrl/me?\$select=displayName,userPrincipalName,mail")
                 .header("Authorization", "Bearer $accessToken")
@@ -115,7 +117,7 @@ class OneDriveConnector(
         accessToken: String,
         parentId: String?
     ): Result<List<CloudFolder>> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val baseChildrenUrl = if (parentId.isNullOrBlank()) {
                 "$graphBaseUrl/me/drive/root/children?\$filter=folder%20ne%20null&\$select=id,name,folder,parentReference"
             } else {
@@ -156,10 +158,10 @@ class OneDriveConnector(
         accessToken: String,
         folderName: String
     ): Result<CloudFolder> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val cleanName = folderName.trim().ifBlank { provider.defaultFolderName }
             val existing = lookupRootFolderByPath(accessToken, cleanName)
-            if (existing != null) return@runCatching existing
+            if (existing != null) return@suspendRunCatching existing
 
             val payload = buildJsonObject {
                 put("name", cleanName)
@@ -173,11 +175,11 @@ class OneDriveConnector(
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            httpClient.newCall(req).execute().use { resp ->
+            httpClient.awaitResponse(req).use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (resp.code == 409) {
                     val refreshed = lookupRootFolderByPath(accessToken, cleanName)
-                    return@runCatching refreshed
+                    return@suspendRunCatching refreshed
                         ?: throw CloudApiException(409, "Thư mục \"$cleanName\" đã tồn tại nhưng không truy cập được.")
                 }
                 if (!resp.isSuccessful) {
@@ -196,13 +198,13 @@ class OneDriveConnector(
         }
     }
 
-    private fun lookupRootFolderByPath(accessToken: String, folderName: String): CloudFolder? {
+    private suspend fun lookupRootFolderByPath(accessToken: String, folderName: String): CloudFolder? {
         val req = Request.Builder()
             .url("$graphBaseUrl/me/drive/root:/${encodePathSegment(folderName)}?\$select=id,name,folder")
             .header("Authorization", "Bearer $accessToken")
             .get()
             .build()
-        httpClient.newCall(req).execute().use { resp ->
+        httpClient.awaitResponse(req).use { resp ->
             if (resp.code == 404) return null
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
@@ -231,7 +233,7 @@ class OneDriveConnector(
         remoteFileName: String,
         targetFolder: CloudFolder?
     ): Result<CloudUploadResult> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             require(pdfFile.exists() && pdfFile.length() > 0L) {
                 "Tệp PDF nguồn không tồn tại hoặc đang rỗng."
             }
@@ -279,7 +281,7 @@ class OneDriveConnector(
         }
     }
 
-    private fun uploadViaSession(
+    private suspend fun uploadViaSession(
         accessToken: String,
         itemPathSegment: String,
         pdfFile: File
@@ -325,8 +327,8 @@ class OneDriveConnector(
         return runCatching { json.parseToJsonElement(lastBody).jsonObject }.getOrDefault(buildJsonObject {})
     }
 
-    private fun executeForBody(request: Request, errorPrefix: String): String {
-        httpClient.newCall(request).execute().use { response ->
+    private suspend fun executeForBody(request: Request, errorPrefix: String): String {
+        httpClient.awaitResponse(request).use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val hint = if (response.code == 401) {
@@ -341,6 +343,14 @@ class OneDriveConnector(
             }
             return raw
         }
+    }
+
+    private inline fun <T> suspendRunCatching(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
     }
 
     private fun encodePathSegment(raw: String): String {

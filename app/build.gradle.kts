@@ -54,8 +54,8 @@ android {
         applicationId = "com.smartscan.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 17
-        versionName = "2.2.0"
+        versionCode = 18
+        versionName = "2.3.0"
 
         buildConfigField("String", "BUILD_TIME_LABEL", "\"$buildTimeLabel\"")
         buildConfigField("String", "GDRIVE_OAUTH_CLIENT_ID", "\"${gdriveOAuthClientId.replace("\"", "\\\"")}\"")

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import com.smartscan.reader.data.remote.SharedHttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -26,7 +27,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -259,11 +259,7 @@ class AppUpdateDownloader(
     companion object {
         private val UNSAFE_FILE_CHARS = Regex("""[^A-Za-z0-9._\-]""")
 
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
+        fun defaultHttpClient(): OkHttpClient = SharedHttpClient.forUpdateDownload()
 
         internal fun sanitizeApkFileName(rawName: String, versionTag: String): String {
             val base = rawName.ifBlank { "SmartScanReader-$versionTag.apk" }

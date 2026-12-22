@@ -44,16 +44,20 @@ import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.PostAdd
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.TouchApp
@@ -151,6 +155,7 @@ fun DocumentDetailScreen(
     autoTitledOnOpen: Boolean = false,
     initialPageIndex: Int = 0,
     openReaderOnOpen: Boolean = false,
+    onOpenDocument: (String) -> Unit = {},
     onBack: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -164,6 +169,12 @@ fun DocumentDetailScreen(
     var menuExpanded by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
     var showReorderSheet by remember { mutableStateOf(false) }
+    var showSplitDialog by remember { mutableStateOf(false) }
+    var showInsertSheet by remember { mutableStateOf(false) }
+    var showSignatureSheet by remember { mutableStateOf(false) }
+    var savedSignatures by remember { mutableStateOf<List<File>>(emptyList()) }
+    var activeStampFile by remember { mutableStateOf<File?>(null) }
+    var activeStampIsTemp by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showFolderDialog by remember { mutableStateOf(false) }
     var showDeleteDocDialog by remember { mutableStateOf(false) }
@@ -207,6 +218,9 @@ fun DocumentDetailScreen(
                 is DocumentDetailEvent.ShowMessage -> {
                     scope.launch { snackbarHostState.showSnackbar(event.message) }
                 }
+                is DocumentDetailEvent.OpenDocument -> {
+                    onOpenDocument(event.documentId)
+                }
                 is DocumentDetailEvent.ShareExportedFile -> {
                     ShareHelper.shareFile(
                         context = context,
@@ -232,23 +246,51 @@ fun DocumentDetailScreen(
     val addPagesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
+        val insertIdx = viewModel.pendingInsertIndex
+        viewModel.pendingInsertIndex = null
         if (result.resultCode == Activity.RESULT_OK) {
             val scanData = scannerHelper.parseScanResult(result.data)
             if (scanData != null) {
-                viewModel.appendScannedPages(context.contentResolver, scanData)
+                if (insertIdx != null) {
+                    viewModel.insertScannedPagesAt(context.contentResolver, scanData, insertIdx)
+                } else {
+                    viewModel.appendScannedPages(context.contentResolver, scanData)
+                }
             }
         }
     }
 
-    val startAddPages: () -> Unit = {
+    val insertGalleryImagesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        val insertIdx = viewModel.pendingInsertIndex
+        viewModel.pendingInsertIndex = null
+        if (!uris.isNullOrEmpty() && insertIdx != null) {
+            viewModel.insertImageUrisAt(context.contentResolver, uris, insertIdx)
+        }
+    }
+
+    val insertOtherPdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val insertIdx = viewModel.pendingInsertIndex
+        viewModel.pendingInsertIndex = null
+        if (uri != null && insertIdx != null) {
+            viewModel.insertPdfAt(uri, insertIdx)
+        }
+    }
+
+    val startScanForInsertOrAppend: (Int?) -> Unit = { insertIdx ->
         val activity = context.findActivity()
         if (activity != null) {
+            viewModel.pendingInsertIndex = insertIdx
             scope.launch {
                 scannerHelper.getStartScanIntentSender(activity)
                     .onSuccess { sender ->
                         addPagesLauncher.launch(IntentSenderRequest.Builder(sender).build())
                     }
                     .onFailure { err ->
+                        viewModel.pendingInsertIndex = null
                         viewModel.notifyMessage(
                             "Không mở được máy quét: ${err.message ?: "Kiểm tra Google Play Services"}"
                         )
@@ -256,6 +298,8 @@ fun DocumentDetailScreen(
             }
         }
     }
+
+    val startAddPages: () -> Unit = { startScanForInsertOrAppend(null) }
 
     val replacePageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
@@ -475,6 +519,35 @@ fun DocumentDetailScreen(
                                 onClick = {
                                     menuExpanded = false
                                     showReorderSheet = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Chèn trang vào vị trí...") },
+                                leadingIcon = { Icon(Icons.Rounded.PostAdd, contentDescription = null) },
+                                enabled = pages.isNotEmpty(),
+                                onClick = {
+                                    menuExpanded = false
+                                    showInsertSheet = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Tách trang PDF...") },
+                                leadingIcon = { Icon(Icons.Rounded.CallSplit, contentDescription = null) },
+                                enabled = pages.isNotEmpty(),
+                                onClick = {
+                                    menuExpanded = false
+                                    showSplitDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Chữ ký tay / Dấu ngày...") },
+                                leadingIcon = { Icon(Icons.Rounded.Draw, contentDescription = null) },
+                                enabled = currentPage != null,
+                                onClick = {
+                                    menuExpanded = false
+                                    viewerMode = ViewerMode.PDF
+                                    savedSignatures = viewModel.listSavedSignatures()
+                                    showSignatureSheet = true
                                 }
                             )
                             DropdownMenuItem(
@@ -1010,6 +1083,34 @@ fun DocumentDetailScreen(
                                     )
                                 }
                             }
+                            activeStampFile?.let { stamp ->
+                                currentPage?.let { targetPage ->
+                                    SignatureStampOverlay(
+                                        stampFile = stamp,
+                                        pageWidth = targetPage.imageWidth.coerceAtLeast(100),
+                                        pageHeight = targetPage.imageHeight.coerceAtLeast(140),
+                                        onApply = { placement ->
+                                            val isTemp = activeStampIsTemp
+                                            activeStampFile = null
+                                            activeStampIsTemp = false
+                                            viewModel.applyStampToPage(
+                                                page = targetPage,
+                                                stampFile = stamp,
+                                                placement = placement,
+                                                deleteStampAfter = isTemp
+                                            )
+                                        },
+                                        onCancel = {
+                                            if (activeStampIsTemp) {
+                                                runCatching { stamp.delete() }
+                                            }
+                                            activeStampFile = null
+                                            activeStampIsTemp = false
+                                        },
+                                        modifier = Modifier.padding(8.dp)
+                                    )
+                                }
+                            }
                         }
 
                         if (state.overlayEnabled && currentHasValidBbox && !isReadAlongOverlay && state.overlayParagraphId == null) {
@@ -1233,6 +1334,70 @@ fun DocumentDetailScreen(
                                         }
                                         item {
                                             TextButton(
+                                                onClick = { showInsertSheet = true },
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.PostAdd,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Chèn", maxLines = 1)
+                                            }
+                                        }
+                                        item {
+                                            TextButton(
+                                                onClick = { showSplitDialog = true },
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.CallSplit,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Tách", maxLines = 1)
+                                            }
+                                        }
+                                        item {
+                                            TextButton(
+                                                onClick = {
+                                                    savedSignatures = viewModel.listSavedSignatures()
+                                                    showSignatureSheet = true
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Draw,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Ký/Dấu", maxLines = 1)
+                                            }
+                                        }
+                                        if (page.imagePath.contains("_stamped_") &&
+                                            page.originalImagePath.isNotBlank() &&
+                                            page.originalImagePath != page.imagePath
+                                        ) {
+                                            item {
+                                                TextButton(
+                                                    onClick = { viewModel.restoreOriginalPage(page) },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Restore,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Bỏ dấu", maxLines = 1)
+                                                }
+                                            }
+                                        }
+                                        item {
+                                            TextButton(
                                                 onClick = {
                                                     if (pages.size <= 1) {
                                                         viewModel.notifyMessage(
@@ -1252,6 +1417,70 @@ fun DocumentDetailScreen(
                                                 )
                                                 Spacer(modifier = Modifier.width(4.dp))
                                                 Text("Sắp xếp", maxLines = 1)
+                                            }
+                                        }
+                                        item {
+                                            TextButton(
+                                                onClick = { showInsertSheet = true },
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.PostAdd,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Chèn", maxLines = 1)
+                                            }
+                                        }
+                                        item {
+                                            TextButton(
+                                                onClick = { showSplitDialog = true },
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.CallSplit,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Tách", maxLines = 1)
+                                            }
+                                        }
+                                        item {
+                                            TextButton(
+                                                onClick = {
+                                                    savedSignatures = viewModel.listSavedSignatures()
+                                                    showSignatureSheet = true
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Draw,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Ký/Dấu", maxLines = 1)
+                                            }
+                                        }
+                                        if (page.imagePath.contains("_stamped_") &&
+                                            page.originalImagePath.isNotBlank() &&
+                                            page.originalImagePath != page.imagePath
+                                        ) {
+                                            item {
+                                                TextButton(
+                                                    onClick = { viewModel.restoreOriginalPage(page) },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Restore,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Bỏ dấu", maxLines = 1)
+                                                }
                                             }
                                         }
                                         item {
@@ -1393,6 +1622,87 @@ fun DocumentDetailScreen(
                 viewModel.reorderPages(orderedIds)
             },
             onDismiss = { showReorderSheet = false }
+        )
+    }
+
+    if (showSplitDialog && state.document != null && pages.isNotEmpty()) {
+        SplitDocumentDialog(
+            sourceTitle = state.document!!.title,
+            pages = pages,
+            currentPageIndex = safeCurrentIndex,
+            onConfirm = { indices, newTitle, removeFromSource ->
+                showSplitDialog = false
+                viewModel.splitDocument(indices, newTitle, removeFromSource)
+            },
+            onDismiss = { showSplitDialog = false }
+        )
+    }
+
+    if (showInsertSheet && pages.isNotEmpty()) {
+        InsertPagesSheet(
+            currentPageIndex = safeCurrentIndex,
+            totalPages = pages.size,
+            onSelectSource = { insertIdx, source ->
+                showInsertSheet = false
+                when (source) {
+                    InsertPageSource.GALLERY_IMAGES -> {
+                        viewModel.pendingInsertIndex = insertIdx
+                        insertGalleryImagesLauncher.launch(arrayOf("image/*"))
+                    }
+                    InsertPageSource.CAMERA_SCAN -> {
+                        startScanForInsertOrAppend(insertIdx)
+                    }
+                    InsertPageSource.OTHER_PDF -> {
+                        viewModel.pendingInsertIndex = insertIdx
+                        insertOtherPdfLauncher.launch(arrayOf("application/pdf"))
+                    }
+                }
+            },
+            onDismiss = { showInsertSheet = false }
+        )
+    }
+
+    if (showSignatureSheet && currentPage != null) {
+        SignatureStampSheet(
+            savedSignatures = savedSignatures,
+            onSaveNewSignature = { pngBytes ->
+                showSignatureSheet = false
+                scope.launch {
+                    viewModel.saveSignaturePng(pngBytes)
+                        .onSuccess { savedFile ->
+                            savedSignatures = viewModel.listSavedSignatures()
+                            activeStampFile = savedFile
+                            activeStampIsTemp = false
+                        }
+                        .onFailure { err ->
+                            viewModel.notifyMessage(err.message ?: "Không thể lưu chữ ký.")
+                        }
+                }
+            },
+            onSelectSignatureFile = { file ->
+                showSignatureSheet = false
+                activeStampFile = file
+                activeStampIsTemp = false
+            },
+            onDeleteSignatureFile = { file ->
+                if (viewModel.deleteSignatureFile(file)) {
+                    savedSignatures = viewModel.listSavedSignatures()
+                }
+            },
+            onCreateDateStamp = { pngBytes ->
+                showSignatureSheet = false
+                scope.launch {
+                    viewModel.writeTempDateStampPng(pngBytes)
+                        .onSuccess { tempFile ->
+                            activeStampFile = tempFile
+                            activeStampIsTemp = true
+                        }
+                        .onFailure { err ->
+                            viewModel.notifyMessage(err.message ?: "Không thể tạo con dấu ngày.")
+                        }
+                }
+            },
+            onDismiss = { showSignatureSheet = false }
         )
     }
 

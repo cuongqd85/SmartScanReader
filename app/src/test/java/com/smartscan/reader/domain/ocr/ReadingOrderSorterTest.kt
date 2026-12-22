@@ -79,4 +79,31 @@ class ReadingOrderSorterTest {
         val sorted = ReadingOrderSorter.sort(blocks).map { it.text }
         assertEquals(listOf("First", "Second"), sorted)
     }
+
+    @Test
+    fun missingSingleBboxDoesNotAbortSortingOfValidBlocks() {
+        val blocks = listOf(
+            OcrBlock("BOTTOM", NormalizedRect(0.10f, 0.70f, 0.90f, 0.85f)),
+            OcrBlock("TOP", NormalizedRect(0.10f, 0.10f, 0.90f, 0.25f)),
+            OcrBlock("NO_BOX", NormalizedRect.EMPTY)
+        )
+        val sorted = ReadingOrderSorter.sort(blocks).map { it.text }
+        assertEquals(listOf("TOP", "BOTTOM", "NO_BOX"), sorted)
+    }
+
+    @Test
+    fun twoSidedShortAdminHeaderDoesNotTriggerFullTwoColumnMode() {
+        val blocks = listOf(
+            OcrBlock("RIGHT_MOTTO", NormalizedRect(0.55f, 0.05f, 0.92f, 0.11f)),
+            OcrBlock("LEFT_AGENCY", NormalizedRect(0.08f, 0.05f, 0.45f, 0.11f)),
+            OcrBlock("TITLE", NormalizedRect(0.10f, 0.20f, 0.90f, 0.28f)),
+            OcrBlock("BODY_RIGHT_NOTE", NormalizedRect(0.56f, 0.35f, 0.90f, 0.40f)),
+            OcrBlock("BODY_LEFT_NOTE", NormalizedRect(0.10f, 0.45f, 0.46f, 0.50f))
+        )
+        val sorted = ReadingOrderSorter.sort(blocks).map { it.text }
+        assertEquals(
+            listOf("LEFT_AGENCY", "RIGHT_MOTTO", "TITLE", "BODY_RIGHT_NOTE", "BODY_LEFT_NOTE"),
+            sorted
+        )
+    }
 }

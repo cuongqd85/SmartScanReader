@@ -297,7 +297,6 @@ fun AppNavGraph(
                             documentRepository = container.documentRepository,
                             translationRepository = container.translationRepository,
                             offlineTranslator = container.offlineTranslator,
-                            geminiApi = container.geminiClient,
                             aiGateway = container.aiServiceGateway,
                             ttsManager = container.ttsManager,
                             aiVoiceManager = container.aiVoiceTtsManager,
@@ -354,7 +353,9 @@ fun AppNavGraph(
                             safStorageConnector = container.safStorageConnector,
                             cloudUploadManager = container.cloudUploadManager,
                             postScanSaveCoordinator = container.postScanSaveCoordinator,
-                            aiServiceGateway = container.aiServiceGateway
+                            aiServiceGateway = container.aiServiceGateway,
+                            pdfImportHelper = container.pdfImportHelper,
+                            signatureStore = container.signatureStore
                         )
                     )
                     DocumentDetailScreen(
@@ -363,6 +364,9 @@ fun AppNavGraph(
                         autoTitledOnOpen = autoTitled,
                         initialPageIndex = initialPageIndex,
                         openReaderOnOpen = openReader,
+                        onOpenDocument = { newDocId ->
+                            navController.navigate(Routes.documentDetail(documentId = newDocId))
+                        },
                         onBack = { navController.popBackStack() }
                     )
                 }

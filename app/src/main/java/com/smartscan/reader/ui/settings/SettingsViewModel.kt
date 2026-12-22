@@ -12,8 +12,6 @@ import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.ReaderTheme
 import com.smartscan.reader.data.local.SettingsDataStore
 import com.smartscan.reader.data.local.ThemeMode
-import com.smartscan.reader.data.remote.GeminiModelInfo
-import com.smartscan.reader.data.remote.GeminiOcrApi
 import com.smartscan.reader.data.repository.DocumentRepository
 import com.smartscan.reader.data.repository.StorageStats
 import com.smartscan.reader.data.repository.TranslationRepository
@@ -92,10 +90,6 @@ data class SettingsUiState(
     val translationCacheCount: Int = 0,
     val offlineModelState: OfflineModelState = OfflineModelState.UNKNOWN,
     val offlineModelError: String? = null,
-    val keyCheckStatus: KeyCheckStatus = KeyCheckStatus.Idle,
-    val availableModels: List<GeminiModelInfo> = emptyList(),
-    val isLoadingModels: Boolean = false,
-    val modelsLoadError: String? = null,
     val providerModels: List<AiModelInfo> = emptyList(),
     val isLoadingProviderModels: Boolean = false,
     val providerModelsError: String? = null,
@@ -123,7 +117,6 @@ class SettingsViewModel(
     private val documentRepository: DocumentRepository,
     private val translationRepository: TranslationRepository,
     private val offlineTranslator: OfflineTranslator,
-    private val geminiApi: GeminiOcrApi,
     private val aiGateway: AiServiceGateway? = null,
     private val ttsManager: EnglishTtsManager? = null,
     private val aiVoiceManager: AiVoiceTtsManager? = null,
@@ -398,117 +391,6 @@ class SettingsViewModel(
                     statusMessage = "Đã dọn sạch bộ nhớ đệm bản dịch"
                 )
             }
-        }
-    }
-
-    fun saveGeminiConfig(apiKey: String, model: String) {
-        viewModelScope.launch {
-            val cleanModel = SettingsDataStore.sanitizeModelName(model)
-            settingsDataStore.setGeminiApiKey(apiKey)
-            settingsDataStore.setGeminiModel(cleanModel)
-            _uiState.update {
-                it.copy(
-                    keyCheckStatus = KeyCheckStatus.Idle,
-                    statusMessage = if (apiKey.isBlank()) {
-                        "Đã xóa Gemini API Key khỏi thiết bị"
-                    } else {
-                        "Đã lưu cấu hình Gemini ($cleanModel)"
-                    }
-                )
-            }
-        }
-    }
-
-    fun clearGeminiApiKey() {
-        viewModelScope.launch {
-            settingsDataStore.setGeminiApiKey("")
-            _uiState.update {
-                it.copy(
-                    keyCheckStatus = KeyCheckStatus.Idle,
-                    availableModels = emptyList(),
-                    modelsLoadError = null,
-                    statusMessage = "Đã xóa Gemini API Key"
-                )
-            }
-        }
-    }
-
-    fun loadAvailableModels(apiKey: String) {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty()) {
-            _uiState.update {
-                it.copy(modelsLoadError = "Vui lòng nhập Gemini API Key trước khi tải danh sách model.")
-            }
-            return
-        }
-        if (_uiState.value.isLoadingModels) return
-
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingModels = true, modelsLoadError = null) }
-            geminiApi.listAvailableModels(cleanKey)
-                .onSuccess { models ->
-                    _uiState.update {
-                        it.copy(
-                            isLoadingModels = false,
-                            availableModels = models,
-                            modelsLoadError = null,
-                            statusMessage = "Đã tải ${models.size} model Gemini còn hoạt động"
-                        )
-                    }
-                }
-                .onFailure { err ->
-                    _uiState.update {
-                        it.copy(
-                            isLoadingModels = false,
-                            modelsLoadError = err.message ?: "Không thể tải danh sách model."
-                        )
-                    }
-                }
-        }
-    }
-
-    fun testGeminiConnection(apiKey: String, model: String) {
-        val cleanKey = apiKey.trim()
-        val cleanModel = SettingsDataStore.sanitizeModelName(model)
-        if (cleanKey.isEmpty()) {
-            _uiState.update {
-                it.copy(
-                    keyCheckStatus = KeyCheckStatus.Error("Vui lòng nhập Gemini API Key trước khi kiểm tra.")
-                )
-            }
-            return
-        }
-
-        viewModelScope.launch {
-            _uiState.update { it.copy(keyCheckStatus = KeyCheckStatus.Checking, modelsLoadError = null) }
-            geminiApi.verifyApiKey(cleanKey, cleanModel)
-                .onSuccess { result ->
-                    settingsDataStore.setGeminiApiKey(cleanKey)
-                    settingsDataStore.setGeminiModel(result.resolvedModel)
-                    val message = if (result.autoSwitched) {
-                        "Key hợp lệ (${result.availableModels.size} model). Model \"${result.requestedModel}\" không khả dụng nên đã tự chuyển sang \"${result.resolvedModel}\"."
-                    } else {
-                        "Kết nối thành công (${result.availableModels.size} model). Đang dùng: ${result.resolvedModelDisplayName} (${result.resolvedModel})"
-                    }
-                    _uiState.update {
-                        it.copy(
-                            availableModels = result.availableModels,
-                            keyCheckStatus = KeyCheckStatus.Success(
-                                message = message,
-                                resolvedModel = result.resolvedModel
-                            )
-                        )
-                    }
-                }
-                .onFailure { err ->
-                    _uiState.update {
-                        it.copy(
-                            keyCheckStatus = KeyCheckStatus.Error(
-                                err.message ?: "Không thể kết nối tới Gemini API."
-                            )
-                        )
-                    }
-                }
         }
     }
 
@@ -1564,7 +1446,6 @@ class SettingsViewModel(
             documentRepository: DocumentRepository,
             translationRepository: TranslationRepository,
             offlineTranslator: OfflineTranslator,
-            geminiApi: GeminiOcrApi,
             aiGateway: AiServiceGateway? = null,
             ttsManager: EnglishTtsManager? = null,
             aiVoiceManager: AiVoiceTtsManager? = null,
@@ -1584,7 +1465,6 @@ class SettingsViewModel(
                     documentRepository = documentRepository,
                     translationRepository = translationRepository,
                     offlineTranslator = offlineTranslator,
-                    geminiApi = geminiApi,
                     aiGateway = aiGateway,
                     ttsManager = ttsManager,
                     aiVoiceManager = aiVoiceManager,

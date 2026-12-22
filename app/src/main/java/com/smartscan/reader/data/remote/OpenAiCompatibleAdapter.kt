@@ -1,5 +1,6 @@
 package com.smartscan.reader.data.remote
 
+import com.smartscan.reader.data.remote.SharedHttpClient.awaitResponse
 import com.smartscan.reader.domain.ai.AiCapability
 import com.smartscan.reader.domain.ai.AiDocumentNamingPayload
 import com.smartscan.reader.domain.ai.AiJsonUtils
@@ -13,6 +14,7 @@ import com.smartscan.reader.domain.translate.SentenceExplanation
 import com.smartscan.reader.domain.translate.WordLookupResult
 import com.smartscan.reader.domain.tts.SynthesizedAudio
 import com.smartscan.reader.domain.tts.WavEncoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -27,9 +29,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -53,7 +52,7 @@ private data class OpenAiSpeechRequest(
  * `GET /models`, và OpenAI-compatible TTS `/audio/speech`.
  */
 class OpenAiCompatibleAdapter(
-    private val httpClient: OkHttpClient = GeminiClient.defaultHttpClient(),
+    private val httpClient: OkHttpClient = SharedHttpClient.forAi(),
     private val json: Json = AiJsonUtils.defaultJson()
 ) : AiProviderClient {
 
@@ -65,9 +64,9 @@ class OpenAiCompatibleAdapter(
                 )
             }
             val url = "${provider.effectiveBaseUrl}/models"
-            runCatching {
+            try {
                 val request = buildRequest(provider, url).get().build()
-                httpClient.newCall(request).execute().use { response ->
+                httpClient.awaitResponse(request).use { response ->
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
                         throw AiRequestException(
@@ -81,17 +80,21 @@ class OpenAiCompatibleAdapter(
                             )
                         )
                     }
-                    parseModelsResponse(body, provider.config.type, json)
+                    Result.success(parseModelsResponse(body, provider.config.type, json))
                 }
-            }.recoverCatching { err ->
-                throw when (err) {
-                    is AiRequestException -> err
-                    is IOException -> IOException(
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: AiRequestException) {
+                Result.failure(err)
+            } catch (err: IOException) {
+                Result.failure(
+                    IOException(
                         "Không thể kết nối tới ${provider.config.displayName} để tải danh sách model.",
                         err
                     )
-                    else -> err
-                }
+                )
+            } catch (err: Throwable) {
+                Result.failure(err)
             }
         }
 
@@ -252,9 +255,9 @@ class OpenAiCompatibleAdapter(
         )
         val reqBody = json.encodeToString(payload).toRequestBody(JSON_MEDIA_TYPE)
 
-        runCatching {
+        try {
             val request = buildRequest(provider, url).post(reqBody).build()
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.awaitResponse(request).use { response ->
                 val rawBytes = response.body?.bytes() ?: ByteArray(0)
                 if (!response.isSuccessful) {
                     val errText = rawBytes.toString(Charsets.UTF_8)
@@ -273,26 +276,31 @@ class OpenAiCompatibleAdapter(
                     throw IllegalStateException("Dữ liệu âm thanh trả về trống.")
                 }
                 val contentType = response.header("Content-Type").orEmpty().lowercase()
-                if (contentType.contains("mpeg") || contentType.contains("mp3") || isMp3Bytes(rawBytes)) {
+                val audio = if (contentType.contains("mpeg") || contentType.contains("mp3") || isMp3Bytes(rawBytes)) {
                     SynthesizedAudio(wavBytes = rawBytes, mimeType = "audio/mpeg")
                 } else {
                     val wav = WavEncoder.ensureWavBytes(rawBytes, contentType.ifEmpty { "audio/wav" })
                     SynthesizedAudio(wavBytes = wav, mimeType = "audio/wav")
                 }
+                Result.success(audio)
             }
-        }.recoverCatching { err ->
-            throw when (err) {
-                is AiRequestException -> err
-                is IOException -> IOException(
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: AiRequestException) {
+            Result.failure(err)
+        } catch (err: IOException) {
+            Result.failure(
+                IOException(
                     "Không thể kết nối mạng tới ${provider.config.displayName} TTS.",
                     err
                 )
-                else -> err
-            }
+            )
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 
-    private fun executeChatCompletion(
+    private suspend fun executeChatCompletion(
         provider: ResolvedAiProvider,
         userContent: JsonElement,
         temperature: Double
@@ -313,16 +321,18 @@ class OpenAiCompatibleAdapter(
         if (firstAttempt.isSuccess) return firstAttempt
 
         val err = firstAttempt.exceptionOrNull()
-        // Một số endpoint/model custom không hỗ trợ response_format: json_object -> tự thử lại không có field này
-        if (err is AiRequestException && err.code == 400 &&
-            (err.message.contains("response_format", true) || err.message.contains("json_object", true))
+        // Một số endpoint/model custom không hỗ trợ response_format: json_object (HTTP 400 hoặc 422) -> tự thử lại bỏ trường này.
+        if (err is AiRequestException && err.code in setOf(400, 422) &&
+            (err.message.contains("response_format", true) ||
+                err.message.contains("json_object", true) ||
+                err.message.contains("structured", true))
         ) {
             return callChatCompletions(provider, model, userContent, temperature, includeJsonMode = false)
         }
         return firstAttempt
     }
 
-    private fun callChatCompletions(
+    private suspend fun callChatCompletions(
         provider: ResolvedAiProvider,
         model: String,
         userContent: JsonElement,
@@ -332,7 +342,9 @@ class OpenAiCompatibleAdapter(
         val url = "${provider.effectiveBaseUrl}/chat/completions"
         val bodyJson = buildJsonObject {
             put("model", model)
-            put("temperature", temperature)
+            if (!isReasoningModel(model)) {
+                put("temperature", temperature)
+            }
             if (includeJsonMode) {
                 put("response_format", buildJsonObject {
                     put("type", "json_object")
@@ -351,9 +363,9 @@ class OpenAiCompatibleAdapter(
         }
         val requestBody = bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE)
 
-        return runCatching {
+        return try {
             val request = buildRequest(provider, url).post(requestBody).build()
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.awaitResponse(request).use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw AiRequestException(
@@ -367,17 +379,21 @@ class OpenAiCompatibleAdapter(
                         )
                     )
                 }
-                extractMessageText(rawBody, provider.config.displayName, json)
+                Result.success(extractMessageText(rawBody, provider.config.displayName, json))
             }
-        }.recoverCatching { err ->
-            throw when (err) {
-                is AiRequestException -> err
-                is IOException -> IOException(
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: AiRequestException) {
+            Result.failure(err)
+        } catch (err: IOException) {
+            Result.failure(
+                IOException(
                     "Không thể kết nối tới ${provider.config.displayName}. Hãy kiểm tra mạng và thử lại.",
                     err
                 )
-                else -> err
-            }
+            )
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 
@@ -422,18 +438,22 @@ class OpenAiCompatibleAdapter(
     private fun parseErrorMessage(rawBody: String): String? {
         if (rawBody.isBlank()) return null
         return runCatching {
-            val root = json.parseToJsonElement(rawBody).jsonObject
+            val root = json.parseToJsonElement(rawBody) as? JsonObject ?: return@runCatching null
             val errObj = root["error"]
             when (errObj) {
-                is JsonObject -> errObj["message"]?.jsonPrimitive?.contentOrNull
+                is JsonObject -> (errObj["message"] as? JsonPrimitive)?.contentOrNull
                 is JsonPrimitive -> errObj.contentOrNull
-                else -> root["message"]?.jsonPrimitive?.contentOrNull
+                else -> (root["message"] as? JsonPrimitive)?.contentOrNull
             }
         }.getOrNull()
     }
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val REASONING_MODEL_REGEX = Regex("""(?:^|/)(?:o[134](?:[-.]|$)|gpt-5(?:[-.]|$))""", RegexOption.IGNORE_CASE)
+
+        internal fun isReasoningModel(model: String): Boolean =
+            REASONING_MODEL_REGEX.containsMatchIn(model.trim())
 
         private fun mapVoiceName(type: AiProviderType, rawVoice: String): String {
             val lower = rawVoice.lowercase()
@@ -466,17 +486,20 @@ class OpenAiCompatibleAdapter(
             providerName: String,
             json: Json = AiJsonUtils.defaultJson()
         ): String {
-            val root = json.parseToJsonElement(responseBody).jsonObject
-            val choices = root["choices"]?.jsonArray
+            val root = json.parseToJsonElement(responseBody) as? JsonObject
+                ?: throw IllegalStateException("$providerName trả về phản hồi JSON không hợp lệ.")
+            val choices = root["choices"] as? JsonArray
                 ?: throw IllegalStateException("$providerName không trả về choices hợp lệ.")
-            val firstChoice = choices.firstOrNull()?.jsonObject
+            val firstChoice = choices.firstOrNull() as? JsonObject
                 ?: throw IllegalStateException("$providerName không trả về kết quả.")
-            val contentElement = firstChoice["message"]?.jsonObject?.get("content")
+            val messageObj = firstChoice["message"] as? JsonObject
+                ?: throw IllegalStateException("$providerName trả về message không hợp lệ.")
+            val contentElement = messageObj["content"]
                 ?: throw IllegalStateException("$providerName trả về nội dung trống.")
             return when (contentElement) {
                 is JsonPrimitive -> contentElement.contentOrNull.orEmpty()
                 is JsonArray -> contentElement.mapNotNull { item ->
-                    (item as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+                    ((item as? JsonObject)?.get("text") as? JsonPrimitive)?.contentOrNull
                 }.joinToString("\n")
                 else -> ""
             }.trim()
@@ -487,19 +510,23 @@ class OpenAiCompatibleAdapter(
             providerType: AiProviderType,
             json: Json = AiJsonUtils.defaultJson()
         ): List<AiModelInfo> {
-            val root = json.parseToJsonElement(responseBody).jsonObject
-            val dataArray = root["data"]?.jsonArray ?: root["models"]?.jsonArray ?: JsonArray(emptyList())
+            val root = json.parseToJsonElement(responseBody) as? JsonObject ?: return emptyList()
+            val dataArray = (root["data"] as? JsonArray)
+                ?: (root["models"] as? JsonArray)
+                ?: JsonArray(emptyList())
             val models = dataArray.mapNotNull { elem ->
                 val obj = elem as? JsonObject ?: return@mapNotNull null
-                val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 if (id.isEmpty()) return@mapNotNull null
-                val displayName = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()
+                val displayName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim()
                     ?.takeIf { it.isNotBlank() } ?: id
-                val description = obj["description"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val contextLength = obj["context_length"]?.jsonPrimitive?.intOrNull
-                val modality = obj["architecture"]?.jsonObject?.get("modality")?.jsonPrimitive?.contentOrNull.orEmpty()
-                val inputModalities = obj["architecture"]?.jsonObject?.get("input_modalities")?.jsonArray
-                    ?.mapNotNull { it.jsonPrimitive.contentOrNull?.lowercase() }.orEmpty()
+                val description = (obj["description"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                val contextLength = (obj["context_length"] as? JsonPrimitive)?.intOrNull
+                val archObj = obj["architecture"] as? JsonObject
+                val modality = (archObj?.get("modality") as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val inputModalities = (archObj?.get("input_modalities") as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.lowercase() }
+                    .orEmpty()
                 val caps = inferCapabilities(id, modality, inputModalities, providerType)
                 if (caps.isEmpty()) return@mapNotNull null
                 AiModelInfo(

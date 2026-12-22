@@ -343,4 +343,68 @@ class GeminiClientTest {
             textOnlyClient.synthesizeSpeech("KEY", "gemini-3-flash-preview", "Hello", "Kore").isFailure
         )
     }
+
+    @Test
+    fun supportsFloatAndNormalizedBox2dChecksFinishReasonMimeBase64AndBrokenJson() = runTest {
+        // Float box_2d (0..1 normalized) và (0..1000 decimal)
+        val floatBoxJson = """
+            {
+              "candidates": [{
+                "finishReason": "STOP",
+                "content": {
+                  "parts": [{
+                    "text": "{\"paragraphs\":[{\"text\":\"Norm\",\"box_2d\":[0.1,0.2,0.4,0.8]},{\"text\":\"Dec\",\"box_2d\":[50.4,100.6,200.2,900.8]}]}"
+                  }]
+                }
+              }]
+            }
+        """.trimIndent()
+        val parsed = GeminiClient.parseOcrResponse(floatBoxJson)
+        assertEquals(2, parsed.size)
+        val r0 = NormalizedRect.fromGeminiBox2d(parsed[0].box2d)
+        assertEquals(0.2f, r0.left, 0.01f)
+        assertEquals(0.1f, r0.top, 0.01f)
+        assertEquals(0.8f, r0.right, 0.01f)
+        assertEquals(0.4f, r0.bottom, 0.01f)
+        val r1 = NormalizedRect.fromGeminiBox2d(parsed[1].box2d)
+        assertEquals(0.101f, r1.left, 0.01f)
+        assertEquals(0.050f, r1.top, 0.01f)
+        assertEquals(0.901f, r1.right, 0.01f)
+        assertEquals(0.200f, r1.bottom, 0.01f)
+
+        // finishReason bị chặn -> ném lỗi thay vì trả rỗng im lặng
+        listOf("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "MAX_TOKENS").forEach { reason ->
+            val blocked = """{"candidates":[{"finishReason":"$reason","content":{"parts":[]}}]}"""
+            val thrown = runCatching { GeminiClient.parseOcrResponse(blocked) }.exceptionOrNull()
+            assertTrue("Expected failure for finishReason=$reason", thrown != null && thrown.message.orEmpty().contains(reason))
+        }
+
+        // Base64 có newline (MIME format) trong phản hồi audio
+        val pcmBytes = ByteArray(64) { (it * 3).toByte() }
+        val mimeBase64 = java.util.Base64.getMimeEncoder(16, "\n".toByteArray()).encodeToString(pcmBytes)
+        val escapedMime = mimeBase64.replace("\n", "\\n")
+        val audioJson = """
+            {
+              "candidates": [{
+                "finishReason": "STOP",
+                "content": {
+                  "parts": [{
+                    "inlineData": {
+                      "mimeType": "audio/L16;codec=pcm;rate=24000",
+                      "data": "$escapedMime"
+                    }
+                  }]
+                }
+              }]
+            }
+        """.trimIndent()
+        val audioClient = GeminiClient(httpClient = mockClient(200, audioJson))
+        val wav = audioClient.synthesizeSpeech("KEY", "gemini-2.5-flash-preview-tts", "Hi", "Kore").getOrThrow()
+        assertEquals(44 + pcmBytes.size, wav.wavBytes.size)
+
+        // Chuỗi JSON vỡ (bắt đầu bằng {) -> ném SerializationException để kích hoạt fallback
+        val brokenTranslate = """{"candidates":[{"content":{"parts":[{"text":"{\"translation\":\"truncated"}]}}]}"""
+        val ex = runCatching { GeminiClient.parseTranslationResponse(brokenTranslate) }.exceptionOrNull()
+        assertTrue("Expected SerializationException, got $ex", ex is kotlinx.serialization.SerializationException)
+    }
 }

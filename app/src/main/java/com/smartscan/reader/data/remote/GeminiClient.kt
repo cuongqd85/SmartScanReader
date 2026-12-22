@@ -1,12 +1,16 @@
 package com.smartscan.reader.data.remote
 
 import com.smartscan.reader.data.local.SettingsDataStore
+import com.smartscan.reader.data.remote.SharedHttpClient.awaitResponse
+import com.smartscan.reader.domain.ai.AiDocumentNamingPayload
+import com.smartscan.reader.domain.ai.AiJsonUtils
+import com.smartscan.reader.domain.ai.AiPrompts
 import com.smartscan.reader.domain.translate.SentenceExplanation
-import com.smartscan.reader.domain.translate.VocabSuggestion
 import com.smartscan.reader.domain.translate.WordLookupResult
 import com.smartscan.reader.domain.tts.AiSpeechSynthesizer
 import com.smartscan.reader.domain.tts.SynthesizedAudio
 import com.smartscan.reader.domain.tts.WavEncoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -19,12 +23,12 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.Base64
-import java.util.concurrent.TimeUnit
+import java.util.Locale
 
 @Serializable
 data class GeminiParagraphDto(
     val text: String = "",
-    @SerialName("box_2d") val box2d: List<Int>? = null
+    @SerialName("box_2d") val box2d: List<Double>? = null
 )
 
 @Serializable
@@ -243,7 +247,7 @@ class GeminiClient(
             contents = listOf(
                 GeminiContent(
                     parts = listOf(
-                        GeminiPart(text = OCR_PROMPT),
+                        GeminiPart(text = AiPrompts.OCR_PROMPT),
                         GeminiPart(
                             inlineData = GeminiInlineData(
                                 mimeType = "image/jpeg",
@@ -274,19 +278,7 @@ class GeminiClient(
         if (cleanSentence.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Câu cần dịch đang trống."))
         }
-        val prompt = buildString {
-            appendLine("You are an expert English-to-Vietnamese translator for books, articles, and academic documents.")
-            appendLine("Translate ONLY the target sentence into natural, accurate Vietnamese, using the surrounding paragraph purely as context to disambiguate pronouns, terms, and tone.")
-            appendLine("Do not translate the rest of the paragraph. Do not add notes or quotes unless present in the sentence.")
-            if (paragraphContext.isNotBlank() && paragraphContext.trim() != cleanSentence) {
-                appendLine()
-                appendLine("Paragraph context:")
-                appendLine(paragraphContext.trim())
-            }
-            appendLine()
-            appendLine("Target sentence to translate:")
-            appendLine(cleanSentence)
-        }
+        val prompt = AiPrompts.translateSentencePrompt(cleanSentence, paragraphContext)
         val requestPayload = GeminiGenerateRequest(
             contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
             generationConfig = GeminiGenerationConfig(
@@ -309,14 +301,7 @@ class GeminiClient(
         if (cleanParagraph.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Khổ văn cần dịch đang trống."))
         }
-        val prompt = buildString {
-            appendLine("You are an expert English-to-Vietnamese translator for books and documents.")
-            appendLine("Translate the following English paragraph into smooth, natural, faithful Vietnamese.")
-            appendLine("Preserve the meaning, tone, numbers, and proper nouns accurately. Return only the Vietnamese translation in JSON.")
-            appendLine()
-            appendLine("Paragraph:")
-            appendLine(cleanParagraph)
-        }
+        val prompt = AiPrompts.translateParagraphPrompt(cleanParagraph)
         val requestPayload = GeminiGenerateRequest(
             contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
             generationConfig = GeminiGenerationConfig(
@@ -340,21 +325,7 @@ class GeminiClient(
         if (cleanSentence.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Câu cần phân tích đang trống."))
         }
-        val prompt = buildString {
-            appendLine("You are a helpful English teacher for Vietnamese learners.")
-            appendLine("Analyze the target English sentence in context and respond in Vietnamese inside the JSON schema:")
-            appendLine("1. \"translation\": Natural Vietnamese translation of the target sentence.")
-            appendLine("2. \"grammar_notes\": Concise Vietnamese explanation of the key grammar structures, tense, clauses, or idioms (2-4 short bullet-style sentences separated by newlines).")
-            appendLine("3. \"key_vocabulary\": 2 to 5 useful words or phrases from the sentence, each with \"word\", \"part_of_speech\" (e.g. n, v, adj, phrase), \"ipa\" (e.g. /ɪɡˈzæm.pəl/), and \"meaning\" (Vietnamese meaning in this exact context).")
-            if (paragraphContext.isNotBlank() && paragraphContext.trim() != cleanSentence) {
-                appendLine()
-                appendLine("Paragraph context:")
-                appendLine(paragraphContext.trim())
-            }
-            appendLine()
-            appendLine("Target sentence:")
-            appendLine(cleanSentence)
-        }
+        val prompt = AiPrompts.explainSentencePrompt(cleanSentence, paragraphContext)
         val requestPayload = GeminiGenerateRequest(
             contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
             generationConfig = GeminiGenerationConfig(
@@ -378,21 +349,7 @@ class GeminiClient(
         if (cleanWord.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Từ cần tra đang trống."))
         }
-        val prompt = buildString {
-            appendLine("You are an English-Vietnamese learner dictionary.")
-            appendLine("Explain the target English word/phrase based on how it is used in the given sentence.")
-            appendLine("Return JSON with:")
-            appendLine("- \"word\": base form or exact phrase")
-            appendLine("- \"part_of_speech\": concise label (n, v, adj, adv, prep, phrase...)")
-            appendLine("- \"ipa\": standard US IPA transcription enclosed in slashes, e.g. /ˈriː.dər/")
-            appendLine("- \"meaning\": clear Vietnamese meaning in this context")
-            appendLine("- \"usage_note\": 1 short Vietnamese note on nuance, collocation, or tense form (optional)")
-            appendLine()
-            appendLine("Target word: $cleanWord")
-            if (sentence.isNotBlank()) {
-                appendLine("Sentence: ${sentence.trim()}")
-            }
-        }
+        val prompt = AiPrompts.lookupWordPrompt(cleanWord, sentence)
         val requestPayload = GeminiGenerateRequest(
             contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
             generationConfig = GeminiGenerationConfig(
@@ -411,10 +368,10 @@ class GeminiClient(
         model: String,
         pageText: String,
         jpegBytes: ByteArray? = null
-    ): Result<com.smartscan.reader.domain.ai.AiDocumentNamingPayload> = withContext(Dispatchers.IO) {
+    ): Result<AiDocumentNamingPayload> = withContext(Dispatchers.IO) {
         val parts = mutableListOf(
             GeminiPart(
-                text = com.smartscan.reader.domain.ai.AiPrompts.documentNamingPrompt(
+                text = AiPrompts.documentNamingPrompt(
                     pageText = pageText,
                     hasImage = jpegBytes != null && jpegBytes.isNotEmpty()
                 )
@@ -444,7 +401,7 @@ class GeminiClient(
                 json = json,
                 emptyErrorMessage = "Gemini không trả về gợi ý đặt tên tài liệu."
             )
-            com.smartscan.reader.domain.ai.AiJsonUtils.parseDocumentNamingPayload(raw, json)
+            AiJsonUtils.parseDocumentNamingPayload(raw, json)
         }
     }
 
@@ -463,7 +420,7 @@ class GeminiClient(
                 GeminiContent(
                     parts = listOf(
                         GeminiPart(
-                            text = com.smartscan.reader.domain.ai.AiPrompts.summarizeDocumentPrompt(
+                            text = AiPrompts.summarizeDocumentPrompt(
                                 documentText = documentText,
                                 languageCode = languageCode,
                                 title = title
@@ -484,7 +441,7 @@ class GeminiClient(
                 json = json,
                 emptyErrorMessage = "Gemini không trả về bản tóm tắt tài liệu."
             )
-            com.smartscan.reader.domain.ai.AiJsonUtils.parseSummaryPayload(raw, json)
+            AiJsonUtils.parseSummaryPayload(raw, json)
         }
     }
 
@@ -497,19 +454,21 @@ class GeminiClient(
                 IllegalArgumentException("Vui lòng nhập Gemini API Key trước khi tải danh sách model.")
             )
         }
-        runCatching {
+        try {
             val collected = fetchRawModelsList(cleanKey)
-            mapAllModelsWithCapabilities(collected)
-        }.recoverCatching { err ->
-            throw when (err) {
-                is GeminiRequestException -> err
-                is IOException -> IOException("Không thể kết nối mạng để tải danh sách model Gemini.", err)
-                else -> err
-            }
+            Result.success(mapAllModelsWithCapabilities(collected))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: GeminiRequestException) {
+            Result.failure(err)
+        } catch (err: IOException) {
+            Result.failure(IOException("Không thể kết nối mạng để tải danh sách model Gemini.", err))
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 
-    private fun fetchRawModelsList(cleanKey: String): List<GeminiModelListItem> {
+    private suspend fun fetchRawModelsList(cleanKey: String): List<GeminiModelListItem> {
         val collected = mutableListOf<GeminiModelListItem>()
         var pageToken: String? = null
         var pages = 0
@@ -524,7 +483,7 @@ class GeminiClient(
             }
             val request = buildValidatedRequest(url, cleanKey).get().build()
 
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.awaitResponse(request).use { response ->
                 val responseBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw GeminiRequestException(
@@ -563,15 +522,17 @@ class GeminiClient(
             )
         }
 
-        runCatching {
+        try {
             val collected = fetchRawModelsList(cleanKey)
-            filterAndSortModels(collected)
-        }.recoverCatching { err ->
-            throw when (err) {
-                is GeminiRequestException -> err
-                is IOException -> IOException("Không thể kết nối mạng để tải danh sách model Gemini.", err)
-                else -> err
-            }
+            Result.success(filterAndSortModels(collected))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: GeminiRequestException) {
+            Result.failure(err)
+        } catch (err: IOException) {
+            Result.failure(IOException("Không thể kết nối mạng để tải danh sách model Gemini.", err))
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 
@@ -616,7 +577,7 @@ class GeminiClient(
         }
     }
 
-    private fun executeGenerateContent(
+    private suspend fun executeGenerateContent(
         apiKey: String,
         model: String,
         requestPayload: GeminiGenerateRequest
@@ -631,9 +592,9 @@ class GeminiClient(
         val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent"
         val body = json.encodeToString(requestPayload).toRequestBody(JSON_MEDIA_TYPE)
 
-        return runCatching {
+        return try {
             val request = buildValidatedRequest(url, cleanKey).post(body).build()
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.awaitResponse(request).use { response ->
                 val responseBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw GeminiRequestException(
@@ -641,14 +602,16 @@ class GeminiClient(
                         message = mapHttpErrorMessage(response.code, cleanModel, parseErrorDetail(responseBody))
                     )
                 }
-                responseBody
+                Result.success(responseBody)
             }
-        }.recoverCatching { err ->
-            throw when (err) {
-                is GeminiRequestException -> err
-                is IOException -> IOException("Không thể kết nối tới Gemini API. Hãy kiểm tra mạng và thử lại.", err)
-                else -> err
-            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: GeminiRequestException) {
+            Result.failure(err)
+        } catch (err: IOException) {
+            Result.failure(IOException("Không thể kết nối tới Gemini API. Hãy kiểm tra mạng và thử lại.", err))
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 
@@ -697,9 +660,9 @@ class GeminiClient(
         )
         val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA_TYPE)
 
-        runCatching {
+        try {
             val request = buildValidatedRequest(url, cleanKey).post(body).build()
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.awaitResponse(request).use { response ->
                 val responseBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw GeminiRequestException(
@@ -707,14 +670,16 @@ class GeminiClient(
                         message = mapHttpErrorMessage(response.code, cleanModel, parseErrorDetail(responseBody))
                     )
                 }
-                parseAudioResponse(responseBody, json)
+                Result.success(parseAudioResponse(responseBody, json))
             }
-        }.recoverCatching { err ->
-            throw when (err) {
-                is GeminiRequestException -> err
-                is IOException -> IOException("Không thể kết nối mạng để tạo giọng đọc AI.", err)
-                else -> err
-            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: GeminiRequestException) {
+            Result.failure(err)
+        } catch (err: IOException) {
+            Result.failure(IOException("Không thể kết nối mạng để tạo giọng đọc AI.", err))
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 
@@ -756,30 +721,16 @@ class GeminiClient(
     companion object {
         const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val CODE_FENCE_REGEX = Regex("""^\s*```(?:json)?\s*(.*?)\s*```\s*$""", RegexOption.DOT_MATCHES_ALL)
+        private val BLOCKED_FINISH_REASONS = setOf(
+            "SAFETY",
+            "RECITATION",
+            "PROHIBITED_CONTENT",
+            "MAX_TOKENS"
+        )
 
-        private const val OCR_PROMPT =
-            """You are a high-precision OCR engine for scanned book pages, PDFs, and documents (especially English and Vietnamese).
-Extract every readable paragraph and heading from the image in exact human reading order.
-Rules:
-1. For multi-column layouts, read each full column from top to bottom before moving to the next column. Read full-width titles/captions at their natural position.
-2. Preserve Vietnamese diacritics, punctuation, numbers, quotations, and abbreviations accurately.
-3. Join hyphenated words broken across line wraps within the same paragraph (e.g. "exam-\nple" -> "example") and merge artificial line wraps into continuous paragraph text.
-4. Keep distinct headings and paragraphs as separate items in the "paragraphs" array.
-5. For each paragraph, provide "box_2d" as [ymin, xmin, ymax, xmax] scaled from 0 to 1000.
-6. Skip purely decorative lines or unreadable smudges. Return an empty array if there is no readable text."""
+        fun defaultJson(): Json = AiJsonUtils.defaultJson()
 
-        fun defaultJson(): Json = Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-            explicitNulls = false
-        }
-
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .build()
+        fun defaultHttpClient(): OkHttpClient = SharedHttpClient.forAi()
 
         private fun ocrResponseSchema(): GeminiSchema = GeminiSchema(
             type = "OBJECT",
@@ -916,6 +867,16 @@ Rules:
                 )
         }
 
+        private fun checkFinishReason(candidate: GeminiCandidate) {
+            val reason = candidate.finishReason?.trim()?.uppercase(Locale.ROOT)
+            if (reason != null && reason in BLOCKED_FINISH_REASONS) {
+                throw GeminiRequestException(
+                    code = 502,
+                    message = "Gemini dừng phản hồi do $reason."
+                )
+            }
+        }
+
         private fun extractCandidateJsonText(
             responseBody: String,
             json: Json,
@@ -931,6 +892,8 @@ Rules:
             val candidate = envelope.candidates.firstOrNull()
                 ?: throw IllegalStateException(emptyErrorMessage)
 
+            checkFinishReason(candidate)
+
             val rawText = candidate.content?.parts
                 .orEmpty()
                 .filter { it.thought != true }
@@ -939,7 +902,7 @@ Rules:
                 .trim()
 
             if (rawText.isEmpty()) return ""
-            return CODE_FENCE_REGEX.matchEntire(rawText)?.groupValues?.get(1)?.trim() ?: rawText
+            return AiJsonUtils.unwrapJsonText(rawText)
         }
 
         internal fun parseOcrResponse(
@@ -951,9 +914,7 @@ Rules:
                 json = json,
                 emptyErrorMessage = "Gemini không trả về kết quả OCR cho trang này."
             )
-            if (unwrappedJson.isEmpty()) return emptyList()
-            val payload = json.decodeFromString<GeminiOcrPayloadDto>(unwrappedJson)
-            return payload.paragraphs.filter { it.text.isNotBlank() }
+            return AiJsonUtils.parseOcrPayload(unwrappedJson, json)
         }
 
         internal fun parseTranslationResponse(
@@ -965,20 +926,7 @@ Rules:
                 json = json,
                 emptyErrorMessage = "Gemini không trả về bản dịch."
             )
-            if (unwrappedJson.isEmpty()) {
-                throw IllegalStateException("Gemini trả về bản dịch trống.")
-            }
-            val translated = runCatching {
-                json.decodeFromString<GeminiTranslationPayloadDto>(unwrappedJson).translation
-            }.getOrElse {
-                // Fallback nếu model trả plain text thay vì JSON object
-                unwrappedJson
-            }.trim()
-
-            if (translated.isEmpty()) {
-                throw IllegalStateException("Gemini trả về bản dịch trống.")
-            }
-            return translated
+            return AiJsonUtils.parseTranslationPayload(unwrappedJson, json)
         }
 
         internal fun parseExplainResponse(
@@ -990,30 +938,7 @@ Rules:
                 json = json,
                 emptyErrorMessage = "Gemini không trả về kết quả phân tích câu."
             )
-            if (unwrappedJson.isEmpty()) {
-                throw IllegalStateException("Gemini trả về phân tích câu trống.")
-            }
-            val raw = json.decodeFromString<SentenceExplanation>(unwrappedJson)
-            val cleanedVocab = raw.keyVocabulary
-                .map { item ->
-                    VocabSuggestion(
-                        word = item.word.trim(),
-                        partOfSpeech = item.partOfSpeech.trim(),
-                        ipa = item.ipa.trim(),
-                        meaning = item.meaning.trim()
-                    )
-                }
-                .filter { it.word.isNotEmpty() && it.meaning.isNotEmpty() }
-
-            val cleaned = raw.copy(
-                translation = raw.translation.trim(),
-                grammarNotes = raw.grammarNotes.trim(),
-                keyVocabulary = cleanedVocab
-            )
-            if (cleaned.translation.isEmpty() && cleaned.grammarNotes.isEmpty() && cleaned.keyVocabulary.isEmpty()) {
-                throw IllegalStateException("Không thể đọc nội dung phân tích từ Gemini.")
-            }
-            return cleaned
+            return AiJsonUtils.parseExplainPayload(unwrappedJson, json)
         }
 
         internal fun parseWordLookupResponse(
@@ -1026,21 +951,7 @@ Rules:
                 json = json,
                 emptyErrorMessage = "Gemini không trả về nghĩa của từ."
             )
-            if (unwrappedJson.isEmpty()) {
-                throw IllegalStateException("Gemini trả về kết quả tra từ trống.")
-            }
-            val raw = json.decodeFromString<WordLookupResult>(unwrappedJson)
-            val meaning = raw.meaning.trim()
-            if (meaning.isEmpty()) {
-                throw IllegalStateException("Không tìm thấy nghĩa cho từ \"$fallbackWord\".")
-            }
-            return raw.copy(
-                word = raw.word.trim().ifEmpty { fallbackWord },
-                partOfSpeech = raw.partOfSpeech.trim(),
-                ipa = raw.ipa.trim(),
-                meaning = meaning,
-                usageNote = raw.usageNote.trim()
-            )
+            return AiJsonUtils.parseWordLookupPayload(unwrappedJson, fallbackWord, json)
         }
 
         internal fun parseAudioResponse(
@@ -1053,6 +964,10 @@ Rules:
                     code = envelope.error.code ?: 500,
                     message = envelope.error.message ?: "Lỗi tổng hợp giọng đọc từ Gemini API."
                 )
+            }
+            val firstCandidate = envelope.candidates.firstOrNull()
+            if (firstCandidate != null) {
+                checkFinishReason(firstCandidate)
             }
             val inlineAudio = envelope.candidates
                 .flatMap { it.content?.parts.orEmpty() }
@@ -1067,7 +982,7 @@ Rules:
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?: "audio/L16;rate=24000"
-            val rawBytes = Base64.getDecoder().decode(base64Data)
+            val rawBytes = Base64.getMimeDecoder().decode(base64Data)
             val wavBytes = WavEncoder.ensureWavBytes(rawBytes, mimeType)
             if (wavBytes.size <= 44) {
                 throw IllegalStateException("Dữ liệu âm thanh WAV không hợp lệ.")
@@ -1163,16 +1078,7 @@ Rules:
             }
         }
 
-        internal fun mapHttpErrorMessage(code: Int, model: String, detail: String?): String {
-            val hint = detail?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
-            return when (code) {
-                400 -> "Yêu cầu hoặc API Key không hợp lệ$hint"
-                401, 403 -> "Gemini API Key không đúng hoặc không có quyền truy cập model $model."
-                404 -> "Model \"$model\" không tồn tại hoặc đã ngừng hỗ trợ (404). Hãy vào Cài đặt → bấm \"Tải danh sách Model\" để chọn model mới nhất."
-                429 -> "Đã vượt giới hạn lượt gọi Gemini (429). Vui lòng chờ ít phút hoặc dùng chế độ Offline."
-                in 500..599 -> "Máy chủ Gemini đang tạm bận ($code). Vui lòng thử lại sau."
-                else -> "Lỗi gọi Gemini API ($code)$hint"
-            }
-        }
+        internal fun mapHttpErrorMessage(code: Int, model: String, detail: String?): String =
+            AiJsonUtils.mapHttpErrorMessage("Gemini", code, model, detail)
     }
 }

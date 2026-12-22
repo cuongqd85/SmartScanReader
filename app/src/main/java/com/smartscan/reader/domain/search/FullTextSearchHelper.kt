@@ -28,6 +28,7 @@ data class ContentSearchHit(
 object FullTextSearchHelper {
     const val DEFAULT_MAX_HITS = 40
     const val DEFAULT_SNIPPET_LENGTH = 110
+    private val WHITESPACE_REGEX = VietnameseSearchNormalizer.WHITESPACE_REGEX
 
     fun escapeLikePattern(rawQuery: String): String {
         val sb = StringBuilder(rawQuery.length + 4)
@@ -43,21 +44,32 @@ object FullTextSearchHelper {
         return sb.toString()
     }
 
+    fun foldForSearch(rawText: String): String = VietnameseSearchNormalizer.foldForSearch(rawText)
+
+    fun buildFtsMatchQuery(rawQuery: String): String = VietnameseSearchNormalizer.buildFtsMatchQuery(rawQuery)
+
     fun buildSnippet(
         sourceText: String,
         rawQuery: String,
         maxLength: Int = DEFAULT_SNIPPET_LENGTH
     ): SnippetResult {
-        val normalized = sourceText.replace(Regex("""\s+"""), " ").trim()
-        val query = rawQuery.trim()
+        val normalized = sourceText.replace(WHITESPACE_REGEX, " ").trim()
+        val query = rawQuery.replace(WHITESPACE_REGEX, " ").trim()
         if (normalized.isEmpty() || query.isEmpty()) {
             val truncated = normalized.take(maxLength)
             return SnippetResult(text = truncated, matchStart = -1, matchEnd = -1)
         }
 
-        val safeMax = maxLength.coerceAtLeast(query.length + 12)
-        val matchIdx = normalized.indexOf(query, ignoreCase = true)
-        if (matchIdx < 0) {
+        val exactStart = normalized.indexOf(query, ignoreCase = true)
+        val matchRange = if (exactStart >= 0) {
+            exactStart until (exactStart + query.length)
+        } else {
+            VietnameseSearchNormalizer.findFoldedMatchRange(normalized, query)
+        }
+
+        val matchLength = matchRange?.let { it.last - it.first + 1 } ?: query.length
+        val safeMax = maxLength.coerceAtLeast(matchLength + 12)
+        if (matchRange == null) {
             val end = normalized.length.coerceAtMost(safeMax)
             val suffix = if (end < normalized.length) "…" else ""
             return SnippetResult(
@@ -67,7 +79,8 @@ object FullTextSearchHelper {
             )
         }
 
-        val matchEndInSource = matchIdx + query.length
+        val matchIdx = matchRange.first
+        val matchEndInSource = matchRange.last + 1
         if (normalized.length <= safeMax) {
             return SnippetResult(
                 text = normalized,
@@ -76,7 +89,7 @@ object FullTextSearchHelper {
             )
         }
 
-        val contextBudget = (safeMax - query.length).coerceAtLeast(0)
+        val contextBudget = (safeMax - matchLength).coerceAtLeast(0)
         val leadBudget = contextBudget / 2
         val tailBudget = contextBudget - leadBudget
 
@@ -109,7 +122,7 @@ object FullTextSearchHelper {
         val core = normalized.substring(start, end)
         val snippetText = prefix + core + suffix
         val adjustedStart = (prefix.length + (matchIdx - start)).coerceIn(0, snippetText.length)
-        val adjustedEnd = (adjustedStart + query.length).coerceIn(adjustedStart, snippetText.length)
+        val adjustedEnd = (adjustedStart + matchLength).coerceIn(adjustedStart, snippetText.length)
 
         return SnippetResult(
             text = snippetText,
@@ -124,7 +137,8 @@ object FullTextSearchHelper {
         selectedFolder: String? = null,
         maxHits: Int = DEFAULT_MAX_HITS
     ): List<ContentSearchHit> {
-        val query = rawQuery.trim()
+        val query = rawQuery.replace(WHITESPACE_REGEX, " ").trim()
+        val foldedQuery = VietnameseSearchNormalizer.foldForSearch(query)
         if (query.isEmpty() || rows.isEmpty()) return emptyList()
 
         return rows.asSequence()
@@ -136,9 +150,13 @@ object FullTextSearchHelper {
                 }
             }
             .mapNotNull { row ->
-                val matchesOriginal = row.text.contains(query, ignoreCase = true)
+                val matchesOriginal = row.text.contains(query, ignoreCase = true) ||
+                    (foldedQuery.isNotEmpty() && VietnameseSearchNormalizer.foldForSearch(row.text).contains(foldedQuery))
                 val translation = row.translatedText?.takeIf { it.isNotBlank() }
-                val matchesTranslated = translation != null && translation.contains(query, ignoreCase = true)
+                val matchesTranslated = translation != null && (
+                    translation.contains(query, ignoreCase = true) ||
+                        (foldedQuery.isNotEmpty() && VietnameseSearchNormalizer.foldForSearch(translation).contains(foldedQuery))
+                    )
 
                 val (sourceForSnippet, matchedTranslation) = when {
                     matchesOriginal -> row.text to false

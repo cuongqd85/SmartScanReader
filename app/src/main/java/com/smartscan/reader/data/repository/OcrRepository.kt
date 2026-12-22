@@ -4,6 +4,7 @@ import com.smartscan.reader.data.local.AppSettings
 import com.smartscan.reader.data.local.OcrMode
 import com.smartscan.reader.data.local.dao.DocumentDao
 import com.smartscan.reader.data.local.dao.OcrDao
+import com.smartscan.reader.data.local.dao.OcrSearchTrigger
 import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.ParagraphEntity
@@ -191,15 +192,30 @@ class OcrRepository(
 
     suspend fun getDocumentExportPages(documentId: String): List<ExportPageData> =
         withContext(Dispatchers.IO) {
-            documentDao.getPagesByDocument(documentId)
-                .sortedBy { it.pageIndex }
-                .map { page ->
-                    ExportPageData(
-                        page = page,
-                        paragraphs = getPageParagraphs(page.id)
-                    )
-                }
+            val pages = documentDao.getPagesByDocument(documentId).sortedBy { it.pageIndex }
+            if (pages.isEmpty()) return@withContext emptyList()
+            val paragraphsByPage = ocrDao.getParagraphsForDocument(documentId).groupBy { it.pageId }
+            val sentencesByParagraph = ocrDao.getSentencesForDocument(documentId).groupBy { it.paragraphId }
+            pages.map { page ->
+                val items = paragraphsByPage[page.id]
+                    .orEmpty()
+                    .sortedBy { it.orderIndex }
+                    .map { paragraph ->
+                        ParagraphWithSentences(
+                            paragraph = paragraph,
+                            sentences = sentencesByParagraph[paragraph.id]
+                                .orEmpty()
+                                .sortedBy { it.orderIndex }
+                        )
+                    }
+                ExportPageData(
+                    page = page,
+                    paragraphs = items
+                )
+            }
         }
+
+    fun observeOcrSearchTrigger(): Flow<OcrSearchTrigger> = ocrDao.observeOcrSearchTrigger()
 
     suspend fun searchContent(
         rawQuery: String,
@@ -208,8 +224,25 @@ class OcrRepository(
     ): List<ContentSearchHit> = withContext(Dispatchers.IO) {
         val trimmed = rawQuery.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
-        val escaped = FullTextSearchHelper.escapeLikePattern(trimmed)
-        val rows = ocrDao.searchParagraphs(escapedQuery = escaped, limit = maxHits * 2)
+        val ftsQuery = FullTextSearchHelper.buildFtsMatchQuery(trimmed)
+        val sqlLimit = (maxHits.coerceAtLeast(1) * 3).coerceAtLeast(80)
+        val uncategorized = com.smartscan.reader.ui.library.FOLDER_FILTER_UNCATEGORIZED
+        val rows = if (ftsQuery.isNotEmpty()) {
+            ocrDao.searchParagraphsFts(
+                ftsQuery = ftsQuery,
+                selectedFolder = selectedFolder,
+                uncategorizedSentinel = uncategorized,
+                limit = sqlLimit
+            )
+        } else {
+            val escaped = FullTextSearchHelper.escapeLikePattern(trimmed)
+            ocrDao.searchParagraphs(
+                escapedQuery = escaped,
+                selectedFolder = selectedFolder,
+                uncategorizedSentinel = uncategorized,
+                limit = sqlLimit
+            )
+        }
         FullTextSearchHelper.buildHits(
             rows = rows,
             rawQuery = trimmed,
@@ -493,12 +526,7 @@ class OcrRepository(
     }
 
     suspend fun clearPageOcr(pageId: String) = withContext(Dispatchers.IO) {
-        val existingParagraphs = ocrDao.getParagraphsForPage(pageId)
-        for (old in existingParagraphs) {
-            ocrDao.deleteSentencesForParagraph(old.id)
-        }
-        ocrDao.deleteParagraphsForPage(pageId)
-        ocrDao.updatePageOcrStatus(pageId, OcrStatus.NONE, com.smartscan.reader.data.local.entity.OcrSource.NONE)
+        ocrDao.clearPageOcr(pageId)
     }
 
     companion object {

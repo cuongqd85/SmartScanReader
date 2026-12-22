@@ -23,14 +23,19 @@ class AiServiceGatewayTest {
         private val onOcr: (ResolvedAiProvider) -> Result<List<GeminiParagraphDto>> = { p ->
             Result.success(listOf(GeminiParagraphDto("OCR from ${p.config.type.shortLabel}")))
         },
-        private val onSpeech: (ResolvedAiProvider) -> Result<SynthesizedAudio> = {
+        private val onSpeech: (ResolvedAiProvider, String) -> Result<SynthesizedAudio> = { _, _ ->
             Result.success(SynthesizedAudio(WavEncoder.pcmToWav(ByteArray(64))))
         },
         private val onSummarize: (ResolvedAiProvider, String, String) -> Result<String> = { p, _, lang ->
             Result.success("Tóm tắt (${p.config.type.shortLabel}/$lang)")
+        },
+        private val onNaming: (ResolvedAiProvider, String, ByteArray?) -> Result<AiDocumentNamingPayload> = { _, _, _ ->
+            Result.success(AiDocumentNamingPayload(shortSummary = "Test"))
         }
     ) : AiProviderClient {
         val calls = mutableListOf<String>()
+        val speechEndpoints = mutableListOf<Pair<String, String>>()
+        val namingImages = mutableListOf<Pair<String, Boolean>>()
 
         override suspend fun listModels(provider: ResolvedAiProvider): Result<List<AiModelInfo>> =
             Result.success(emptyList())
@@ -73,7 +78,11 @@ class AiServiceGatewayTest {
             provider: ResolvedAiProvider,
             pageText: String,
             jpegBytes: ByteArray?
-        ): Result<AiDocumentNamingPayload> = Result.success(AiDocumentNamingPayload(shortSummary = "Test"))
+        ): Result<AiDocumentNamingPayload> {
+            calls.add("name:${provider.config.id}")
+            namingImages.add(provider.config.id to (jpegBytes != null))
+            return onNaming(provider, pageText, jpegBytes)
+        }
 
         override suspend fun summarizeDocument(
             provider: ResolvedAiProvider,
@@ -92,7 +101,8 @@ class AiServiceGatewayTest {
             customEndpoint: String
         ): Result<SynthesizedAudio> {
             calls.add("tts:${provider.config.id}")
-            return onSpeech(provider)
+            speechEndpoints.add(provider.config.id to customEndpoint)
+            return onSpeech(provider, customEndpoint)
         }
     }
 
@@ -316,5 +326,165 @@ class AiServiceGatewayTest {
         assertEquals("Tóm tắt bởi Groq (VI)", res.value)
         assertTrue(res.usedFallback)
         assertEquals(listOf("sum:g1", "sum:gr1"), fake.calls)
+    }
+
+    @Test
+    fun fallbacksOn402AndSerializationExceptionAndRethrowsCancellation() = runTest {
+        val cipher = SoftwareAesSecretCipher()
+        val p1 = AiProviderConfig(
+            id = "or1",
+            type = AiProviderType.OPENROUTER,
+            displayName = "OpenRouter",
+            baseUrl = AiProviderType.OPENROUTER.defaultBaseUrl,
+            encryptedApiKey = cipher.encrypt("k1"),
+            selectedModel = "model-a",
+            priority = 0
+        )
+        val p2 = AiProviderConfig(
+            id = "ds1",
+            type = AiProviderType.DEEPSEEK,
+            displayName = "DeepSeek",
+            baseUrl = AiProviderType.DEEPSEEK.defaultBaseUrl,
+            encryptedApiKey = cipher.encrypt("k2"),
+            selectedModel = "deepseek-chat",
+            priority = 1
+        )
+        val p3 = AiProviderConfig(
+            id = "gr1",
+            type = AiProviderType.GROQ,
+            displayName = "Groq",
+            baseUrl = AiProviderType.GROQ.defaultBaseUrl,
+            encryptedApiKey = cipher.encrypt("k3"),
+            selectedModel = "llama-3.3-70b-versatile",
+            priority = 2
+        )
+        val fake = FakeClient(
+            onTranslate = { provider, text ->
+                when (provider.config.id) {
+                    "or1" -> Result.failure(AiRequestException(402, AiProviderType.OPENROUTER, "No credit"))
+                    "ds1" -> Result.failure(kotlinx.serialization.SerializationException("Broken JSON"))
+                    else -> Result.success("Fallback ok: $text")
+                }
+            }
+        )
+        val gateway = AiServiceGateway(
+            settingsProvider = {
+                AppSettings(aiProviders = listOf(p1, p2, p3), aiTaskRouting = AiTaskRouting(autoFallbackEnabled = true))
+            },
+            secretCipher = cipher,
+            clientFactory = { fake }
+        )
+        val res = gateway.translateSentence("Hello", "Hello").getOrThrow()
+        assertEquals("gr1", res.providerId)
+        assertTrue(res.usedFallback)
+        assertEquals(listOf("tr:or1", "tr:ds1", "tr:gr1"), fake.calls)
+
+        val cancelFake = FakeClient(
+            onTranslate = { _, _ -> throw kotlinx.coroutines.CancellationException("cancelled") }
+        )
+        val cancelGateway = AiServiceGateway(
+            settingsProvider = { AppSettings(aiProviders = listOf(p1, p2)) },
+            secretCipher = cipher,
+            clientFactory = { cancelFake }
+        )
+        val cancelled = try {
+            cancelGateway.translateSentence("Hi", "Hi")
+            false
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            true
+        }
+        assertTrue("CancellationException must be rethrown", cancelled)
+    }
+
+    @Test
+    fun synthesizeSpeechScopesCustomEndpointToPrimaryAndSupportsKeylessEndpoint() = runTest {
+        val cipher = SoftwareAesSecretCipher()
+        val primary = AiProviderConfig(
+            id = "oa1",
+            type = AiProviderType.OPENAI,
+            displayName = "OpenAI",
+            baseUrl = AiProviderType.OPENAI.defaultBaseUrl,
+            encryptedApiKey = cipher.encrypt("k-oa1"),
+            selectedModel = "gpt-4o-mini",
+            audioModel = "tts-1",
+            priority = 0
+        )
+        val backup = AiProviderConfig(
+            id = "g2",
+            type = AiProviderType.GEMINI,
+            displayName = "Gemini",
+            baseUrl = AiProviderType.GEMINI.defaultBaseUrl,
+            encryptedApiKey = cipher.encrypt("k-g2"),
+            selectedModel = "gemini-2.5-flash",
+            audioModel = "gemini-2.5-flash-preview-tts",
+            priority = 1
+        )
+        val fake = FakeClient(
+            onSpeech = { p, _ ->
+                if (p.config.id == "oa1") {
+                    Result.failure(AiRequestException(502, AiProviderType.OPENAI, "Proxy down"))
+                } else {
+                    Result.success(SynthesizedAudio(WavEncoder.pcmToWav(ByteArray(32))))
+                }
+            }
+        )
+        val gateway = AiServiceGateway(
+            settingsProvider = {
+                AppSettings(aiProviders = listOf(primary, backup), aiTaskRouting = AiTaskRouting(autoFallbackEnabled = true))
+            },
+            secretCipher = cipher,
+            clientFactory = { fake }
+        )
+        val res = gateway.synthesizeSpeech(
+            text = "Hello",
+            voiceName = "Kore",
+            customEndpoint = "https://custom-tts.local/audio"
+        ).getOrThrow()
+        assertEquals("g2", res.providerId)
+        assertEquals(
+            listOf("oa1" to "https://custom-tts.local/audio", "g2" to ""),
+            fake.speechEndpoints
+        )
+
+        // Khi chưa cấu hình provider nào nhưng có customEndpoint -> vẫn chạy keyless
+        val keylessFake = FakeClient()
+        val keylessGateway = AiServiceGateway(
+            settingsProvider = { AppSettings(aiProviders = emptyList()) },
+            secretCipher = cipher,
+            clientFactory = { keylessFake }
+        )
+        val keylessRes = keylessGateway.synthesizeSpeech(
+            text = "Hello",
+            voiceName = "Kore",
+            customEndpoint = "http://localhost:8080/v1/audio/speech"
+        ).getOrThrow()
+        assertEquals("custom_tts_endpoint", keylessRes.providerId)
+        assertEquals(listOf("custom_tts_endpoint" to "http://localhost:8080/v1/audio/speech"), keylessFake.speechEndpoints)
+    }
+
+    @Test
+    fun generateDocumentNamingFallsBackToTextProviderWhenTextIsShortAndNoVisionProvider() = runTest {
+        val cipher = SoftwareAesSecretCipher()
+        val deepseek = AiProviderConfig(
+            id = "ds-only",
+            type = AiProviderType.DEEPSEEK,
+            displayName = "DeepSeek",
+            baseUrl = AiProviderType.DEEPSEEK.defaultBaseUrl,
+            encryptedApiKey = cipher.encrypt("k-ds"),
+            selectedModel = "deepseek-chat",
+            priority = 0
+        )
+        val fake = FakeClient()
+        val gateway = AiServiceGateway(
+            settingsProvider = { AppSettings(aiProviders = listOf(deepseek)) },
+            secretCipher = cipher,
+            clientFactory = { fake }
+        )
+        val res = gateway.generateDocumentNaming(
+            pageText = "QD 125 UBND", // < 40 ký tự
+            jpegBytes = byteArrayOf(1, 2, 3)
+        ).getOrThrow()
+        assertEquals("ds-only", res.providerId)
+        assertEquals(listOf("ds-only" to false), fake.namingImages)
     }
 }

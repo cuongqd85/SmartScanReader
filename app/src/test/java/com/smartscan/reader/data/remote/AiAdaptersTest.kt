@@ -378,4 +378,113 @@ class AiAdaptersTest {
             ).isFailure
         )
     }
+
+    @Test
+    fun openAiHandlesJsonNull422Retry402FallbackAndOmitsTemperatureForReasoningModels() = runTest {
+        // 1. JsonNull không crash khi parse danh sách model / content
+        val nullSafeAdapter = OpenAiCompatibleAdapter(
+            httpClient = mockJsonClient { req ->
+                if (req.url.encodedPath.endsWith("/models")) {
+                    200 to """{"data":[{"id":"gpt-4o-mini","name":null,"context_length":null,"architecture":null}]}"""
+                } else {
+                    200 to """{"choices":[{"message":{"content":null}}]}"""
+                }
+            }
+        )
+        val oaProvider = ResolvedAiProvider(
+            config = AiProviderConfig(
+                id = "oa-null",
+                type = AiProviderType.OPENAI,
+                displayName = "OpenAI",
+                baseUrl = "https://api.openai.com/v1",
+                selectedModel = "gpt-4o-mini"
+            ),
+            apiKey = "sk-ok"
+        )
+        assertEquals(1, nullSafeAdapter.listModels(oaProvider).getOrThrow().size)
+        assertTrue(nullSafeAdapter.translateSentence(oaProvider, "Hi", "Hi").isFailure)
+
+        // 2. Retry bỏ response_format với HTTP 422
+        val bodies422 = mutableListOf<String>()
+        val retry422Adapter = OpenAiCompatibleAdapter(
+            httpClient = mockJsonClient { req ->
+                bodies422.add(requestBodyText(req))
+                if (bodies422.size == 1) {
+                    422 to """{"error":{"message":"Unprocessable response_format"}}"""
+                } else {
+                    200 to """{"choices":[{"message":{"content":"{\"translation\":\"Xin chào\"}"}}]}"""
+                }
+            }
+        )
+        val translated = retry422Adapter.translateSentence(oaProvider, "Hello", "Hello").getOrThrow()
+        assertEquals("Xin chào", translated)
+        assertEquals(2, bodies422.size)
+        assertTrue(bodies422[0].contains("response_format"))
+        assertFalse(bodies422[1].contains("response_format"))
+
+        // 3. Không gửi temperature với reasoning models (o1, o3, o4, gpt-5)
+        listOf("o1", "o3-mini", "o4-mini", "gpt-5", "openai/o3").forEach { modelId ->
+            var capturedBody = ""
+            val adapter = OpenAiCompatibleAdapter(
+                httpClient = mockJsonClient { req ->
+                    capturedBody = requestBodyText(req)
+                    200 to """{"choices":[{"message":{"content":"{\"translation\":\"OK\"}"}}]}"""
+                }
+            )
+            adapter.translateSentence(
+                oaProvider.copy(config = oaProvider.config.copy(selectedModel = modelId)),
+                "Hello",
+                "Hello"
+            ).getOrThrow()
+            assertFalse("Reasoning model $modelId must not include temperature", capturedBody.contains("\"temperature\""))
+        }
+
+        // 4. HTTP 402 là lỗi retryable fallback (hết credit)
+        val creditAdapter = OpenAiCompatibleAdapter(
+            httpClient = mockJsonClient { 402 to """{"error":{"message":"Insufficient credits"}}""" }
+        )
+        val err402 = creditAdapter.translateSentence(oaProvider, "Hello", "Hello").exceptionOrNull() as AiRequestException
+        assertEquals(402, err402.code)
+        assertTrue(err402.isRetryableFallbackError)
+    }
+
+    @Test
+    fun anthropicHandlesStopReasonMaxTokensJsonNullAndPaginatesListModels() = runTest {
+        val seenAfterIds = mutableListOf<String?>()
+        val adapter = AnthropicAdapter(
+            httpClient = mockJsonClient { req ->
+                when {
+                    req.url.encodedPath.endsWith("/v1/models") -> {
+                        val after = req.url.queryParameter("after_id")
+                        seenAfterIds.add(after)
+                        if (after == null) {
+                            200 to """{"data":[{"id":"claude-3-5-sonnet-latest","display_name":null}],"has_more":true,"last_id":"cursor-1"}"""
+                        } else {
+                            200 to """{"data":[{"id":"claude-3-7-sonnet-latest","display_name":"Claude 3.7"}],"has_more":false,"last_id":"cursor-2"}"""
+                        }
+                    }
+                    else -> {
+                        200 to """{"stop_reason":"max_tokens","content":[{"type":"text","text":"{\"translation\":\"cut"}]}"""
+                    }
+                }
+            }
+        )
+        val clProvider = ResolvedAiProvider(
+            config = AiProviderConfig(
+                id = "cl-pag",
+                type = AiProviderType.ANTHROPIC,
+                displayName = "Claude",
+                baseUrl = "https://api.anthropic.com",
+                selectedModel = "claude-3-5-sonnet-latest"
+            ),
+            apiKey = "sk-ant-ok"
+        )
+        val models = adapter.listModels(clProvider).getOrThrow()
+        assertEquals(listOf(null, "cursor-1"), seenAfterIds)
+        assertEquals(listOf("claude-3-5-sonnet-latest", "claude-3-7-sonnet-latest"), models.map { it.id })
+
+        val truncatedErr = adapter.translateSentence(clProvider, "Hello", "Hello").exceptionOrNull() as AiRequestException
+        assertTrue(truncatedErr.isRetryableFallbackError)
+        assertTrue(truncatedErr.message.orEmpty().contains("cắt ngắn") || truncatedErr.message.orEmpty().contains("max_tokens"))
+    }
 }

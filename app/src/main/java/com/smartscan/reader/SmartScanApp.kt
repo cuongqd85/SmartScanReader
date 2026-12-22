@@ -21,13 +21,13 @@ import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.export.BilingualPdfExporter
 import com.smartscan.reader.domain.export.SearchablePdfExporter
 import com.smartscan.reader.domain.ocr.AiVisionOcrEngine
-import com.smartscan.reader.domain.ocr.GeminiOcrEngine
 import com.smartscan.reader.domain.ocr.HybridOcrCoordinator
 import com.smartscan.reader.domain.ocr.MlKitOcrEngine
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfImportHelper
+import com.smartscan.reader.domain.scanner.SignatureStore
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.share.IncomingShareHandler
 import com.smartscan.reader.domain.study.EnglishTextLessonImporter
@@ -73,6 +73,14 @@ class AppContainer(application: Application) {
         File(application.cacheDir, "tts_audio").apply { mkdirs() }
     }
 
+    val signaturesDir: File by lazy {
+        File(application.filesDir, "signatures").apply { mkdirs() }
+    }
+
+    val signatureStore: SignatureStore by lazy {
+        SignatureStore(signaturesDir = signaturesDir)
+    }
+
     val pdfBuilder: PdfBuilder by lazy { PdfBuilder() }
 
     val documentScannerHelper: DocumentScannerHelper by lazy { DocumentScannerHelper() }
@@ -110,13 +118,6 @@ class AppContainer(application: Application) {
 
     val appUpdateDownloader: AppUpdateDownloader by lazy {
         AppUpdateDownloader(updatesDir = updatesCacheDir)
-    }
-
-    val geminiOcrEngine: GeminiOcrEngine by lazy {
-        GeminiOcrEngine(
-            geminiApi = geminiClient,
-            settingsProvider = { settingsDataStore.getSettings() }
-        )
     }
 
     val aiVisionOcrEngine: AiVisionOcrEngine by lazy {

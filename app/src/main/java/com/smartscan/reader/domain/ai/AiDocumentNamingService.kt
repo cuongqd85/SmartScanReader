@@ -1,7 +1,7 @@
 package com.smartscan.reader.domain.ai
 
 import com.smartscan.reader.data.local.AppSettings
-import com.smartscan.reader.domain.ocr.GeminiOcrEngine
+import com.smartscan.reader.domain.ocr.OcrImageCompressor
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
 import com.smartscan.reader.domain.scanner.TitleNamingOptions
 import kotlinx.coroutines.Dispatchers
@@ -27,7 +27,7 @@ class AiDocumentNamingService(
     private val aiGateway: AiServiceGateway,
     private val settingsProvider: suspend () -> AppSettings,
     private val imageCompressor: (File) -> ByteArray = { file ->
-        GeminiOcrEngine.compressImageForGemini(file).jpegBytes
+        OcrImageCompressor.compressForVisionAi(file).jpegBytes
     }
 ) {
     suspend fun suggestNaming(
@@ -37,7 +37,9 @@ class AiDocumentNamingService(
         fallbackDateYyMmDd: String? = null
     ): Result<DocumentNamingRecommendation> = withContext(Dispatchers.IO) {
         val settings = settingsProvider()
-        if (!settings.namingUseAiWhenAvailable || !settings.hasAnyTextAiProvider) {
+        if (!settings.namingUseAiWhenAvailable ||
+            (!settings.hasAnyTextAiProvider && !settings.hasAnyVisionAiProvider)
+        ) {
             return@withContext Result.failure(
                 IllegalStateException("Chưa bật hoặc chưa cấu hình AI Provider để đặt tên.")
             )

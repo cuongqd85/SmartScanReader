@@ -95,7 +95,7 @@ class TranslationRepository(
             val cached = translationDao.getByHash(hashKey)
             if (cached != null && cached.translatedText.isNotBlank()) {
                 if (paragraphId != null) {
-                    ocrDao.updateParagraphTranslation(paragraphId, cached.translatedText)
+                    ocrDao.updateParagraphTranslationAndFts(paragraphId, cached.translatedText)
                 }
                 return@withContext Result.success(
                     TranslationResult(
@@ -120,7 +120,7 @@ class TranslationRepository(
                 )
             )
             if (paragraphId != null) {
-                ocrDao.updateParagraphTranslation(paragraphId, result.translatedText)
+                ocrDao.updateParagraphTranslationAndFts(paragraphId, result.translatedText)
             }
         }
     }

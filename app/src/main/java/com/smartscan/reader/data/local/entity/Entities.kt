@@ -2,6 +2,8 @@ package com.smartscan.reader.data.local.entity
 
 import androidx.room.Entity
 import androidx.room.ForeignKey
+import androidx.room.Fts4
+import androidx.room.FtsOptions
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -121,6 +123,17 @@ data class ParagraphEntity(
     val bboxTop: Float = 0f,
     val bboxRight: Float = 0f,
     val bboxBottom: Float = 0f
+)
+
+@Fts4(
+    tokenizer = FtsOptions.TOKENIZER_UNICODE61,
+    notIndexed = ["paragraphId"]
+)
+@Entity(tableName = "paragraphs_fts")
+data class ParagraphFtsEntity(
+    val paragraphId: String,
+    val normalizedText: String,
+    val normalizedTranslatedText: String
 )
 
 @Entity(

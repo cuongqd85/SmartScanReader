@@ -81,4 +81,19 @@ class DocumentLanguageDetectorTest {
         assertEquals(DocumentLanguage.UNKNOWN, DocumentLanguageDetector.detect("123456 7890 / 2026"))
         assertEquals(DocumentLanguage.UNKNOWN, DocumentLanguageDetector.detect("OK"))
     }
+
+    @Test
+    fun handlesNfdVietnameseStrongBreveHornCharsAndNoisyEnglishWords() {
+        val nfdVi = java.text.Normalizer.normalize("Tặng thưởng đường lối mở rộng", java.text.Normalizer.Form.NFD)
+        assertEquals(DocumentLanguage.VI, DocumentLanguageDetector.detect(nfdVi))
+
+        val englishWithNoisyTokens = "An engineer can do so much work to build a clean plan. Can you check so we finish?"
+        val enResult = DocumentLanguageDetector.analyze(englishWithNoisyTokens)
+        assertEquals(DocumentLanguage.EN, enResult.language)
+        assertTrue(enResult.englishScore > enResult.vietnameseScore)
+
+        // Substrings like "can", "an", "ban", "ma" inside English words must not trigger Vietnamese tokens.
+        val wordBoundaryEn = "The canon and another management banquet are discussed in this report for the team."
+        assertEquals(DocumentLanguage.EN, DocumentLanguageDetector.detect(wordBoundaryEn))
+    }
 }

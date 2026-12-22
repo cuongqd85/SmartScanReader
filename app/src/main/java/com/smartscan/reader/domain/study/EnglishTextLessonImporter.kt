@@ -689,7 +689,7 @@ class EnglishTextLessonImporter(
 
             documentDao.insertDocumentWithPages(document, pageEntities)
             if (allParagraphs.isNotEmpty()) {
-                ocrDao.upsertParagraphs(allParagraphs)
+                ocrDao.upsertParagraphsWithFts(allParagraphs)
             }
             if (allSentences.isNotEmpty()) {
                 ocrDao.upsertSentences(allSentences)

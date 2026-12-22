@@ -42,28 +42,35 @@ object DocumentLanguageDetector {
         'ỳ', 'ý', 'ỷ', 'ỹ', 'ỵ'
     )
 
-    private val VIETNAMESE_STRONG_CHARS = setOf('ă', 'đ', 'ơ', 'ư')
+    private val VIETNAMESE_STRONG_CHARS = setOf(
+        'ă', 'ằ', 'ắ', 'ẳ', 'ẵ', 'ặ',
+        'ơ', 'ờ', 'ớ', 'ở', 'ỡ', 'ợ',
+        'ư', 'ừ', 'ứ', 'ử', 'ữ', 'ự',
+        'đ'
+    )
 
     private val VIETNAMESE_WORDS = setOf(
         "cua", "va", "la", "trong", "voi", "duoc", "cac", "cho", "khong", "theo",
         "nay", "ve", "nhung", "nguoi", "tu", "den", "tai", "mot", "nhu", "khi",
-        "tren", "duoi", "sau", "truoc", "nhieu", "cac", "se", "da", "dang", "co",
-        "ngay", "thang", "nam", "so", "ve", "viec", "gui", "kinh", "thua", "ong",
+        "tren", "duoi", "sau", "truoc", "nhieu", "se", "da", "dang", "co",
+        "ngay", "thang", "nam", "viec", "gui", "kinh", "thua", "ong",
         "ba", "anh", "chi", "cong", "van", "quyet", "dinh", "thong", "bao", "cao",
-        "hop", "dong", "hoa", "don", "bien", "ban", "to", "trinh", "can", "cu",
-        "dieu", "khoan", "phe", "duyet", "du", "an", "ban", "giam", "doc", "ubnd",
-        "phong", "ban", "co", "quan", "nha", "nuoc", "xa", "hoi", "chu", "nghia",
-        "viet", "nam", "doc", "lap", "hanh", "phuc", "noi", "dung", "thoi", "gian",
-        "dia", "chi", "ky", "ten", "tong", "tien", "thanh", "toan"
+        "hop", "dong", "hoa", "don", "bien", "ban", "trinh", "cu",
+        "dieu", "khoan", "phe", "duyet", "du", "giam", "doc", "ubnd",
+        "phong", "quan", "nha", "nuoc", "xa", "hoi", "chu", "nghia",
+        "viet", "doc", "lap", "hanh", "phuc", "noi", "dung", "thoi", "gian",
+        "dia", "ky", "ten", "tong", "tien", "thanh", "toan"
     )
 
-    private val VIETNAMESE_PHRASES = listOf(
+    private val VIETNAMESE_PHRASE_REGEXES = listOf(
         "quyet dinh", "cong van", "thong bao", "bao cao", "hop dong",
         "hoa don", "bien ban", "to trinh", "can cu", "kinh gui",
         "phe duyet", "du an", "cong hoa xa hoi", "doc lap tu do",
-        "giam doc", "chủ tịch", "chu tich", "thoi gian", "so tien",
+        "giam doc", "chu tich", "thoi gian", "so tien",
         "ngay thang nam", "noi dung"
-    )
+    ).map { phrase ->
+        Regex("""(?<![\p{L}\p{N}])$phrase(?![\p{L}\p{N}])""")
+    }
 
     private val ENGLISH_STOP_WORDS = setOf(
         "the", "and", "of", "to", "in", "is", "that", "for", "with", "are",
@@ -83,12 +90,14 @@ object DocumentLanguageDetector {
     fun detect(text: String): DocumentLanguage = analyze(text).language
 
     fun analyze(text: String): LanguageDetectionResult {
-        val sample = text.trim().take(12_000)
-        if (sample.isEmpty()) {
+        val rawSample = text.trim().take(12_000)
+        if (rawSample.isEmpty()) {
             return LanguageDetectionResult(DocumentLanguage.UNKNOWN, 0f, 0f, 0f)
         }
 
-        val lower = sample.lowercase()
+        // Chuẩn hóa NFC trước khi kiểm tra ký tự dấu tiếng Việt (tránh chuỗi NFD từ macOS/PDF).
+        val sample = Normalizer.normalize(rawSample, Normalizer.Form.NFC)
+        val lower = sample.lowercase(java.util.Locale.ROOT)
         var letterCount = 0
         var viDiacriticCount = 0
         var viStrongCount = 0
@@ -124,8 +133,8 @@ object DocumentLanguageDetector {
         }
 
         var viPhraseHits = 0
-        for (phrase in VIETNAMESE_PHRASES) {
-            if (folded.contains(phrase)) viPhraseHits++
+        for (regex in VIETNAMESE_PHRASE_REGEXES) {
+            if (regex.containsMatchIn(folded)) viPhraseHits++
         }
 
         val totalTokens = tokens.size.toFloat()

@@ -1,5 +1,8 @@
 package com.smartscan.reader.domain.update
 
+import com.smartscan.reader.data.remote.SharedHttpClient
+import com.smartscan.reader.data.remote.SharedHttpClient.awaitResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -8,7 +11,6 @@ import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 
 @Serializable
 data class GitHubAssetDto(
@@ -77,7 +79,7 @@ class AppUpdateChecker(
             .build()
 
         try {
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.awaitResponse(request).use { response ->
                 val body = response.body?.string().orEmpty()
                 when (response.code) {
                     in 200..299 -> parseAndEvaluateRelease(
@@ -96,6 +98,8 @@ class AppUpdateChecker(
                     )
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: IOException) {
             UpdateCheckResult.Error("Không có kết nối mạng để kiểm tra cập nhật.")
         } catch (e: Exception) {
@@ -113,10 +117,7 @@ class AppUpdateChecker(
             explicitNulls = false
         }
 
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .build()
+        fun defaultHttpClient(): OkHttpClient = SharedHttpClient.forUpdateCheck()
 
         internal fun parseAndEvaluateRelease(
             bodyJson: String,

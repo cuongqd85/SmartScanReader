@@ -1,9 +1,13 @@
 package com.smartscan.reader.domain.ocr
 
+import java.util.Locale
+
 /**
- * Bộ tách câu thông minh tối ưu cho tài liệu tiếng Anh (và hỗ trợ tốt tiếng Việt có dấu).
+ * Bộ tách câu thông minh tối ưu cho tài liệu tiếng Anh và tiếng Việt có dấu.
  * Xử lý đúng:
- * - Các từ viết tắt phổ biến: Mr., Mrs., Ms., Dr., Prof., e.g., i.e., etc., vs., U.S., U.K., No., Fig., ...
+ * - Các từ viết tắt tiếng Anh: Mr., Mrs., Ms., Dr., Prof., e.g., i.e., etc., vs., U.S., U.K., No., Fig., ...
+ * - Các từ viết tắt tiếng Việt: TP., TS., ThS., GS., PGS., KS., BS., VD., Q., P., TX., TT., STT.
+ * - Tiêu đề đánh số & điều khoản: 1. Mở đầu, Điều 1. Phạm vi, Khoản 2. Hiệu lực...
  * - Chữ cái viết tắt đơn (J. K. Rowling, John F. Kennedy)
  * - Số thập phân & phiên bản (3.14, $19.99, v0.2.0)
  * - Dấu ba chấm (... và …)
@@ -12,16 +16,24 @@ package com.smartscan.reader.domain.ocr
 object SentenceSplitter {
 
     private val NON_BREAKING_ABBREVIATIONS = setOf(
-        // Danh xưng
+        // Danh xưng tiếng Anh
         "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "rev", "gen", "col", "lt", "sgt",
         "capt", "gov", "sen", "rep",
-        // Viết tắt học thuật / tham chiếu
+        // Viết tắt học thuật / tham chiếu tiếng Anh
         "e.g", "i.e", "etc", "vs", "no", "fig", "eq", "ref", "vol", "ch", "sec", "p", "pp",
         "ed", "al", "cf", "ca", "approx", "dept", "univ", "inc", "ltd", "co", "corp",
         // Tháng tiếng Anh
         "jan", "feb", "mar", "apr", "aug", "sept", "sep", "oct", "nov", "dec",
         // Quốc gia / học vị / giờ
-        "u.s", "u.k", "u.n", "e.u", "ph.d", "b.a", "m.a", "a.m", "p.m"
+        "u.s", "u.k", "u.n", "e.u", "ph.d", "b.a", "m.a", "a.m", "p.m",
+        // Viết tắt hành chính / học hàm / địa danh tiếng Việt
+        "tp", "ts", "ths", "gs", "pgs", "ks", "bs", "vd", "q", "tx", "tt", "stt"
+    )
+
+    private val NUMBERED_HEADING_PREFIXES = setOf(
+        "điều", "dieu", "khoản", "khoan", "mục", "muc", "chương", "chuong",
+        "phần", "phan", "bài", "bai", "đoạn", "doan",
+        "section", "chapter", "article", "clause", "rule", "item", "step", "part", "fig", "no"
     )
 
     private val CLOSING_QUOTES_AND_BRACKETS = setOf('"', '\'', '”', '’', '»', ')', ']', '}')
@@ -97,7 +109,7 @@ object SentenceSplitter {
                     continue
                 }
                 val tokenBeforePeriod = extractTokenBeforePeriod(text, i)
-                if (isAbbreviation(tokenBeforePeriod)) {
+                if (isAbbreviation(tokenBeforePeriod) || isNumberedHeadingPrefix(text, sentenceStart, i, tokenBeforePeriod)) {
                     i = endAfterClosers + 1
                     continue
                 }
@@ -149,11 +161,28 @@ object SentenceSplitter {
         return text.substring(start + 1, dotIndex)
     }
 
+    private fun isNumberedHeadingPrefix(
+        text: String,
+        sentenceStart: Int,
+        dotIndex: Int,
+        tokenBeforePeriod: String
+    ): Boolean {
+        val clean = tokenBeforePeriod.trim()
+        if (clean.isEmpty() || !clean.all { it.isDigit() || it == '.' }) return false
+        val tokenStart = (dotIndex - tokenBeforePeriod.length).coerceAtLeast(sentenceStart)
+        val prefixSlice = text.substring(sentenceStart, tokenStart).trim()
+        // Trường hợp đầu khổ/câu: "1. Mở đầu", "2.3. Kết quả"
+        if (prefixSlice.isEmpty()) return true
+        // Trường hợp điều khoản pháp lý/hành chính: "Điều 1. Phạm vi", "Khoản 2. Hiệu lực", "Section 3. Overview"
+        val prevWord = prefixSlice.takeLastWhile { it.isLetter() }.lowercase(Locale.ROOT)
+        return prevWord in NUMBERED_HEADING_PREFIXES
+    }
+
     private fun isAbbreviation(rawToken: String): Boolean {
         val token = rawToken.trim().trimStart(*OPENING_QUOTES_AND_BRACKETS.toCharArray())
         if (token.isEmpty()) return false
 
-        val lower = token.lowercase()
+        val lower = token.lowercase(Locale.ROOT)
         if (lower in NON_BREAKING_ABBREVIATIONS) return true
 
         // Chữ cái viết tắt tên riêng đơn lẻ: J. / F. / K.

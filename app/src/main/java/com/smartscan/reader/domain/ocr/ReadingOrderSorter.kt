@@ -15,17 +15,22 @@ object ReadingOrderSorter {
 
     private const val NARROW_MAX_WIDTH = 0.54f
     private const val GUTTER_TOLERANCE = 0.02f
+    private const val MIN_COLUMN_HEIGHT_RATIO = 0.22f
+    private const val MIN_OVERLAP_HEIGHT_RATIO = 0.06f
 
     fun sort(blocks: List<OcrBlock>): List<OcrBlock> {
-        val validBlocks = blocks.filter { it.text.isNotBlank() }
-        if (validBlocks.size <= 1) return validBlocks
+        val nonBlankBlocks = blocks.filter { it.text.isNotBlank() }
+        if (nonBlankBlocks.size <= 1) return nonBlankBlocks
 
-        // Nếu không có tọa độ hợp lệ (ví dụ engine không trả bbox), giữ nguyên thứ tự gốc.
-        if (validBlocks.any { !it.bbox.isValid }) {
-            return validBlocks
+        // Không hủy sắp xếp cả trang chỉ vì 1 block thiếu bbox:
+        // sắp xếp các block có bbox hợp lệ, giữ nguyên thứ tự gốc của các block thiếu bbox ở cuối.
+        val (validBlocks, invalidBlocks) = nonBlankBlocks.partition { it.bbox.isValid }
+        if (validBlocks.size <= 1) {
+            return validBlocks + invalidBlocks
         }
 
-        val splitX = findTwoColumnSplitX(validBlocks) ?: return sortSingleColumn(validBlocks)
+        val splitX = findTwoColumnSplitX(validBlocks)
+            ?: return sortSingleColumn(validBlocks) + invalidBlocks
 
         // Phân tách block chắn ngang (spanning: tiêu đề lớn, tóm tắt, chân trang) và block hẹp.
         val spanning = mutableListOf<OcrBlock>()
@@ -43,7 +48,7 @@ object ReadingOrderSorter {
 
         val sortedSpanning = sortSingleColumn(spanning)
         if (sortedSpanning.isEmpty()) {
-            return sortBand(narrow, splitX)
+            return sortBand(narrow, splitX) + invalidBlocks
         }
 
         // Cắt trang thành các dải dọc xen kẽ giữa các block toàn chiều ngang.
@@ -64,7 +69,7 @@ object ReadingOrderSorter {
             result.addAll(sortBand(remainingNarrow, splitX))
         }
 
-        return result
+        return result + invalidBlocks
     }
 
     private fun findTwoColumnSplitX(blocks: List<OcrBlock>): Float? {
@@ -85,8 +90,7 @@ object ReadingOrderSorter {
             val right = narrow.filter {
                 it.bbox.left >= candidate - GUTTER_TOLERANCE && it.bbox.centerX >= candidate
             }
-            if (left.isEmpty() || right.isEmpty()) continue
-            if (!hasVerticalOverlapPair(left, right)) continue
+            if (!isGenuineTwoColumnBand(left, right)) continue
 
             val straddle = narrow.count {
                 it.bbox.left < candidate - GUTTER_TOLERANCE &&
@@ -120,23 +124,41 @@ object ReadingOrderSorter {
         val leftCol = bandBlocks.filter { it.bbox.centerX < splitX }
         val rightCol = bandBlocks.filter { it.bbox.centerX >= splitX }
 
-        return if (leftCol.isNotEmpty() && rightCol.isNotEmpty() && hasVerticalOverlapPair(leftCol, rightCol)) {
+        return if (isGenuineTwoColumnBand(leftCol, rightCol)) {
             sortByTopThenLeft(leftCol) + sortByTopThenLeft(rightCol)
         } else {
             sortSingleColumn(bandBlocks)
         }
     }
 
-    private fun hasVerticalOverlapPair(leftCol: List<OcrBlock>, rightCol: List<OcrBlock>): Boolean {
+    /**
+     * Chỉ coi 1 dải là bố cục 2 cột thật khi đủ mật độ hoặc chiều cao cột,
+     * tránh header hành chính 2 bên (quốc hiệu / tên cơ quan ngắn ở đầu trang) làm hỏng thứ tự đọc.
+     */
+    private fun isGenuineTwoColumnBand(leftCol: List<OcrBlock>, rightCol: List<OcrBlock>): Boolean {
+        if (leftCol.isEmpty() || rightCol.isEmpty()) return false
+        val maxOverlap = maxVerticalOverlap(leftCol, rightCol)
+        if (maxOverlap <= 0.005f) return false
+
+        val hasMultiBlockColumns = leftCol.size >= 2 && rightCol.size >= 2
+        val leftHeight = leftCol.sumOf { it.bbox.height.toDouble() }.toFloat()
+        val rightHeight = rightCol.sumOf { it.bbox.height.toDouble() }.toFloat()
+        val hasTallColumns = leftHeight >= MIN_COLUMN_HEIGHT_RATIO &&
+            rightHeight >= MIN_COLUMN_HEIGHT_RATIO &&
+            maxOverlap >= MIN_OVERLAP_HEIGHT_RATIO
+
+        return hasMultiBlockColumns || hasTallColumns
+    }
+
+    private fun maxVerticalOverlap(leftCol: List<OcrBlock>, rightCol: List<OcrBlock>): Float {
+        var best = 0f
         for (l in leftCol) {
             for (r in rightCol) {
                 val overlap = min(l.bbox.bottom, r.bbox.bottom) - max(l.bbox.top, r.bbox.top)
-                if (overlap > 0.005f) {
-                    return true
-                }
+                if (overlap > best) best = overlap
             }
         }
-        return false
+        return best
     }
 
     private fun sortSingleColumn(blocks: List<OcrBlock>): List<OcrBlock> {

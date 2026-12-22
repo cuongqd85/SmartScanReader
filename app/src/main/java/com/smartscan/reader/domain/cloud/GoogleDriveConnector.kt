@@ -1,5 +1,8 @@
 package com.smartscan.reader.domain.cloud
 
+import com.smartscan.reader.data.remote.SharedHttpClient
+import com.smartscan.reader.data.remote.SharedHttpClient.awaitResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -15,7 +18,6 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
 /**
  * Lớp 2 — Google Drive API v3 Connector (scope `https://www.googleapis.com/auth/drive.file`).
@@ -42,7 +44,7 @@ class GoogleDriveConnector(
         codeVerifier: String,
         redirectUri: String
     ): Result<CloudTokenBundle> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val form = FormBody.Builder()
                 .add("client_id", clientId.trim())
                 .add("code", code.trim())
@@ -67,7 +69,7 @@ class GoogleDriveConnector(
         clientId: String,
         refreshToken: String
     ): Result<CloudTokenBundle> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             require(refreshToken.isNotBlank()) { "Thiếu refresh token của Google Drive." }
             val form = FormBody.Builder()
                 .add("client_id", clientId.trim())
@@ -88,7 +90,7 @@ class GoogleDriveConnector(
     }
 
     override suspend fun fetchAccountLabel(accessToken: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val req = Request.Builder()
                 .url("$apiBaseUrl/about?fields=user(displayName,emailAddress)")
                 .header("Authorization", "Bearer $accessToken")
@@ -106,7 +108,7 @@ class GoogleDriveConnector(
         accessToken: String,
         parentId: String?
     ): Result<List<CloudFolder>> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val effectiveParent = parentId?.trim()?.takeIf { it.isNotEmpty() } ?: "root"
             val queryClause = "mimeType='$FOLDER_MIME_TYPE' and trashed=false and '${escapeDriveQuery(effectiveParent)}' in parents"
             val folders = mutableListOf<CloudFolder>()
@@ -141,7 +143,7 @@ class GoogleDriveConnector(
         accessToken: String,
         folderName: String
     ): Result<CloudFolder> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val cleanName = folderName.trim().ifBlank { provider.defaultFolderName }
             val query = "mimeType='$FOLDER_MIME_TYPE' and trashed=false and 'root' in parents and name='${escapeDriveQuery(cleanName)}'"
             val searchUrl = "$apiBaseUrl/files?q=${urlEncode(query)}&fields=${urlEncode("files(id,name)")}&pageSize=5"
@@ -153,7 +155,7 @@ class GoogleDriveConnector(
             val searchBody = executeForBody(searchReq, "Không thể tìm thư mục Google Drive")
             val existing = json.decodeFromString<GDriveFileListResponse>(searchBody).files.firstOrNull()
             if (existing != null) {
-                return@runCatching CloudFolder(id = existing.id, name = existing.name, path = existing.name)
+                return@suspendRunCatching CloudFolder(id = existing.id, name = existing.name, path = existing.name)
             }
 
             val metadata = GDriveFileMetadata(
@@ -178,7 +180,7 @@ class GoogleDriveConnector(
         remoteFileName: String,
         targetFolder: CloudFolder?
     ): Result<CloudUploadResult> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             require(pdfFile.exists() && pdfFile.length() > 0L) {
                 "Tệp PDF nguồn không tồn tại hoặc đang rỗng."
             }
@@ -196,7 +198,7 @@ class GoogleDriveConnector(
                 parents = folder?.id?.takeIf { it.isNotBlank() }?.let { listOf(it) }
             )
 
-            fun performUpload(meta: GDriveFileMetadata): GDriveFileItem =
+            suspend fun performUpload(meta: GDriveFileMetadata): GDriveFileItem =
                 if (pdfFile.length() <= MULTIPART_THRESHOLD_BYTES) {
                     uploadMultipart(accessToken, meta, pdfFile)
                 } else {
@@ -229,7 +231,7 @@ class GoogleDriveConnector(
         }
     }
 
-    private fun uploadMultipart(
+    private suspend fun uploadMultipart(
         accessToken: String,
         metadata: GDriveFileMetadata,
         pdfFile: File
@@ -249,7 +251,7 @@ class GoogleDriveConnector(
         return json.decodeFromString(body)
     }
 
-    private fun uploadResumable(
+    private suspend fun uploadResumable(
         accessToken: String,
         metadata: GDriveFileMetadata,
         pdfFile: File
@@ -262,7 +264,7 @@ class GoogleDriveConnector(
             .header("X-Upload-Content-Length", pdfFile.length().toString())
             .post(metadataJson.toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        val sessionUrl = httpClient.newCall(initReq).execute().use { resp ->
+        val sessionUrl = httpClient.awaitResponse(initReq).use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw CloudApiException(
@@ -283,8 +285,8 @@ class GoogleDriveConnector(
         return json.decodeFromString(putBody)
     }
 
-    private fun executeForBody(request: Request, errorPrefix: String): String {
-        httpClient.newCall(request).execute().use { response ->
+    private suspend fun executeForBody(request: Request, errorPrefix: String): String {
+        httpClient.awaitResponse(request).use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val hint = if (response.code == 401) {
@@ -299,6 +301,14 @@ class GoogleDriveConnector(
             }
             return raw
         }
+    }
+
+    private inline fun <T> suspendRunCatching(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
     }
 
     private fun escapeDriveQuery(raw: String): String = raw.replace("\\", "\\\\").replace("'", "\\'")
@@ -354,10 +364,6 @@ class GoogleDriveConnector(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val PDF_MEDIA_TYPE = PDF_MIME_TYPE.toMediaType()
 
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(90, TimeUnit.SECONDS)
-            .build()
+        fun defaultHttpClient(): OkHttpClient = SharedHttpClient.forCloud()
     }
 }

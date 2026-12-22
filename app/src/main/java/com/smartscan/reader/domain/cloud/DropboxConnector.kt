@@ -1,5 +1,7 @@
 package com.smartscan.reader.domain.cloud
 
+import com.smartscan.reader.data.remote.SharedHttpClient.awaitResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -52,7 +54,7 @@ class DropboxConnector(
         codeVerifier: String,
         redirectUri: String
     ): Result<CloudTokenBundle> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val form = FormBody.Builder()
                 .add("client_id", clientId.trim())
                 .add("code", code.trim())
@@ -77,7 +79,7 @@ class DropboxConnector(
         clientId: String,
         refreshToken: String
     ): Result<CloudTokenBundle> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             require(refreshToken.isNotBlank()) { "Thiếu refresh token của Dropbox." }
             val form = FormBody.Builder()
                 .add("client_id", clientId.trim())
@@ -98,7 +100,7 @@ class DropboxConnector(
     }
 
     override suspend fun fetchAccountLabel(accessToken: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val req = Request.Builder()
                 .url("$apiBaseUrl/users/get_current_account")
                 .header("Authorization", "Bearer $accessToken")
@@ -117,7 +119,7 @@ class DropboxConnector(
         accessToken: String,
         parentId: String?
     ): Result<List<CloudFolder>> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val normalizedPath = normalizeFolderPath(parentId.orEmpty(), allowEmptyRoot = true)
             val initPayload = buildJsonObject {
                 put("path", normalizedPath)
@@ -169,7 +171,7 @@ class DropboxConnector(
         accessToken: String,
         folderName: String
     ): Result<CloudFolder> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val path = normalizeFolderPath(folderName, allowEmptyRoot = false)
             val payload = buildJsonObject {
                 put("path", path)
@@ -180,20 +182,20 @@ class DropboxConnector(
                 .header("Authorization", "Bearer $accessToken")
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            httpClient.newCall(req).execute().use { resp ->
+            httpClient.awaitResponse(req).use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
                     val meta = json.parseToJsonElement(raw).jsonObject["metadata"] as? JsonObject
                     val createdPath = meta?.get("path_display")?.jsonPrimitive?.contentOrNull ?: path
                     val createdName = meta?.get("name")?.jsonPrimitive?.contentOrNull
                         ?: createdPath.substringAfterLast('/')
-                    return@runCatching CloudFolder(id = createdPath, name = createdName, path = createdPath)
+                    return@suspendRunCatching CloudFolder(id = createdPath, name = createdName, path = createdPath)
                 }
                 if (resp.code == 409) {
                     val conflictKind = classifyDropboxFolderConflict(raw)
                     if (conflictKind == FolderConflictKind.EXISTING_FOLDER) {
                         val displayName = path.substringAfterLast('/')
-                        return@runCatching CloudFolder(id = path, name = displayName, path = path)
+                        return@suspendRunCatching CloudFolder(id = path, name = displayName, path = path)
                     }
                     if (conflictKind == FolderConflictKind.EXISTING_FILE) {
                         throw CloudApiException(
@@ -244,7 +246,7 @@ class DropboxConnector(
         remoteFileName: String,
         targetFolder: CloudFolder?
     ): Result<CloudUploadResult> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             require(pdfFile.exists() && pdfFile.length() > 0L) {
                 "Tệp PDF nguồn không tồn tại hoặc đang rỗng."
             }
@@ -278,7 +280,7 @@ class DropboxConnector(
         }
     }
 
-    private fun uploadSingleShot(
+    private suspend fun uploadSingleShot(
         accessToken: String,
         dropboxPath: String,
         pdfFile: File
@@ -299,7 +301,7 @@ class DropboxConnector(
         return executeForBody(req, "Tải PDF lên Dropbox thất bại")
     }
 
-    private fun uploadChunkedSession(
+    private suspend fun uploadChunkedSession(
         accessToken: String,
         dropboxPath: String,
         pdfFile: File
@@ -383,8 +385,8 @@ class DropboxConnector(
         }
     }
 
-    private fun executeForBody(request: Request, errorPrefix: String): String {
-        httpClient.newCall(request).execute().use { response ->
+    private suspend fun executeForBody(request: Request, errorPrefix: String): String {
+        httpClient.awaitResponse(request).use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val isExpiredAuth = response.code == 401 || raw.contains("expired_access_token", ignoreCase = true)
@@ -401,6 +403,14 @@ class DropboxConnector(
             }
             return raw
         }
+    }
+
+    private inline fun <T> suspendRunCatching(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
     }
 
     private fun normalizeFolderPath(raw: String, allowEmptyRoot: Boolean): String {

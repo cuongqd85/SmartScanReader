@@ -185,12 +185,15 @@ object AiConfigPortability {
         replaceExisting: Boolean = false
     ): ProviderMergeResult {
         if (replaceExisting) {
+            val usedIds = mutableSetOf<String>()
             val replaced = importedBundle.providers.mapIndexed { idx, p ->
+                val safeId = if (p.id.isNotBlank() && p.id !in usedIds) p.id else UUID.randomUUID().toString()
+                usedIds.add(safeId)
                 AiProviderConfig(
-                    id = p.id.ifBlank { UUID.randomUUID().toString() },
+                    id = safeId,
                     type = p.type,
                     displayName = p.displayName.trim().ifEmpty { p.type.displayName },
-                    baseUrl = p.baseUrl.trim().ifEmpty { p.type.defaultBaseUrl },
+                    baseUrl = p.baseUrl.trim().ifEmpty { p.type.defaultBaseUrl }.trimEnd('/'),
                     encryptedApiKey = encryptKey(p.apiKey.trim()),
                     selectedModel = p.selectedModel.trim(),
                     audioModel = p.audioModel.trim(),
@@ -282,10 +285,15 @@ object AiConfigPortability {
         val random = SecureRandom()
         val salt = ByteArray(SALT_BYTES).also { random.nextBytes(it) }
         val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
+        val plainBytes = plainJson.toByteArray(Charsets.UTF_8)
         val secretKey = deriveAesKey(password, salt, PBKDF2_ITERATIONS)
-        val cipher = Cipher.getInstance(CIPHER_ALGORITHM)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
-        val ciphertext = cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8))
+        val ciphertext = try {
+            val cipher = Cipher.getInstance(CIPHER_ALGORITHM)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.doFinal(plainBytes)
+        } finally {
+            plainBytes.fill(0)
+        }
 
         val encoder = Base64.getEncoder().withoutPadding()
         val envelope = AiConfigExportEnvelope(
@@ -302,7 +310,13 @@ object AiConfigPortability {
     }
 
     private fun decryptEnvelopeJson(envelope: AiConfigExportEnvelope, password: String): String {
-        val decoder = Base64.getDecoder()
+        require(envelope.kdf == KDF_ALGORITHM) {
+            "Thuật toán dẫn xuất khóa (${envelope.kdf}) không được hỗ trợ."
+        }
+        require(envelope.cipher == CIPHER_ALGORITHM) {
+            "Thuật toán mã hóa (${envelope.cipher}) không được hỗ trợ."
+        }
+        val decoder = Base64.getMimeDecoder()
         val salt = decoder.decode(envelope.saltBase64)
         val iv = decoder.decode(envelope.ivBase64)
         val ciphertext = decoder.decode(envelope.ciphertextBase64)
@@ -322,9 +336,18 @@ object AiConfigPortability {
     }
 
     private fun deriveAesKey(password: String, salt: ByteArray, iterations: Int): SecretKeySpec {
-        val spec = PBEKeySpec(password.toCharArray(), salt, iterations, KEY_BITS)
-        val factory = SecretKeyFactory.getInstance(KDF_ALGORITHM)
-        val keyBytes = factory.generateSecret(spec).encoded
-        return SecretKeySpec(keyBytes, "AES")
+        val chars = password.toCharArray()
+        val spec = PBEKeySpec(chars, salt, iterations, KEY_BITS)
+        val keyBytes = try {
+            SecretKeyFactory.getInstance(KDF_ALGORITHM).generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            chars.fill('\u0000')
+        }
+        return try {
+            SecretKeySpec(keyBytes, "AES")
+        } finally {
+            keyBytes.fill(0)
+        }
     }
 }

@@ -305,7 +305,7 @@ class RoomLibraryBackupPort(
         database.withTransaction {
             database.documentDao().upsertDocument(document)
             if (pages.isNotEmpty()) database.documentDao().upsertPages(pages)
-            if (paragraphs.isNotEmpty()) database.ocrDao().upsertParagraphs(paragraphs)
+            if (paragraphs.isNotEmpty()) database.ocrDao().upsertParagraphsWithFts(paragraphs)
             if (sentences.isNotEmpty()) database.ocrDao().upsertSentences(sentences)
         }
     }

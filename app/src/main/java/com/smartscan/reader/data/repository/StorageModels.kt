@@ -3,6 +3,8 @@ package com.smartscan.reader.data.repository
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageSize
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.StampBitmapRenderer
+import com.smartscan.reader.domain.scanner.StampPlacement
 import java.io.File
 
 data class RenderedPageData(
@@ -35,6 +37,12 @@ interface PageImageProcessor {
     fun rotateImageFile(sourceFile: File, destinationFile: File, clockwise: Boolean): ImageSize
     fun readImageSize(file: File): ImageSize
     fun autoDeskewIfNeeded(file: File, outputFile: File = file): Float = 0f
+    fun compositeStampOnPage(
+        baseFile: File,
+        stampFile: File,
+        outputFile: File,
+        placement: StampPlacement
+    ): ImageSize = error("Chưa hỗ trợ đóng dấu/ký tên trên processor này.")
 }
 
 object DefaultPageImageProcessor : PageImageProcessor {
@@ -60,5 +68,19 @@ object DefaultPageImageProcessor : PageImageProcessor {
 
     override fun autoDeskewIfNeeded(file: File, outputFile: File): Float {
         return ImageFilterProcessor.autoDeskewFileIfNeeded(file = file, outputFile = outputFile)
+    }
+
+    override fun compositeStampOnPage(
+        baseFile: File,
+        stampFile: File,
+        outputFile: File,
+        placement: StampPlacement
+    ): ImageSize {
+        return StampBitmapRenderer.compositeStampOnImageFile(
+            baseImageFile = baseFile,
+            stampFile = stampFile,
+            outputFile = outputFile,
+            placement = placement
+        )
     }
 }

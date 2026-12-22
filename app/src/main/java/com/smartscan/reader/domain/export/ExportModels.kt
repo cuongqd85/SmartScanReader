@@ -50,6 +50,21 @@ data class ExportPageData(
     val paragraphs: List<ParagraphWithSentences>
 )
 
+object ExportTranslationHelper {
+    /**
+     * Lấy bản dịch của khổ văn: ưu tiên `paragraph.translatedText`,
+     * nếu chưa có thì tự ghép các bản dịch từng câu (`SentenceEntity.translatedText`).
+     */
+    fun resolveParagraphTranslation(item: ParagraphWithSentences): String? {
+        val direct = item.paragraph.translatedText?.trim()?.takeIf { it.isNotEmpty() }
+        if (direct != null) return direct
+        val fromSentences = item.sentences
+            .sortedBy { it.orderIndex }
+            .mapNotNull { it.translatedText?.trim()?.takeIf { t -> t.isNotEmpty() } }
+        return if (fromSentences.isNotEmpty()) fromSentences.joinToString(" ") else null
+    }
+}
+
 object ExportFileNameHelper {
     private val INVALID_CHARS_REGEX = Regex("""[\\/:*?"<>|\p{Cntrl}]+""")
     private val MULTI_SPACE_REGEX = Regex("""\s+""")

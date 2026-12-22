@@ -13,8 +13,11 @@ import com.smartscan.reader.domain.scanner.ImageQualityResult
 import com.smartscan.reader.domain.scanner.ImageSize
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
+import com.smartscan.reader.domain.scanner.PageRangeParser
 import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfWriterBackend
+import com.smartscan.reader.domain.scanner.StampLayoutCalculator
+import com.smartscan.reader.domain.scanner.StampPlacement
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -167,6 +170,26 @@ class DocumentRepositoryTest {
             }
         }
 
+        override suspend fun decrementPageIndicesAfter(documentId: String, deletedIndex: Int) {
+            pagesFlow.value = pagesFlow.value.map {
+                if (it.documentId == documentId && it.pageIndex > deletedIndex) {
+                    it.copy(pageIndex = it.pageIndex - 1)
+                } else {
+                    it
+                }
+            }
+        }
+
+        override suspend fun shiftPageIndicesFrom(documentId: String, fromIndex: Int, shiftBy: Int) {
+            pagesFlow.value = pagesFlow.value.map {
+                if (it.documentId == documentId && it.pageIndex >= fromIndex) {
+                    it.copy(pageIndex = it.pageIndex + shiftBy)
+                } else {
+                    it
+                }
+            }
+        }
+
         override suspend fun updatePageImageAndFilter(
             pageId: String,
             imagePath: String,
@@ -267,6 +290,17 @@ class DocumentRepositoryTest {
         }
 
         override fun readImageSize(file: File): ImageSize = ImageSize(1000, 1400)
+
+        override fun compositeStampOnPage(
+            baseFile: File,
+            stampFile: File,
+            outputFile: File,
+            placement: StampPlacement
+        ): ImageSize {
+            outputFile.parentFile?.mkdirs()
+            outputFile.writeText("${baseFile.readText()}+STAMP(${stampFile.readText()})")
+            return ImageSize(1000, 1400)
+        }
     }
 
     private fun createRepo(
@@ -797,5 +831,143 @@ class DocumentRepositoryTest {
         repo.deletePage(doc.id, pages.first().id).getOrThrow()
         assertFalse(File(pages.first().originalImagePath).exists())
         assertEquals(2, docDir.walkTopDown().filter { it.isFile && it.extension == "jpg" }.count())
+    }
+
+    @Test
+    fun pageRangeParserParsesFormatsAndRejectsInvalidInputs() {
+        assertEquals(listOf(0, 1, 2, 4), PageRangeParser.parseToZeroBasedIndices("1-3, 5", 6).getOrThrow())
+        assertEquals(listOf(0, 1, 3, 4), PageRangeParser.parseToZeroBasedIndices("4–5; 1-2, 2", 6).getOrThrow())
+        assertEquals("1-3, 5", PageRangeParser.formatZeroBasedIndices(listOf(0, 1, 2, 4)))
+        assertTrue(PageRangeParser.parseToZeroBasedIndices("", 5).isFailure)
+        assertTrue(PageRangeParser.parseToZeroBasedIndices("0-2", 5).isFailure)
+        assertTrue(PageRangeParser.parseToZeroBasedIndices("1-6", 5).isFailure)
+        assertTrue(PageRangeParser.parseToZeroBasedIndices("4-2", 5).isFailure)
+        assertTrue(PageRangeParser.parseToZeroBasedIndices("abc", 5).isFailure)
+    }
+
+    @Test
+    fun insertPagesAtPlacesNewPagesBeforeMiddleAndEndAndReindexesCleanly() = runTest {
+        val dao = FakeDocumentDao()
+        val repo = createRepo(dao = dao)
+        val doc = repo.saveScannedDocument(
+            title = "Gốc",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("A".toByteArray()) },
+                { ByteArrayInputStream("B".toByteArray()) }
+            )
+        ).getOrThrow()
+
+        // Chèn vào đầu (index 0)
+        val afterStart = repo.insertPagesAt(
+            documentId = doc.id,
+            insertIndex = 0,
+            pageStreamProviders = listOf({ ByteArrayInputStream("TOP".toByteArray()) })
+        ).getOrThrow()
+        assertEquals(listOf(0, 1, 2), afterStart.map { it.pageIndex })
+        assertEquals(listOf("TOP", "A", "B"), afterStart.map { File(it.imagePath).readText() })
+        assertEquals(afterStart.first().imagePath, repo.getDocumentById(doc.id)?.coverImagePath)
+
+        // Chèn vào giữa (index 2 -> sau "A")
+        val afterMid = repo.insertPagesAt(
+            documentId = doc.id,
+            insertIndex = 2,
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("M1".toByteArray()) },
+                { ByteArrayInputStream("M2".toByteArray()) }
+            )
+        ).getOrThrow()
+        assertEquals(listOf(0, 1, 2, 3, 4), afterMid.map { it.pageIndex })
+        assertEquals(listOf("TOP", "A", "M1", "M2", "B"), afterMid.map { File(it.imagePath).readText() })
+        assertEquals(5, repo.getDocumentById(doc.id)?.pageCount)
+    }
+
+    @Test
+    fun splitDocumentSupportsKeepSourceAndRemoveFromSource() = runTest {
+        val dao = FakeDocumentDao()
+        val repo = createRepo(dao = dao)
+        val doc = repo.saveScannedDocument(
+            title = "Báo cáo dài",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("P1".toByteArray()) },
+                { ByteArrayInputStream("P2".toByteArray()) },
+                { ByteArrayInputStream("P3".toByteArray()) },
+                { ByteArrayInputStream("P4".toByteArray()) }
+            ),
+            folderName = "Công việc"
+        ).getOrThrow()
+
+        // Tách giữ nguyên bản gốc
+        val keptSplit = repo.splitDocument(
+            sourceDocumentId = doc.id,
+            selectedPageIndices = listOf(0, 2),
+            newTitle = "Bản tách giữ gốc",
+            removeFromSource = false
+        ).getOrThrow()
+        assertEquals(2, keptSplit.pageCount)
+        assertEquals("Công việc", keptSplit.folderName)
+        assertEquals(listOf("P1", "P3"), repo.getPages(keptSplit.id).map { File(it.imagePath).readText() })
+        assertEquals(4, repo.getDocumentById(doc.id)?.pageCount)
+
+        // Không cho phép xóa toàn bộ trang khỏi tài liệu gốc
+        assertTrue(
+            repo.splitDocument(
+                sourceDocumentId = doc.id,
+                selectedPageIndices = listOf(0, 1, 2, 3),
+                newTitle = "All",
+                removeFromSource = true
+            ).isFailure
+        )
+
+        // Tách và xóa khỏi bản gốc
+        val movedSplit = repo.splitDocument(
+            sourceDocumentId = doc.id,
+            selectedPageIndices = listOf(1, 3),
+            newTitle = "Bản tách cắt",
+            removeFromSource = true
+        ).getOrThrow()
+        assertEquals(listOf("P2", "P4"), repo.getPages(movedSplit.id).map { File(it.imagePath).readText() })
+        val remaining = repo.getPages(doc.id)
+        assertEquals(listOf(0, 1), remaining.map { it.pageIndex })
+        assertEquals(listOf("P1", "P3"), remaining.map { File(it.imagePath).readText() })
+        assertEquals(2, repo.getDocumentById(doc.id)?.pageCount)
+    }
+
+    @Test
+    fun stampLayoutAndApplyRestorePreserveOriginalImagePath() = runTest {
+        val rect = StampLayoutCalculator.computeStampRectPx(
+            placement = StampPlacement(normCenterX = 0.99f, normCenterY = 0.99f, normWidth = 0.30f),
+            stampAspectRatio = 2.0f,
+            pageWidthPx = 1000,
+            pageHeightPx = 1400
+        )
+        assertEquals(300f, rect.width, 0.1f)
+        assertEquals(150f, rect.height, 0.1f)
+        assertTrue(rect.right <= 1000f && rect.bottom <= 1400f && rect.left >= 0f && rect.top >= 0f)
+
+        val dao = FakeDocumentDao()
+        val repo = createRepo(dao = dao)
+        val doc = repo.saveScannedDocument(
+            title = "Hợp đồng",
+            pageStreamProviders = listOf({ ByteArrayInputStream("RAW_CONTRACT".toByteArray()) }),
+            initialFilter = PageFilter.ORIGINAL
+        ).getOrThrow()
+        val p1 = repo.getPages(doc.id).single()
+        val stampFile = tempFolder.newFile("sig.png").apply { writeText("SIG_DATA") }
+
+        val stamped = repo.applyStampToPage(
+            documentId = doc.id,
+            pageId = p1.id,
+            stampImageFile = stampFile,
+            placement = StampPlacement(0.7f, 0.8f, 0.3f)
+        ).getOrThrow()
+        assertEquals(p1.originalImagePath, stamped.originalImagePath)
+        assertNotEquals(stamped.originalImagePath, stamped.imagePath)
+        assertEquals("RAW_CONTRACT", File(stamped.originalImagePath).readText())
+        assertEquals("RAW_CONTRACT+STAMP(SIG_DATA)", File(stamped.imagePath).readText())
+
+        val restored = repo.restoreOriginalPage(doc.id, p1.id).getOrThrow()
+        assertEquals(restored.originalImagePath, restored.imagePath)
+        assertEquals("RAW_CONTRACT", File(restored.imagePath).readText())
+        assertFalse(File(stamped.imagePath).exists())
     }
 }

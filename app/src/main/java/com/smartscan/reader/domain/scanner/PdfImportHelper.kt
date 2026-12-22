@@ -127,6 +127,64 @@ class PdfImportHelper(
         }
     }
 
+    /**
+     * Render các trang từ một file PDF bất kỳ ra danh sách ảnh JPEG tạm để chèn vào tài liệu đang mở.
+     */
+    suspend fun renderPdfToTempJpegFiles(
+        sourceUri: Uri,
+        tempDir: File,
+        maxRenderDimension: Int = DEFAULT_MAX_RENDER_DIMENSION,
+        jpegQuality: Int = DEFAULT_IMPORT_JPEG_QUALITY,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): List<File> = withContext(Dispatchers.IO) {
+        if (!tempDir.exists()) tempDir.mkdirs()
+        val tempPdf = File(tempDir, "source_${UUID.randomUUID().toString().take(8)}.pdf")
+        val safeQuality = jpegQuality.coerceIn(70, 100)
+        val renderedFiles = mutableListOf<File>()
+        try {
+            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                FileOutputStream(tempPdf).use { output ->
+                    input.copyTo(output)
+                    output.flush()
+                }
+            } ?: error("Không thể mở file PDF đã chọn")
+            check(tempPdf.exists() && tempPdf.length() > 0L) {
+                "File PDF đã chọn rỗng hoặc không hợp lệ"
+            }
+
+            ParcelFileDescriptor.open(tempPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    val total = renderer.pageCount
+                    check(total > 0) { "File PDF không có trang nào" }
+                    for (index in 0 until total) {
+                        onProgress(index + 1, total)
+                        renderer.openPage(index).use { pdfPage ->
+                            val scale = calculateRenderScale(pdfPage.width, pdfPage.height, maxRenderDimension)
+                            val targetW = (pdfPage.width * scale).roundToInt().coerceAtLeast(1)
+                            val targetH = (pdfPage.height * scale).roundToInt().coerceAtLeast(1)
+                            val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                            try {
+                                Canvas(bitmap).drawColor(Color.WHITE)
+                                pdfPage.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                val outFile = File(tempDir, "insert_page_${index + 1}.jpg")
+                                ImageFilterProcessor.writeBitmapAtomically(bitmap, outFile, jpegQuality = safeQuality)
+                                renderedFiles.add(outFile)
+                            } finally {
+                                if (!bitmap.isRecycled) bitmap.recycle()
+                            }
+                        }
+                    }
+                }
+            }
+            renderedFiles
+        } catch (e: Throwable) {
+            renderedFiles.forEach { it.delete() }
+            throw e
+        } finally {
+            tempPdf.delete()
+        }
+    }
+
     private fun resolveDisplayName(resolver: ContentResolver, uri: Uri): String? {
         return try {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->

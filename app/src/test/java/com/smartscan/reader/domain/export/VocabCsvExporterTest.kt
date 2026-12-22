@@ -81,4 +81,17 @@ class VocabCsvExporterTest {
         assertEquals(0xBF.toByte(), bytes[2])
         assertTrue(file.readText(Charsets.UTF_8).contains("có mặt ở khắp nơi"))
     }
+
+    @Test
+    fun neutralizesFormulaInjectionAndSanitizesFilename() {
+        assertEquals("'=SUM(A1:A2)", VocabCsvExporter.escapeCsvField("=SUM(A1:A2)"))
+        assertEquals("'+cmd|' /C calc'!A0", VocabCsvExporter.escapeCsvField("+cmd|' /C calc'!A0"))
+        assertEquals("'-2+3", VocabCsvExporter.escapeCsvField("-2+3"))
+        assertEquals("\"'@HYPERLINK(\"\"x\"\")\"", VocabCsvExporter.escapeCsvField("@HYPERLINK(\"x\")"))
+        assertEquals("'\tfoo", VocabCsvExporter.escapeCsvField("\tfoo"))
+        assertEquals("normal", VocabCsvExporter.escapeCsvField("normal"))
+
+        assertEquals("evil.csv", VocabCsvExporter.sanitizeCsvFileName("../../etc/evil"))
+        assertEquals("my_vocab.csv", VocabCsvExporter.sanitizeCsvFileName("my:vocab?.csv"))
+    }
 }

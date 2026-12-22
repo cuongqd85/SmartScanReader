@@ -22,10 +22,19 @@ class TextNormalizerTest {
     }
 
     @Test
-    fun joinsVietnameseHyphenatedWordsAcrossLineBreaks() {
-        val raw = "Đây là phương-\npháp học mới rất hiệu-\nquả."
+    fun preservesVietnameseHyphenatedCompoundWordsAcrossLineBreaks() {
+        val raw = "Đây là phương-\npháp học mới về kinh tế-\nxã hội rất hiệu-\nquả."
         assertEquals(
-            "Đây là phươngpháp học mới rất hiệuquả.",
+            "Đây là phương-pháp học mới về kinh tế-xã hội rất hiệu-quả.",
+            TextNormalizer.normalizeParagraph(raw)
+        )
+    }
+
+    @Test
+    fun preservesCommonEnglishHyphenatedPrefixesAcrossLineBreaks() {
+        val raw = "A well-\nknown, long-\nterm, self-\ntaught and non-\nprofit approach for an exam-\nple."
+        assertEquals(
+            "A well-known, long-term, self-taught and non-profit approach for an example.",
             TextNormalizer.normalizeParagraph(raw)
         )
     }

@@ -6,13 +6,16 @@ import com.smartscan.reader.data.local.dao.DocumentDao
 import com.smartscan.reader.data.local.dao.DocumentOcrTextRow
 import com.smartscan.reader.data.local.dao.DocumentPageStatsRow
 import com.smartscan.reader.data.local.dao.OcrDao
+import com.smartscan.reader.data.local.dao.OcrSearchTrigger
 import com.smartscan.reader.data.local.dao.ParagraphSearchRow
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.local.entity.OcrSource
 import com.smartscan.reader.data.local.entity.OcrStatus
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.ParagraphEntity
+import com.smartscan.reader.data.local.entity.ParagraphFtsEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
+import com.smartscan.reader.domain.search.VietnameseSearchNormalizer
 import com.smartscan.reader.domain.ocr.NormalizedRect
 import com.smartscan.reader.domain.ocr.OcrBlock
 import com.smartscan.reader.domain.ocr.OcrPageResult
@@ -92,6 +95,8 @@ class OcrRepositoryTest {
         }
         override suspend fun deletePageById(pageId: String) {}
         override suspend fun updatePageIndex(pageId: String, pageIndex: Int) {}
+        override suspend fun decrementPageIndicesAfter(documentId: String, deletedIndex: Int) {}
+        override suspend fun shiftPageIndicesFrom(documentId: String, fromIndex: Int, shiftBy: Int) {}
         override suspend fun updatePageImageAndFilter(
             pageId: String,
             imagePath: String,
@@ -135,11 +140,20 @@ class OcrRepositoryTest {
         private val paragraphs = MutableStateFlow<List<ParagraphEntity>>(emptyList())
         private val sentences = MutableStateFlow<List<SentenceEntity>>(emptyList())
 
+        private val ftsEntries = mutableMapOf<String, ParagraphFtsEntity>()
+
         override fun observeParagraphs(pageId: String): Flow<List<ParagraphEntity>> =
             paragraphs.map { list -> list.filter { it.pageId == pageId }.sortedBy { it.orderIndex } }
 
         override suspend fun getParagraphsForPage(pageId: String): List<ParagraphEntity> =
             paragraphs.value.filter { it.pageId == pageId }.sortedBy { it.orderIndex }
+
+        override suspend fun getParagraphsForDocument(documentId: String): List<ParagraphEntity> {
+            val pageOrder = documentDao.getPagesByDocument(documentId).associate { it.id to it.pageIndex }
+            return paragraphs.value
+                .filter { it.pageId in pageOrder }
+                .sortedWith(compareBy({ pageOrder[it.pageId] ?: 0 }, { it.orderIndex }))
+        }
 
         override suspend fun getParagraphById(paragraphId: String): ParagraphEntity? =
             paragraphs.value.firstOrNull { it.id == paragraphId }
@@ -149,10 +163,23 @@ class OcrRepositoryTest {
             this.paragraphs.value = this.paragraphs.value.filterNot { it.id in ids } + paragraphs
         }
 
+        override suspend fun insertParagraphFts(entries: List<ParagraphFtsEntity>) {
+            entries.forEach { ftsEntries[it.paragraphId] = it }
+        }
+
+        override suspend fun deleteParagraphFts(paragraphId: String) {
+            ftsEntries.remove(paragraphId)
+        }
+
+        override suspend fun deleteParagraphFtsByIds(paragraphIds: List<String>) {
+            paragraphIds.forEach { ftsEntries.remove(it) }
+        }
+
         override suspend fun deleteParagraphsForPage(pageId: String) {
             val removedIds = paragraphs.value.filter { it.pageId == pageId }.map { it.id }.toSet()
             paragraphs.value = paragraphs.value.filterNot { it.pageId == pageId }
             sentences.value = sentences.value.filterNot { it.paragraphId in removedIds }
+            removedIds.forEach { ftsEntries.remove(it) }
         }
 
         override suspend fun updateParagraphText(paragraphId: String, text: String) {
@@ -185,6 +212,15 @@ class OcrRepositoryTest {
 
         override suspend fun getSentencesForPage(pageId: String): List<SentenceEntity> =
             observeSentencesForPage(pageId).first()
+
+        override suspend fun getSentencesForDocument(documentId: String): List<SentenceEntity> {
+            val pageOrder = documentDao.getPagesByDocument(documentId).associate { it.id to it.pageIndex }
+            val pOrder = paragraphs.value.filter { it.pageId in pageOrder }
+                .associate { it.id to ((pageOrder[it.pageId] ?: 0) to it.orderIndex) }
+            return sentences.value
+                .filter { it.paragraphId in pOrder }
+                .sortedWith(compareBy({ pOrder[it.paragraphId]?.first ?: 0 }, { pOrder[it.paragraphId]?.second ?: 0 }, { it.orderIndex }))
+        }
 
         override suspend fun getSentencesForParagraph(paragraphId: String): List<SentenceEntity> =
             sentences.value.filter { it.paragraphId == paragraphId }.sortedBy { it.orderIndex }
@@ -231,8 +267,56 @@ class OcrRepositoryTest {
                 }
             }
 
+        override fun observeOcrSearchTrigger(): Flow<OcrSearchTrigger> =
+            combine(documentDao.pages, paragraphs) { pageList, pList ->
+                OcrSearchTrigger(
+                    donePages = pageList.count { it.ocrStatus == OcrStatus.DONE },
+                    paragraphCount = pList.size,
+                    translatedCount = pList.count { it.translatedText != null }
+                )
+            }
+
+        override suspend fun searchParagraphsFts(
+            ftsQuery: String,
+            selectedFolder: String?,
+            uncategorizedSentinel: String,
+            limit: Int
+        ): List<ParagraphSearchRow> {
+            val terms = ftsQuery.split(Regex("\\s+"))
+                .map { it.trim('"', '*') }
+                .filter { it.isNotEmpty() }
+            val allPages = documentDao.pages.value.associateBy { it.id }
+            return paragraphs.value.mapNotNull { p ->
+                val page = allPages[p.pageId] ?: return@mapNotNull null
+                val doc = documentDao.getDocumentById(page.documentId)
+                val folder = doc?.folderName ?: "English"
+                val folderMatches = selectedFolder == null ||
+                    (selectedFolder == uncategorizedSentinel && folder.isEmpty()) ||
+                    folder.equals(selectedFolder, ignoreCase = true)
+                if (!folderMatches) return@mapNotNull null
+                val entry = ftsEntries[p.id] ?: ParagraphFtsEntity(
+                    paragraphId = p.id,
+                    normalizedText = VietnameseSearchNormalizer.foldForSearch(p.text),
+                    normalizedTranslatedText = VietnameseSearchNormalizer.foldForSearch(p.translatedText.orEmpty())
+                )
+                val haystack = "${entry.normalizedText} ${entry.normalizedTranslatedText}"
+                if (!terms.all { haystack.contains(it) }) return@mapNotNull null
+                ParagraphSearchRow(
+                    paragraphId = p.id,
+                    documentId = page.documentId,
+                    documentTitle = doc?.title ?: "Doc ${page.documentId}",
+                    folderName = folder,
+                    pageIndex = page.pageIndex,
+                    text = p.text,
+                    translatedText = p.translatedText
+                )
+            }.take(limit)
+        }
+
         override suspend fun searchParagraphs(
             escapedQuery: String,
+            selectedFolder: String?,
+            uncategorizedSentinel: String,
             limit: Int
         ): List<ParagraphSearchRow> {
             val rawQuery = escapedQuery
@@ -242,14 +326,20 @@ class OcrRepositoryTest {
             val allPages = documentDao.pages.value.associateBy { it.id }
             return paragraphs.value.mapNotNull { p ->
                 val page = allPages[p.pageId] ?: return@mapNotNull null
+                val doc = documentDao.getDocumentById(page.documentId)
+                val folder = doc?.folderName ?: "English"
+                val folderMatches = selectedFolder == null ||
+                    (selectedFolder == uncategorizedSentinel && folder.isEmpty()) ||
+                    folder.equals(selectedFolder, ignoreCase = true)
+                if (!folderMatches) return@mapNotNull null
                 val matches = p.text.contains(rawQuery, ignoreCase = true) ||
                     (p.translatedText?.contains(rawQuery, ignoreCase = true) == true)
                 if (!matches) return@mapNotNull null
                 ParagraphSearchRow(
                     paragraphId = p.id,
                     documentId = page.documentId,
-                    documentTitle = "Doc ${page.documentId}",
-                    folderName = "English",
+                    documentTitle = doc?.title ?: "Doc ${page.documentId}",
+                    folderName = folder,
                     pageIndex = page.pageIndex,
                     text = p.text,
                     translatedText = p.translatedText
@@ -562,5 +652,67 @@ class OcrRepositoryTest {
         assertTrue(duplicateAttempt.exceptionOrNull() is OcrAlreadyRunningException)
         gate.complete(Unit)
         assertTrue(firstJob.await().isSuccess)
+    }
+
+    @Test
+    fun searchContentMatchesVietnameseAccentedUnaccentedAndFiltersFolderInSql() = runTest {
+        val docDao = InMemoryDocumentDao()
+        val ocrDao = InMemoryOcrDao(docDao)
+        docDao.upsertDocument(
+            DocumentEntity(
+                id = "d-work",
+                title = "Công văn 125",
+                pdfPath = "/tmp/a.pdf",
+                coverImagePath = "/tmp/a.jpg",
+                pageCount = 1,
+                sourceType = "SCAN",
+                folderName = "Công việc",
+                createdAt = 100L,
+                updatedAt = 100L
+            )
+        )
+        docDao.upsertDocument(
+            DocumentEntity(
+                id = "d-none",
+                title = "Ghi chú lẻ",
+                pdfPath = "/tmp/b.pdf",
+                coverImagePath = "/tmp/b.jpg",
+                pageCount = 1,
+                sourceType = "SCAN",
+                folderName = "",
+                createdAt = 100L,
+                updatedAt = 100L
+            )
+        )
+        docDao.upsertPage(createTempPage("d-work", "pw1", 0))
+        docDao.upsertPage(createTempPage("d-none", "pn1", 0))
+
+        ocrDao.upsertParagraphsWithFts(
+            listOf(
+                ParagraphEntity("pw-p1", "pw1", 0, "Ban hành QUYẾT ĐỊNH phê duyệt dự án nâng cấp."),
+                ParagraphEntity("pn-p1", "pn1", 0, "Ghi chú về quyết định chi tiêu nội bộ.")
+            )
+        )
+        val repo = OcrRepository(
+            documentDao = docDao,
+            ocrDao = ocrDao,
+            ocrRunner = object : OcrRunner {
+                override suspend fun recognize(imageFile: File, mode: OcrMode): Result<OcrPageResult> =
+                    error("not used")
+            },
+            settingsProvider = { AppSettings() }
+        )
+
+        val allHits = repo.searchContent("quyet dinh")
+        assertEquals(2, allHits.size)
+
+        val workOnly = repo.searchContent("quyết định", selectedFolder = "Công việc")
+        assertEquals(listOf("d-work"), workOnly.map { it.documentId })
+
+        val uncategorizedOnly = repo.searchContent(
+            rawQuery = "quyet dinh",
+            selectedFolder = com.smartscan.reader.ui.library.FOLDER_FILTER_UNCATEGORIZED
+        )
+        assertEquals(listOf("d-none"), uncategorizedOnly.map { it.documentId })
     }
 }

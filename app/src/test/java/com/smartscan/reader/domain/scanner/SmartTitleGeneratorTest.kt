@@ -80,4 +80,60 @@ class SmartTitleGeneratorTest {
         assertFalse(title.contains('?'))
         assertEquals("Báo cáo Kết quả Tháng 12 (21-12-2026)", title)
     }
+
+    @Test
+    fun smartTitleV2ExcludesNonDocNumbersKeepsAccentedSummaryAndValidatesDates() {
+        val ts = fixedTimestamp(2026, 12, 21)
+
+        // Loại trừ Mã số, Số ĐT, Số TK, Số nhà, Số lượng khỏi số hiệu văn bản.
+        val nonDocNumberBlocks = listOf(
+            OcrBlock("Mã số: 0102030405", NormalizedRect(0.1f, 0.05f, 0.8f, 0.09f)),
+            OcrBlock("Số ĐT: 0912345678", NormalizedRect(0.1f, 0.10f, 0.8f, 0.14f)),
+            OcrBlock("Số TK: 123456789", NormalizedRect(0.1f, 0.15f, 0.8f, 0.19f)),
+            OcrBlock("Số nhà: 45 Nguyễn Trãi", NormalizedRect(0.1f, 0.20f, 0.8f, 0.24f)),
+            OcrBlock("Số lượng: 12 bộ", NormalizedRect(0.1f, 0.25f, 0.8f, 0.29f)),
+            OcrBlock("Số liệu kinh tế quý 4", NormalizedRect(0.1f, 0.30f, 0.8f, 0.35f))
+        )
+        val nonDocResult = SmartTitleGenerator.extractSmartTitleV2(
+            nonDocNumberBlocks,
+            ts,
+            TitleNamingOptions(stripAccents = false)
+        )
+        assertFalse(nonDocResult.isOfficialDocument)
+        assertEquals("", nonDocResult.docNumber)
+        assertEquals("261221_Số nhà 45 Nguyễn Trãi", nonDocResult.title)
+
+        // Giữ nguyên "Phong cách..." và "So sánh..." (không xóa nhầm như "Phòng"/"Sở").
+        val agencyLookalike = listOf(
+            OcrBlock("Phong cách làm việc mới", NormalizedRect(0.1f, 0.10f, 0.8f, 0.16f)),
+            OcrBlock("So sánh hiệu năng thiết bị", NormalizedRect(0.1f, 0.18f, 0.8f, 0.24f))
+        )
+        val lookalikeResult = SmartTitleGenerator.extractSmartTitleV2(
+            agencyLookalike,
+            ts,
+            TitleNamingOptions(stripAccents = false)
+        )
+        assertEquals("261221_Phong cách làm việc mới", lookalikeResult.title)
+
+        // Giữ đúng dấu tiếng Việt sau "Về việc" khi stripAccents = false
+        val officialBlocks = listOf(
+            OcrBlock("Sở Giáo dục và Đào tạo", NormalizedRect(0.1f, 0.05f, 0.5f, 0.10f)),
+            OcrBlock("Số: 125/QĐ-UBND", NormalizedRect(0.1f, 0.11f, 0.5f, 0.15f)),
+            OcrBlock("Ngày: 2026-11-05", NormalizedRect(0.55f, 0.11f, 0.9f, 0.15f)),
+            OcrBlock("Về việc phê duyệt kế hoạch năm học", NormalizedRect(0.1f, 0.18f, 0.9f, 0.24f))
+        )
+        val officialAccented = SmartTitleGenerator.extractSmartTitleV2(
+            officialBlocks,
+            ts,
+            TitleNamingOptions(stripAccents = false)
+        )
+        assertTrue(officialAccented.isOfficialDocument)
+        assertEquals("261105_QD_125_Phê duyệt kế hoạch năm học", officialAccented.title)
+
+        // Kiểm tra LocalDate hợp lệ & hỗ trợ ISO / English dates
+        assertEquals(null, SmartTitleGenerator.extractVietnameseDateYyMmDd("Ngày 31/02/2026"))
+        assertEquals("261221", SmartTitleGenerator.extractVietnameseDateYyMmDd("Issued on 2026-12-21"))
+        assertEquals("261221", SmartTitleGenerator.extractVietnameseDateYyMmDd("Date: 21 Dec 2026"))
+        assertEquals("261221", SmartTitleGenerator.extractVietnameseDateYyMmDd("December 21, 2026"))
+    }
 }

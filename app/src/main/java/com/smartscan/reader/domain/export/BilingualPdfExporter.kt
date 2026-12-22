@@ -17,6 +17,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+enum class BilingualTextRole {
+    TITLE,
+    SUBTITLE,
+    SECTION,
+    ENGLISH,
+    VIETNAMESE,
+    PLACEHOLDER
+}
+
 sealed interface BilingualPdfElement {
     val topPt: Float
     val heightPt: Float
@@ -43,7 +52,11 @@ sealed interface BilingualPdfElement {
         val translationTopPt: Float,
         val translationHeightPt: Float,
         override val topPt: Float,
-        override val heightPt: Float
+        override val heightPt: Float,
+        val isContinuation: Boolean = false,
+        val showEnglish: Boolean = true,
+        val showTranslation: Boolean = true,
+        val headerLabel: String = "KHỔ $number"
     ) : BilingualPdfElement
 }
 
@@ -54,6 +67,10 @@ data class BilingualPdfPageLayout(
 
 /**
  * Bộ dàn trang A4 cho PDF Song ngữ Anh – Việt (thuần Kotlin để unit test trên JVM).
+ * - Tự tách các khổ văn dài vượt 1 trang A4 thành các phần tiếp nối (`isContinuation = true`)
+ *   để bản dịch tiếng Việt không bao giờ bị cắt cụt ngoài lề giấy.
+ * - Ngăn rớt tiêu đề `"Trang X"` mồ côi cuối trang.
+ * - Đồng bộ chính xác `BilingualTextRole` & chiều rộng giữa bước đo và bước vẽ.
  */
 object BilingualPdfLayoutPlanner {
     const val PAGE_WIDTH_PT = PdfLayoutCalculator.A4_SHORT_PT
@@ -68,14 +85,24 @@ object BilingualPdfLayoutPlanner {
     const val SECTION_FONT_SIZE_PT = 10.5f
     const val ENGLISH_FONT_SIZE_PT = 10.5f
     const val VIETNAMESE_FONT_SIZE_PT = 10f
+    const val PLACEHOLDER_FONT_SIZE_PT = 9.5f
     const val LABEL_FONT_SIZE_PT = 8f
     const val FOOTER_FONT_SIZE_PT = 8.5f
+
+    const val TITLE_LINE_MULT = 1.2f
+    const val SUBTITLE_LINE_MULT = 1.2f
+    const val SECTION_LINE_MULT = 1.15f
+    const val BODY_LINE_MULT = 1.32f
 
     const val CARD_PADDING_H_PT = 12f
     const val CARD_PADDING_V_PT = 8f
     const val ACCENT_BAR_WIDTH_PT = 3f
     const val PAIR_GAP_PT = 5f
     const val BLOCK_SPACING_PT = 12f
+
+    const val ENGLISH_INNER_WIDTH_PT = CONTENT_WIDTH_PT - 2f
+    const val SECTION_INNER_WIDTH_PT = CONTENT_WIDTH_PT - 16f
+    const val TRANSLATION_INNER_WIDTH_PT = CONTENT_WIDTH_PT - ACCENT_BAR_WIDTH_PT - CARD_PADDING_H_PT * 2f
 
     const val MISSING_TRANSLATION_PLACEHOLDER = "Chưa có bản dịch tiếng Việt cho khổ này."
 
@@ -85,9 +112,36 @@ object BilingualPdfLayoutPlanner {
         pages: List<ExportPageData>,
         measureTextHeight: (text: String, widthPt: Float, fontSizePt: Float, isBold: Boolean) -> Float
     ): List<BilingualPdfPageLayout> {
+        return planWithRoles(
+            documentTitle = documentTitle,
+            subtitle = subtitle,
+            pages = pages,
+            measureByRole = { text, widthPt, role ->
+                val (fontSize, isBold) = when (role) {
+                    BilingualTextRole.TITLE -> TITLE_FONT_SIZE_PT to true
+                    BilingualTextRole.SUBTITLE -> SUBTITLE_FONT_SIZE_PT to false
+                    BilingualTextRole.SECTION -> SECTION_FONT_SIZE_PT to true
+                    BilingualTextRole.ENGLISH -> ENGLISH_FONT_SIZE_PT to false
+                    BilingualTextRole.VIETNAMESE -> VIETNAMESE_FONT_SIZE_PT to false
+                    BilingualTextRole.PLACEHOLDER -> PLACEHOLDER_FONT_SIZE_PT to false
+                }
+                measureTextHeight(text, widthPt, fontSize, isBold)
+            },
+            splitTextToFit = null
+        )
+    }
+
+    fun planWithRoles(
+        documentTitle: String,
+        subtitle: String,
+        pages: List<ExportPageData>,
+        measureByRole: (text: String, widthPt: Float, role: BilingualTextRole) -> Float,
+        splitTextToFit: ((text: String, widthPt: Float, role: BilingualTextRole, maxHeightPt: Float) -> Pair<String, String>)? = null
+    ): List<BilingualPdfPageLayout> {
         val outputPages = mutableListOf<BilingualPdfPageLayout>()
         var currentElements = mutableListOf<BilingualPdfElement>()
         val maxBottomY = PAGE_HEIGHT_PT - MARGIN_BOTTOM_PT
+        val fullPageUsableH = (maxBottomY - MARGIN_TOP_PT).coerceAtLeast(120f)
         var cursorY = MARGIN_TOP_PT
 
         fun flushPage() {
@@ -103,9 +157,17 @@ object BilingualPdfLayoutPlanner {
             }
         }
 
+        fun splitChunk(text: String, widthPt: Float, role: BilingualTextRole, maxHeightPt: Float): Pair<String, String> {
+            val safeMaxH = maxHeightPt.coerceAtLeast(18f)
+            if (splitTextToFit != null) {
+                return splitTextToFit(text, widthPt, role, safeMaxH)
+            }
+            return splitByBinarySearch(text, widthPt, role, safeMaxH, measureByRole)
+        }
+
         // Header tài liệu ở đầu trang 1
-        val titleHeight = measureTextHeight(documentTitle, CONTENT_WIDTH_PT, TITLE_FONT_SIZE_PT, true)
-        val subtitleHeight = measureTextHeight(subtitle, CONTENT_WIDTH_PT, SUBTITLE_FONT_SIZE_PT, false)
+        val titleHeight = measureByRole(documentTitle, CONTENT_WIDTH_PT, BilingualTextRole.TITLE)
+        val subtitleHeight = measureByRole(subtitle, CONTENT_WIDTH_PT, BilingualTextRole.SUBTITLE)
         val headerHeight = titleHeight + 4f + subtitleHeight + 12f
         currentElements.add(
             BilingualPdfElement.DocumentHeader(
@@ -117,26 +179,27 @@ object BilingualPdfLayoutPlanner {
         )
         cursorY += headerHeight + 12f
 
-        val englishInnerWidth = CONTENT_WIDTH_PT - 2f
-        val translationInnerWidth = CONTENT_WIDTH_PT - ACCENT_BAR_WIDTH_PT - CARD_PADDING_H_PT * 2f
-
+        val headerLabelH = LABEL_FONT_SIZE_PT + 4f
         var globalParagraphNumber = 0
+
         pages.forEach { exportPage ->
             if (exportPage.paragraphs.isEmpty()) return@forEach
 
             val sectionLabel = "Trang ${exportPage.page.pageIndex + 1}"
-            val sectionHeight = measureTextHeight(sectionLabel, CONTENT_WIDTH_PT, SECTION_FONT_SIZE_PT, true) + 10f
+            val sectionHeight = measureByRole(sectionLabel, SECTION_INNER_WIDTH_PT, BilingualTextRole.SECTION) + 10f
 
             // Bảo đảm nhãn "Trang X" không đứng mồ côi cuối trang mà không có khổ đầu tiên đi kèm.
-            val firstParagraph = exportPage.paragraphs.first().paragraph
-            val firstEngH = measureTextHeight(firstParagraph.text, englishInnerWidth, ENGLISH_FONT_SIZE_PT, false)
-            val firstViText = firstParagraph.translatedText?.takeIf { it.isNotBlank() }
-                ?: MISSING_TRANSLATION_PLACEHOLDER
-            val firstViH = measureTextHeight(firstViText, translationInnerWidth, VIETNAMESE_FONT_SIZE_PT, false)
-            val firstEstimatedPairH = LABEL_FONT_SIZE_PT + 4f + firstEngH + PAIR_GAP_PT +
-                (firstViH + CARD_PADDING_V_PT * 2f)
+            val firstItem = exportPage.paragraphs.first()
+            val firstEngText = firstItem.paragraph.text.trim()
+            val firstViResolved = ExportTranslationHelper.resolveParagraphTranslation(firstItem)
+            val firstViRole = if (firstViResolved != null) BilingualTextRole.VIETNAMESE else BilingualTextRole.PLACEHOLDER
+            val firstViDisplay = firstViResolved ?: MISSING_TRANSLATION_PLACEHOLDER
+            val firstEngH = measureByRole(firstEngText, ENGLISH_INNER_WIDTH_PT, BilingualTextRole.ENGLISH)
+            val firstViH = measureByRole(firstViDisplay, TRANSLATION_INNER_WIDTH_PT, firstViRole)
+            val firstEstimatedPairH = headerLabelH + firstEngH + PAIR_GAP_PT + (firstViH + CARD_PADDING_V_PT * 2f)
 
-            if (cursorY + sectionHeight + minOf(firstEstimatedPairH, 120f) > maxBottomY &&
+            val minRequiredForFirst = minOf(firstEstimatedPairH, 120f)
+            if (cursorY + sectionHeight + 8f + minRequiredForFirst > maxBottomY &&
                 currentElements.any { it !is BilingualPdfElement.DocumentHeader }
             ) {
                 flushPage()
@@ -154,46 +217,209 @@ object BilingualPdfLayoutPlanner {
             exportPage.paragraphs.forEach { item ->
                 globalParagraphNumber++
                 val engText = item.paragraph.text.trim()
-                val viText = item.paragraph.translatedText?.trim()?.takeIf { it.isNotEmpty() }
-
+                val viText = ExportTranslationHelper.resolveParagraphTranslation(item)
+                val viRole = if (viText != null) BilingualTextRole.VIETNAMESE else BilingualTextRole.PLACEHOLDER
                 val displayVi = viText ?: MISSING_TRANSLATION_PLACEHOLDER
-                val headerLabelH = LABEL_FONT_SIZE_PT + 4f
-                val engH = measureTextHeight(engText, englishInnerWidth, ENGLISH_FONT_SIZE_PT, false)
-                val viTextH = measureTextHeight(displayVi, translationInnerWidth, VIETNAMESE_FONT_SIZE_PT, false)
+
+                val engH = measureByRole(engText, ENGLISH_INNER_WIDTH_PT, BilingualTextRole.ENGLISH)
+                val viTextH = measureByRole(displayVi, TRANSLATION_INNER_WIDTH_PT, viRole)
                 val viCardH = viTextH + CARD_PADDING_V_PT * 2f
                 val pairTotalH = headerLabelH + engH + PAIR_GAP_PT + viCardH
 
-                if (cursorY + pairTotalH > maxBottomY && currentElements.isNotEmpty()) {
-                    // Chỉ ngắt trang khi có nội dung trước đó (tránh tạo trang trắng cho 1 khổ siêu dài).
-                    val onlyHeader = currentElements.size == 1 && currentElements.first() is BilingualPdfElement.DocumentHeader
-                    if (!onlyHeader) {
+                // Nếu cả cặp vừa trên 1 trang nhưng không vừa phần còn lại -> sang trang mới.
+                if (pairTotalH <= fullPageUsableH) {
+                    if (cursorY + pairTotalH > maxBottomY && currentElements.isNotEmpty()) {
                         flushPage()
+                    }
+                    val pairTop = cursorY
+                    val engTop = pairTop + headerLabelH
+                    val viTop = engTop + engH + PAIR_GAP_PT
+                    currentElements.add(
+                        BilingualPdfElement.ParagraphPair(
+                            number = globalParagraphNumber,
+                            englishText = engText,
+                            vietnameseText = viText,
+                            englishTopPt = engTop,
+                            englishHeightPt = engH,
+                            translationTopPt = viTop,
+                            translationHeightPt = viCardH,
+                            topPt = pairTop,
+                            heightPt = pairTotalH,
+                            isContinuation = false,
+                            showEnglish = true,
+                            showTranslation = true,
+                            headerLabel = "KHỔ $globalParagraphNumber"
+                        )
+                    )
+                    cursorY += pairTotalH + BLOCK_SPACING_PT
+                    return@forEach
+                }
+
+                // Khổ dài hơn 1 trang A4 -> tách thành các phần tiếp nối an toàn, không bao giờ cắt cụt bản dịch.
+                var remainingEng = engText
+                var remainingVi = displayVi
+                var firstChunkEmitted = false
+
+                // 1. Xả dần toàn bộ phần tiếng Anh
+                while (remainingEng.isNotEmpty()) {
+                    var availableH = maxBottomY - cursorY - headerLabelH
+                    if (availableH < 48f && currentElements.isNotEmpty()) {
+                        flushPage()
+                        availableH = maxBottomY - cursorY - headerLabelH
+                    }
+                    val fullEngH = measureByRole(remainingEng, ENGLISH_INNER_WIDTH_PT, BilingualTextRole.ENGLISH)
+                    val (engChunk, engRest) = if (fullEngH <= availableH) {
+                        remainingEng to ""
+                    } else {
+                        splitChunk(remainingEng, ENGLISH_INNER_WIDTH_PT, BilingualTextRole.ENGLISH, availableH)
+                    }
+                    val chunkH = measureByRole(engChunk, ENGLISH_INNER_WIDTH_PT, BilingualTextRole.ENGLISH)
+
+                    // Nếu chỉ còn 1 mẩu ngắn và phần đầu của bản dịch tiếng Việt cũng vừa trang này -> ghép chung
+                    val fullRestViH = measureByRole(remainingVi, TRANSLATION_INNER_WIDTH_PT, viRole)
+                    val restViCardH = fullRestViH + CARD_PADDING_V_PT * 2f
+                    if (engRest.isEmpty() && headerLabelH + chunkH + PAIR_GAP_PT + restViCardH <= maxBottomY - cursorY) {
+                        val pairTop = cursorY
+                        val engTop = pairTop + headerLabelH
+                        val viTop = engTop + chunkH + PAIR_GAP_PT
+                        val totalH = headerLabelH + chunkH + PAIR_GAP_PT + restViCardH
+                        currentElements.add(
+                            BilingualPdfElement.ParagraphPair(
+                                number = globalParagraphNumber,
+                                englishText = engChunk,
+                                vietnameseText = if (viText != null) remainingVi else null,
+                                englishTopPt = engTop,
+                                englishHeightPt = chunkH,
+                                translationTopPt = viTop,
+                                translationHeightPt = restViCardH,
+                                topPt = pairTop,
+                                heightPt = totalH,
+                                isContinuation = firstChunkEmitted,
+                                showEnglish = true,
+                                showTranslation = true,
+                                headerLabel = if (firstChunkEmitted) "KHỔ $globalParagraphNumber (tiếp)" else "KHỔ $globalParagraphNumber"
+                            )
+                        )
+                        cursorY += totalH + BLOCK_SPACING_PT
+                        remainingEng = ""
+                        remainingVi = ""
+                        firstChunkEmitted = true
+                        break
+                    }
+
+                    val pairTop = cursorY
+                    val engTop = pairTop + headerLabelH
+                    val totalH = headerLabelH + chunkH
+                    currentElements.add(
+                        BilingualPdfElement.ParagraphPair(
+                            number = globalParagraphNumber,
+                            englishText = engChunk,
+                            vietnameseText = null,
+                            englishTopPt = engTop,
+                            englishHeightPt = chunkH,
+                            translationTopPt = engTop + chunkH,
+                            translationHeightPt = 0f,
+                            topPt = pairTop,
+                            heightPt = totalH,
+                            isContinuation = firstChunkEmitted,
+                            showEnglish = true,
+                            showTranslation = false,
+                            headerLabel = if (firstChunkEmitted) "KHỔ $globalParagraphNumber (tiếp)" else "KHỔ $globalParagraphNumber"
+                        )
+                    )
+                    firstChunkEmitted = true
+                    remainingEng = engRest
+                    if (remainingEng.isNotEmpty()) {
+                        flushPage()
+                    } else {
+                        cursorY += totalH + PAIR_GAP_PT
                     }
                 }
 
-                val pairTop = cursorY
-                val engTop = pairTop + headerLabelH
-                val viTop = engTop + engH + PAIR_GAP_PT
-                currentElements.add(
-                    BilingualPdfElement.ParagraphPair(
-                        number = globalParagraphNumber,
-                        englishText = engText,
-                        vietnameseText = viText,
-                        englishTopPt = engTop,
-                        englishHeightPt = engH,
-                        translationTopPt = viTop,
-                        translationHeightPt = viCardH,
-                        topPt = pairTop,
-                        heightPt = pairTotalH
+                // 2. Xả dần toàn bộ phần bản dịch tiếng Việt
+                while (remainingVi.isNotEmpty()) {
+                    var availableCardH = maxBottomY - cursorY - headerLabelH
+                    if (availableCardH < CARD_PADDING_V_PT * 2f + 28f && currentElements.isNotEmpty()) {
+                        flushPage()
+                        availableCardH = maxBottomY - cursorY - headerLabelH
+                    }
+                    val maxViTextH = (availableCardH - CARD_PADDING_V_PT * 2f).coerceAtLeast(18f)
+                    val fullViH = measureByRole(remainingVi, TRANSLATION_INNER_WIDTH_PT, viRole)
+                    val (viChunk, viRest) = if (fullViH <= maxViTextH) {
+                        remainingVi to ""
+                    } else {
+                        splitChunk(remainingVi, TRANSLATION_INNER_WIDTH_PT, viRole, maxViTextH)
+                    }
+                    val chunkTextH = measureByRole(viChunk, TRANSLATION_INNER_WIDTH_PT, viRole)
+                    val chunkCardH = chunkTextH + CARD_PADDING_V_PT * 2f
+                    val pairTop = cursorY
+                    val totalH = headerLabelH + chunkCardH
+                    currentElements.add(
+                        BilingualPdfElement.ParagraphPair(
+                            number = globalParagraphNumber,
+                            englishText = "",
+                            vietnameseText = if (viText != null) viChunk else null,
+                            englishTopPt = pairTop + headerLabelH,
+                            englishHeightPt = 0f,
+                            translationTopPt = pairTop + headerLabelH,
+                            translationHeightPt = chunkCardH,
+                            topPt = pairTop,
+                            heightPt = totalH,
+                            isContinuation = true,
+                            showEnglish = false,
+                            showTranslation = true,
+                            headerLabel = "KHỔ $globalParagraphNumber • BẢN DỊCH (tiếp)"
+                        )
                     )
-                )
-                cursorY += pairTotalH + BLOCK_SPACING_PT
+                    remainingVi = viRest
+                    if (remainingVi.isNotEmpty()) {
+                        flushPage()
+                    } else {
+                        cursorY += totalH + BLOCK_SPACING_PT
+                    }
+                }
             }
             cursorY += 4f
         }
 
         flushPage()
         return outputPages
+    }
+
+    private fun splitByBinarySearch(
+        text: String,
+        widthPt: Float,
+        role: BilingualTextRole,
+        maxHeightPt: Float,
+        measureByRole: (text: String, widthPt: Float, role: BilingualTextRole) -> Float
+    ): Pair<String, String> {
+        val clean = text.trim()
+        if (clean.isEmpty()) return "" to ""
+        var low = 1
+        var high = clean.length
+        var best = 1
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val h = measureByRole(clean.substring(0, mid), widthPt, role)
+            if (h <= maxHeightPt) {
+                best = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        if (best >= clean.length) return clean to ""
+        // Ưu tiên cắt ở ranh giới khoảng trắng để không tách đôi từ.
+        val slice = clean.substring(0, best)
+        val lastSpace = slice.lastIndexOf(' ')
+        val cut = if (lastSpace >= best / 2) lastSpace else best
+        val head = clean.substring(0, cut).trimEnd()
+        val tail = clean.substring(cut).trimStart()
+        return if (head.isEmpty()) {
+            clean.substring(0, best) to clean.substring(best).trimStart()
+        } else {
+            head to tail
+        }
     }
 }
 
@@ -250,7 +476,7 @@ class AndroidBilingualPdfBackend : BilingualPdfBackend {
         }
         val placeholderPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = COLOR_MUTED
-            textSize = BilingualPdfLayoutPlanner.VIETNAMESE_FONT_SIZE_PT - 0.5f
+            textSize = BilingualPdfLayoutPlanner.PLACEHOLDER_FONT_SIZE_PT
             typeface = sansItalic
         }
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -275,7 +501,16 @@ class AndroidBilingualPdfBackend : BilingualPdfBackend {
             style = Paint.Style.FILL
         }
 
-        fun buildStaticLayout(text: String, paint: TextPaint, widthPt: Float, lineMult: Float = 1.32f): StaticLayout {
+        fun paintAndLineMultFor(role: BilingualTextRole): Pair<TextPaint, Float> = when (role) {
+            BilingualTextRole.TITLE -> titlePaint to BilingualPdfLayoutPlanner.TITLE_LINE_MULT
+            BilingualTextRole.SUBTITLE -> subtitlePaint to BilingualPdfLayoutPlanner.SUBTITLE_LINE_MULT
+            BilingualTextRole.SECTION -> sectionPaint to BilingualPdfLayoutPlanner.SECTION_LINE_MULT
+            BilingualTextRole.ENGLISH -> englishPaint to BilingualPdfLayoutPlanner.BODY_LINE_MULT
+            BilingualTextRole.VIETNAMESE -> vietnamesePaint to BilingualPdfLayoutPlanner.BODY_LINE_MULT
+            BilingualTextRole.PLACEHOLDER -> placeholderPaint to BilingualPdfLayoutPlanner.BODY_LINE_MULT
+        }
+
+        fun buildStaticLayout(text: String, paint: TextPaint, widthPt: Float, lineMult: Float): StaticLayout {
             val safeWidth = widthPt.toInt().coerceAtLeast(16)
             return StaticLayout.Builder.obtain(text, 0, text.length, paint, safeWidth)
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL)
@@ -284,17 +519,35 @@ class AndroidBilingualPdfBackend : BilingualPdfBackend {
                 .build()
         }
 
-        val pageLayouts = BilingualPdfLayoutPlanner.plan(
+        val pageLayouts = BilingualPdfLayoutPlanner.planWithRoles(
             documentTitle = documentTitle,
             subtitle = subtitle,
-            pages = pages
-        ) { text, widthPt, fontSizePt, isBold ->
-            val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = fontSizePt
-                typeface = if (isBold) sansBold else if (fontSizePt == BilingualPdfLayoutPlanner.ENGLISH_FONT_SIZE_PT) serifTypeface else sansTypeface
+            pages = pages,
+            measureByRole = { text, widthPt, role ->
+                val (paint, lineMult) = paintAndLineMultFor(role)
+                buildStaticLayout(text, paint, widthPt, lineMult).height.toFloat()
+            },
+            splitTextToFit = { text, widthPt, role, maxHeightPt ->
+                val (paint, lineMult) = paintAndLineMultFor(role)
+                val full = buildStaticLayout(text, paint, widthPt, lineMult)
+                if (full.height <= maxHeightPt || full.lineCount <= 1) {
+                    text to ""
+                } else {
+                    var lastFittingLine = 0
+                    for (line in 0 until full.lineCount) {
+                        if (full.getLineBottom(line) <= maxHeightPt) {
+                            lastFittingLine = line
+                        } else {
+                            break
+                        }
+                    }
+                    val cutOffset = full.getLineEnd(lastFittingLine).coerceIn(1, text.length)
+                    val head = text.substring(0, cutOffset).trimEnd()
+                    val tail = text.substring(cutOffset).trimStart()
+                    if (head.isEmpty()) text to "" else head to tail
+                }
             }
-            buildStaticLayout(text, paint, widthPt).height.toFloat()
-        }
+        )
 
         val pdfDocument = PdfDocument()
         try {
@@ -315,10 +568,20 @@ class AndroidBilingualPdfBackend : BilingualPdfBackend {
                     pageLayout.elements.forEach { element ->
                         when (element) {
                             is BilingualPdfElement.DocumentHeader -> {
-                                val titleLayout = buildStaticLayout(element.title, titlePaint, contentW, 1.2f)
+                                val titleLayout = buildStaticLayout(
+                                    element.title,
+                                    titlePaint,
+                                    contentW,
+                                    BilingualPdfLayoutPlanner.TITLE_LINE_MULT
+                                )
                                 drawLayoutAt(canvas, titleLayout, left, element.topPt)
                                 val subTop = element.topPt + titleLayout.height + 4f
-                                val subLayout = buildStaticLayout(element.subtitle, subtitlePaint, contentW, 1.2f)
+                                val subLayout = buildStaticLayout(
+                                    element.subtitle,
+                                    subtitlePaint,
+                                    contentW,
+                                    BilingualPdfLayoutPlanner.SUBTITLE_LINE_MULT
+                                )
                                 drawLayoutAt(canvas, subLayout, left, subTop)
                                 val ruleY = element.topPt + element.heightPt - 3f
                                 accentPaint.alpha = 255
@@ -328,46 +591,68 @@ class AndroidBilingualPdfBackend : BilingualPdfBackend {
                             is BilingualPdfElement.PageSectionLabel -> {
                                 val rect = RectF(left, element.topPt, left + contentW, element.topPt + element.heightPt)
                                 canvas.drawRoundRect(rect, 4f, 4f, sectionBgPaint)
-                                val labelLayout = buildStaticLayout(element.label, sectionPaint, contentW - 16f, 1.15f)
-                                drawLayoutAt(canvas, labelLayout, left + 8f, element.topPt + (element.heightPt - labelLayout.height) / 2f)
+                                val labelLayout = buildStaticLayout(
+                                    element.label,
+                                    sectionPaint,
+                                    BilingualPdfLayoutPlanner.SECTION_INNER_WIDTH_PT,
+                                    BilingualPdfLayoutPlanner.SECTION_LINE_MULT
+                                )
+                                drawLayoutAt(
+                                    canvas,
+                                    labelLayout,
+                                    left + 8f,
+                                    element.topPt + (element.heightPt - labelLayout.height) / 2f
+                                )
                             }
 
                             is BilingualPdfElement.ParagraphPair -> {
                                 canvas.drawText(
-                                    "KHỔ ${element.number}",
+                                    element.headerLabel,
                                     left,
                                     element.topPt + BilingualPdfLayoutPlanner.LABEL_FONT_SIZE_PT,
                                     numberLabelPaint
                                 )
-                                val engLayout = buildStaticLayout(element.englishText, englishPaint, contentW - 2f, 1.32f)
-                                drawLayoutAt(canvas, engLayout, left, element.englishTopPt)
+                                if (element.showEnglish && element.englishText.isNotEmpty()) {
+                                    val engLayout = buildStaticLayout(
+                                        element.englishText,
+                                        englishPaint,
+                                        BilingualPdfLayoutPlanner.ENGLISH_INNER_WIDTH_PT,
+                                        BilingualPdfLayoutPlanner.BODY_LINE_MULT
+                                    )
+                                    drawLayoutAt(canvas, engLayout, left, element.englishTopPt)
+                                }
 
-                                val cardRect = RectF(
-                                    left,
-                                    element.translationTopPt,
-                                    left + contentW,
-                                    element.translationTopPt + element.translationHeightPt
-                                )
-                                canvas.drawRoundRect(cardRect, 5f, 5f, cardBgPaint)
-                                val barRect = RectF(
-                                    left,
-                                    element.translationTopPt,
-                                    left + BilingualPdfLayoutPlanner.ACCENT_BAR_WIDTH_PT,
-                                    element.translationTopPt + element.translationHeightPt
-                                )
-                                canvas.drawRoundRect(barRect, 2f, 2f, accentPaint)
+                                if (element.showTranslation && element.translationHeightPt > 0f) {
+                                    val cardRect = RectF(
+                                        left,
+                                        element.translationTopPt,
+                                        left + contentW,
+                                        element.translationTopPt + element.translationHeightPt
+                                    )
+                                    canvas.drawRoundRect(cardRect, 5f, 5f, cardBgPaint)
+                                    val barRect = RectF(
+                                        left,
+                                        element.translationTopPt,
+                                        left + BilingualPdfLayoutPlanner.ACCENT_BAR_WIDTH_PT,
+                                        element.translationTopPt + element.translationHeightPt
+                                    )
+                                    canvas.drawRoundRect(barRect, 2f, 2f, accentPaint)
 
-                                val viPaint = if (element.vietnameseText != null) vietnamesePaint else placeholderPaint
-                                val viText = element.vietnameseText ?: BilingualPdfLayoutPlanner.MISSING_TRANSLATION_PLACEHOLDER
-                                val viWidth = contentW - BilingualPdfLayoutPlanner.ACCENT_BAR_WIDTH_PT -
-                                    BilingualPdfLayoutPlanner.CARD_PADDING_H_PT * 2f
-                                val viLayout = buildStaticLayout(viText, viPaint, viWidth, 1.32f)
-                                drawLayoutAt(
-                                    canvas,
-                                    viLayout,
-                                    left + BilingualPdfLayoutPlanner.ACCENT_BAR_WIDTH_PT + BilingualPdfLayoutPlanner.CARD_PADDING_H_PT,
-                                    element.translationTopPt + BilingualPdfLayoutPlanner.CARD_PADDING_V_PT
-                                )
+                                    val viPaint = if (element.vietnameseText != null) vietnamesePaint else placeholderPaint
+                                    val viText = element.vietnameseText ?: BilingualPdfLayoutPlanner.MISSING_TRANSLATION_PLACEHOLDER
+                                    val viLayout = buildStaticLayout(
+                                        viText,
+                                        viPaint,
+                                        BilingualPdfLayoutPlanner.TRANSLATION_INNER_WIDTH_PT,
+                                        BilingualPdfLayoutPlanner.BODY_LINE_MULT
+                                    )
+                                    drawLayoutAt(
+                                        canvas,
+                                        viLayout,
+                                        left + BilingualPdfLayoutPlanner.ACCENT_BAR_WIDTH_PT + BilingualPdfLayoutPlanner.CARD_PADDING_H_PT,
+                                        element.translationTopPt + BilingualPdfLayoutPlanner.CARD_PADDING_V_PT
+                                    )
+                                }
                             }
                         }
                     }
@@ -429,7 +714,7 @@ class BilingualPdfExporter(
             "Chưa có văn bản OCR nào. Hãy chạy OCR trước khi xuất PDF Song ngữ."
         }
         val translatedCount = pages.sumOf { p ->
-            p.paragraphs.count { !it.paragraph.translatedText.isNullOrBlank() }
+            p.paragraphs.count { ExportTranslationHelper.resolveParagraphTranslation(it) != null }
         }
         val dateText = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).format(Date(exportedAtMillis))
         val subtitle = "Tài liệu song ngữ Anh – Việt • ${pages.size} trang • $totalParagraphs khổ ($translatedCount đã dịch) • $dateText"

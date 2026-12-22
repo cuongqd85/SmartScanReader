@@ -1,10 +1,9 @@
 package com.smartscan.reader.data.local.dao
 
 import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Upsert
 import com.smartscan.reader.data.local.entity.DocumentEntity
 import com.smartscan.reader.data.local.entity.PageEntity
 import kotlinx.coroutines.flow.Flow
@@ -30,7 +29,7 @@ interface DocumentDao {
     @Query("SELECT DISTINCT folderName FROM documents WHERE folderName != '' ORDER BY folderName ASC")
     fun observeFolders(): Flow<List<String>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertDocument(document: DocumentEntity)
 
     @Query("UPDATE documents SET title = :title, updatedAt = :updatedAt WHERE id = :documentId")
@@ -85,10 +84,10 @@ interface DocumentDao {
     @Query("SELECT * FROM pages WHERE id = :pageId")
     suspend fun getPageById(pageId: String): PageEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertPage(page: PageEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertPages(pages: List<PageEntity>)
 
     @Query("DELETE FROM pages WHERE id = :pageId")
@@ -96,6 +95,12 @@ interface DocumentDao {
 
     @Query("UPDATE pages SET pageIndex = :pageIndex WHERE id = :pageId")
     suspend fun updatePageIndex(pageId: String, pageIndex: Int)
+
+    @Query("UPDATE pages SET pageIndex = pageIndex - 1 WHERE documentId = :documentId AND pageIndex > :deletedIndex")
+    suspend fun decrementPageIndicesAfter(documentId: String, deletedIndex: Int)
+
+    @Query("UPDATE pages SET pageIndex = pageIndex + :shiftBy WHERE documentId = :documentId AND pageIndex >= :fromIndex")
+    suspend fun shiftPageIndicesFrom(documentId: String, fromIndex: Int, shiftBy: Int)
 
     @Query(
         "UPDATE pages SET imagePath = :imagePath, originalImagePath = :originalImagePath, " +
@@ -155,7 +160,55 @@ interface DocumentDao {
         pdfPath: String,
         updatedAt: Long
     ): List<PageEntity> {
+        val deletedPage = getPageById(pageId)
         deletePageById(pageId)
+        if (deletedPage != null) {
+            decrementPageIndicesAfter(documentId, deletedPage.pageIndex)
+        }
+        val reindexed = getPagesByDocument(documentId)
+        val coverPath = reindexed.firstOrNull()?.imagePath.orEmpty()
+        updateDocumentMeta(
+            documentId = documentId,
+            pdfPath = pdfPath,
+            coverImagePath = coverPath,
+            pageCount = reindexed.size,
+            updatedAt = updatedAt
+        )
+        return reindexed
+    }
+
+    @Transaction
+    suspend fun insertPagesAndReindex(
+        documentId: String,
+        insertIndex: Int,
+        newPages: List<PageEntity>,
+        pdfPath: String,
+        updatedAt: Long
+    ): List<PageEntity> {
+        if (newPages.isNotEmpty()) {
+            shiftPageIndicesFrom(documentId, insertIndex, newPages.size)
+            upsertPages(newPages)
+        }
+        val allPages = getPagesByDocument(documentId)
+        val coverPath = allPages.firstOrNull()?.imagePath.orEmpty()
+        updateDocumentMeta(
+            documentId = documentId,
+            pdfPath = pdfPath,
+            coverImagePath = coverPath,
+            pageCount = allPages.size,
+            updatedAt = updatedAt
+        )
+        return allPages
+    }
+
+    @Transaction
+    suspend fun deletePagesAndReindex(
+        documentId: String,
+        pageIds: Set<String>,
+        pdfPath: String,
+        updatedAt: Long
+    ): List<PageEntity> {
+        pageIds.forEach { deletePageById(it) }
         val remaining = getPagesByDocument(documentId)
         val reindexed = remaining.mapIndexed { idx, page ->
             if (page.pageIndex != idx) {
