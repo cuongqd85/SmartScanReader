@@ -311,6 +311,7 @@ fun AppNavGraph(
                             safStorageConnector = container.safStorageConnector,
                             cloudConnectorRegistry = container.cloudConnectorRegistry,
                             cloudUploadManager = container.cloudUploadManager,
+                            appLockController = container.appLockController,
                             exportsDir = container.exportsCacheDir,
                             sampleDocumentGenerator = container.sampleDocumentGenerator
                         )

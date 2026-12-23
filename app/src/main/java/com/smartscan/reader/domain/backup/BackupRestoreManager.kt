@@ -134,10 +134,13 @@ data class CloudDestinationBackupItem(
     val accountLabel: String = "",
     val defaultFolderId: String = "",
     val defaultFolderName: String = "",
+    val serverUrl: String = "",
+    val username: String = "",
     val enabled: Boolean = false,
-    /** Mặc định null — chỉ xuất OAuth Token dạng plaintext khi không đặt mật khẩu mã hóa. */
+    /** Mặc định null — chỉ xuất OAuth Token / mật khẩu WebDAV dạng plaintext khi không đặt mật khẩu mã hóa. */
     val accessToken: String? = null,
     val refreshToken: String? = null,
+    val password: String? = null,
     val tokenExpiresAtMs: Long = 0L
 )
 
@@ -173,13 +176,15 @@ data class SettingsBackup(
     val aiTaskRouting: AiTaskRoutingBackup? = null,
     val cloudDestinations: List<CloudDestinationBackupItem> = emptyList(),
     /** Tùy chọn Add-on Học Tiếng Anh (nullable để tương thích ngược v1 & v2 cũ không có trường này). */
-    val englishStudyAddonEnabled: Boolean? = null
+    val englishStudyAddonEnabled: Boolean? = null,
+    val appLockTimeoutSeconds: Int = SettingsDataStore.DEFAULT_APP_LOCK_TIMEOUT_SECONDS
 )
 
 @Serializable
 data class CloudTokenSecretPair(
     val accessToken: String? = null,
     val refreshToken: String? = null,
+    val password: String? = null,
     val tokenExpiresAtMs: Long = 0L,
     val enabled: Boolean = false
 )
@@ -1301,7 +1306,9 @@ class BackupRestoreManager(
             return !settings.geminiApiKey.isNullOrBlank() ||
                 settings.aiProviders.any { !it.apiKey.isNullOrBlank() } ||
                 settings.cloudDestinations.any {
-                    !it.accessToken.isNullOrBlank() || !it.refreshToken.isNullOrBlank()
+                    !it.accessToken.isNullOrBlank() ||
+                        !it.refreshToken.isNullOrBlank() ||
+                        !it.password.isNullOrBlank()
                 }
         }
 
@@ -1317,10 +1324,12 @@ class BackupRestoreManager(
             settings.cloudDestinations.forEach { c ->
                 val access = c.accessToken?.trim()?.takeIf { it.isNotEmpty() }
                 val refresh = c.refreshToken?.trim()?.takeIf { it.isNotEmpty() }
-                if (access != null || refresh != null) {
+                val pw = c.password?.takeIf { it.isNotEmpty() }
+                if (access != null || refresh != null || pw != null) {
                     cloudTokens[c.provider] = CloudTokenSecretPair(
                         accessToken = access,
                         refreshToken = refresh,
+                        password = pw,
                         tokenExpiresAtMs = c.tokenExpiresAtMs,
                         enabled = c.enabled
                     )
@@ -1341,6 +1350,7 @@ class BackupRestoreManager(
                     it.copy(
                         accessToken = null,
                         refreshToken = null,
+                        password = null,
                         tokenExpiresAtMs = 0L,
                         enabled = false
                     )
@@ -1364,6 +1374,7 @@ class BackupRestoreManager(
                         c.copy(
                             accessToken = pair.accessToken,
                             refreshToken = pair.refreshToken,
+                            password = pair.password,
                             tokenExpiresAtMs = pair.tokenExpiresAtMs,
                             enabled = pair.enabled
                         )
@@ -1434,15 +1445,23 @@ class BackupRestoreManager(
                 } else {
                     null
                 }
+                val exportedPw = if (includeSecrets && acc.encryptedPassword.isNotBlank()) {
+                    secretDecryptor(acc.encryptedPassword).takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
                 CloudDestinationBackupItem(
                     provider = acc.provider.name,
                     clientId = acc.clientId,
                     accountLabel = acc.accountLabel,
                     defaultFolderId = acc.defaultFolderId,
                     defaultFolderName = acc.defaultFolderName,
+                    serverUrl = acc.serverUrl,
+                    username = acc.username,
                     enabled = if (includeSecrets) acc.enabled else false,
                     accessToken = exportedAccess,
                     refreshToken = exportedRefresh,
+                    password = exportedPw,
                     tokenExpiresAtMs = if (includeSecrets) acc.tokenExpiresAtMs else 0L
                 )
             }
@@ -1482,7 +1501,8 @@ class BackupRestoreManager(
                     autoFallbackEnabled = aiTaskRouting.autoFallbackEnabled
                 ),
                 cloudDestinations = mappedCloudDestinations,
-                englishStudyAddonEnabled = englishStudyAddonEnabled
+                englishStudyAddonEnabled = englishStudyAddonEnabled,
+                appLockTimeoutSeconds = appLockTimeoutSeconds
             )
         }
 
@@ -1524,6 +1544,7 @@ class BackupRestoreManager(
             dataStore.setNamingUseAiWhenAvailable(backup.namingUseAiWhenAvailable)
             dataStore.setPdfQualityPreset(PdfQualityPreset.fromName(backup.pdfQualityPreset))
             dataStore.setPromptSaveDestinationAfterScan(backup.promptSaveDestinationAfterScan)
+            dataStore.setAppLockTimeoutSeconds(backup.appLockTimeoutSeconds)
 
             if (backup.safDefaultTreeUri.isNotBlank()) {
                 val hasPermission = safPermissionValidator?.invoke(backup.safDefaultTreeUri) ?: true
@@ -1597,11 +1618,18 @@ class BackupRestoreManager(
                     val existing = existingByProvider[provider] ?: CloudAccountConfig(provider = provider)
                     val incomingAccess = item.accessToken?.trim().orEmpty()
                     val incomingRefresh = item.refreshToken?.trim().orEmpty()
-                    val useIncomingTokens = restoreSecrets && (incomingAccess.isNotEmpty() || incomingRefresh.isNotEmpty())
+                    val incomingPassword = item.password.orEmpty()
+                    val useIncomingTokens = restoreSecrets && (
+                        incomingAccess.isNotEmpty() ||
+                            incomingRefresh.isNotEmpty() ||
+                            incomingPassword.isNotEmpty()
+                        )
                     if (useIncomingTokens) restoredAnySecret = true
 
                     existingByProvider[provider] = existing.copy(
                         clientId = item.clientId.ifBlank { existing.clientId },
+                        serverUrl = item.serverUrl.ifBlank { existing.serverUrl },
+                        username = item.username.ifBlank { existing.username },
                         accountLabel = if (useIncomingTokens) {
                             item.accountLabel.ifBlank { existing.accountLabel }
                         } else {
@@ -1618,6 +1646,11 @@ class BackupRestoreManager(
                             dataStore.encryptApiKey(incomingRefresh)
                         } else {
                             existing.encryptedRefreshToken
+                        },
+                        encryptedPassword = if (useIncomingTokens && incomingPassword.isNotEmpty()) {
+                            dataStore.encryptApiKey(incomingPassword)
+                        } else {
+                            existing.encryptedPassword
                         },
                         tokenExpiresAtMs = if (useIncomingTokens) item.tokenExpiresAtMs else existing.tokenExpiresAtMs,
                         enabled = if (useIncomingTokens) item.enabled else existing.enabled

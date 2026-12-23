@@ -54,8 +54,8 @@ android {
         applicationId = "com.smartscan.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 22
-        versionName = "2.7.0"
+        versionCode = 23
+        versionName = "2.8.0"
 
         buildConfigField("String", "BUILD_TIME_LABEL", "\"$buildTimeLabel\"")
         buildConfigField("String", "GDRIVE_OAUTH_CLIENT_ID", "\"${gdriveOAuthClientId.replace("\"", "\\\"")}\"")
@@ -160,6 +160,7 @@ dependencies {
     implementation(libs.androidx.navigation.compose)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.androidx.biometric)
 
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)

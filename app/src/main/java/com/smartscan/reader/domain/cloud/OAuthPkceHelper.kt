@@ -169,6 +169,10 @@ object OAuthPkceHelper {
                     "state" to state
                 )
             }
+
+            CloudProviderType.WEBDAV -> {
+                throw IllegalArgumentException("WebDAV sử dụng xác thực HTTP Basic trực tiếp, không dùng OAuth 2.0.")
+            }
         }
         val query = params.entries.joinToString("&") { (k, v) ->
             "${urlEncode(k)}=${urlEncode(v)}"

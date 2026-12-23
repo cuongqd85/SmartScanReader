@@ -141,6 +141,21 @@ class GeminiNativeAdapter(
             .mapGeminiErrors()
     }
 
+    override suspend fun analyzeImageWithPrompt(
+        provider: ResolvedAiProvider,
+        prompt: String,
+        jpegBytes: ByteArray
+    ): Result<String> {
+        return clientFor(provider)
+            .analyzeImageWithPrompt(
+                apiKey = provider.apiKey,
+                model = provider.effectiveModel,
+                prompt = prompt,
+                jpegBytes = jpegBytes
+            )
+            .mapGeminiErrors()
+    }
+
     override suspend fun synthesizeSpeech(
         provider: ResolvedAiProvider,
         text: String,

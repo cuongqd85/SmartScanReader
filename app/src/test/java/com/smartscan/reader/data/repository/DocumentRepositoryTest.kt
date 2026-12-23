@@ -59,10 +59,22 @@ class DocumentRepositoryTest {
         private val pagesFlow = MutableStateFlow<List<PageEntity>>(emptyList())
 
         override fun observeAllDocuments(): Flow<List<DocumentEntity>> =
-            documentsFlow.map { list -> list.sortedByDescending { it.updatedAt } }
+            documentsFlow.map { list -> list.filter { it.deletedAt == null }.sortedByDescending { it.updatedAt } }
 
         override suspend fun getAllDocuments(): List<DocumentEntity> =
-            documentsFlow.value.sortedByDescending { it.updatedAt }
+            documentsFlow.value.filter { it.deletedAt == null }.sortedByDescending { it.updatedAt }
+
+        override fun observeTrashedDocuments(): Flow<List<DocumentEntity>> =
+            documentsFlow.map { list -> list.filter { it.deletedAt != null }.sortedByDescending { it.deletedAt } }
+
+        override suspend fun getTrashedDocuments(): List<DocumentEntity> =
+            documentsFlow.value.filter { it.deletedAt != null }.sortedByDescending { it.deletedAt }
+
+        override fun observeTrashedCount(): Flow<Int> =
+            documentsFlow.map { list -> list.count { it.deletedAt != null } }
+
+        override suspend fun getExpiredTrashedDocuments(cutoffMillis: Long): List<DocumentEntity> =
+            documentsFlow.value.filter { it.deletedAt != null && it.deletedAt <= cutoffMillis }
 
         override fun observeDocument(documentId: String): Flow<DocumentEntity?> =
             documentsFlow.map { list -> list.firstOrNull { it.id == documentId } }
@@ -70,12 +82,28 @@ class DocumentRepositoryTest {
         override suspend fun getDocumentById(documentId: String): DocumentEntity? =
             documentsFlow.value.firstOrNull { it.id == documentId }
 
-        override suspend fun count(): Int = documentsFlow.value.size
+        override suspend fun count(): Int = documentsFlow.value.count { it.deletedAt == null }
 
         override fun observeFolders(): Flow<List<String>> =
             documentsFlow.map { list ->
-                list.map { it.folderName }.filter { it.isNotEmpty() }.distinct().sorted()
+                list.filter { it.deletedAt == null }
+                    .map { it.folderName }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .sorted()
             }
+
+        override suspend fun markDocumentDeleted(documentId: String, deletedAt: Long) {
+            documentsFlow.value = documentsFlow.value.map {
+                if (it.id == documentId) it.copy(deletedAt = deletedAt) else it
+            }
+        }
+
+        override suspend fun restoreDocument(documentId: String, updatedAt: Long) {
+            documentsFlow.value = documentsFlow.value.map {
+                if (it.id == documentId) it.copy(deletedAt = null, updatedAt = updatedAt) else it
+            }
+        }
 
         override suspend fun upsertDocument(document: DocumentEntity) {
             documentsFlow.value = documentsFlow.value.filterNot { it.id == document.id } + document
@@ -1491,5 +1519,127 @@ class DocumentRepositoryTest {
         assertEquals("", restored.annotationsJson)
         assertEquals("", restored.adjustmentsJson)
         assertFalse("Orphaned staged stamp PNG should be cleaned up", File(stagedStamp.imagePath).exists())
+    }
+
+    @Test
+    fun softDeleteTrash_restore_emptyTrash_and_autoPurgeAfter30DaysPreserveOrDeleteDiskFilesCorrectly() = runTest {
+        val dao = FakeDocumentDao()
+        var currentTimeMs = 1_000_000_000L
+        val repo = DocumentRepository(
+            documentDao = dao,
+            documentsRootDir = tempFolder.newFolder("trash_docs"),
+            pdfBuilder = PdfBuilder(object : PdfWriterBackend {
+                override fun writePdf(imageFiles: List<File>, outputTempFile: File, marginPt: Float): Int {
+                    outputTempFile.writeText("PDF=${imageFiles.size}")
+                    return imageFiles.size
+                }
+            }),
+            imageProcessor = FakeImageProcessor(),
+            clock = { currentTimeMs }
+        )
+
+        val docA = repo.saveScannedDocument(
+            title = "Hợp đồng A",
+            pageStreamProviders = listOf { ByteArrayInputStream("pageA".toByteArray()) },
+            folderName = "Công việc"
+        ).getOrThrow()
+        val docB = repo.saveScannedDocument(
+            title = "Hóa đơn B",
+            pageStreamProviders = listOf { ByteArrayInputStream("pageB".toByteArray()) },
+            folderName = "Tài chính"
+        ).getOrThrow()
+        val docC = repo.saveScannedDocument(
+            title = "Biên bản C",
+            pageStreamProviders = listOf { ByteArrayInputStream("pageC".toByteArray()) },
+            folderName = "Công việc"
+        ).getOrThrow()
+
+        assertEquals(3, repo.getDocumentCount())
+        assertEquals(listOf("Công việc", "Tài chính"), repo.observeFolders().first())
+
+        // 1. Soft Delete docB tại t0 -> ẩn khỏi thư viện chính & danh sách thư mục nhưng giữ nguyên 100% file đĩa
+        val deletedAtB = currentTimeMs
+        repo.moveDocumentToTrash(docB.id).getOrThrow()
+        assertEquals(2, repo.getDocumentCount())
+        assertEquals(listOf("Công việc"), repo.observeFolders().first())
+        assertEquals(listOf(docB.id), repo.observeTrashedDocuments().first().map { it.id })
+        assertEquals(1, repo.observeTrashedCount().first())
+        assertTrue("Disk directory must stay intact while in Trash", repo.documentDirectory(docB.id).exists())
+        assertEquals(30, DocumentRepository.computeRemainingTrashDays(deletedAtB, currentTimeMs))
+
+        // 2. Sau 10 ngày: Soft Delete thêm docC, Khôi phục docB -> docB trở lại thư viện chính
+        currentTimeMs += 10L * 24L * 60L * 60L * 1000L
+        repo.moveDocumentToTrash(docC.id).getOrThrow()
+        repo.restoreDocumentFromTrash(docB.id).getOrThrow()
+        assertEquals(2, repo.getDocumentCount())
+        assertTrue(repo.observeAllDocuments().first().any { it.id == docB.id })
+        assertEquals(listOf(docC.id), repo.observeTrashedDocuments().first().map { it.id })
+
+        // 3. Thêm 15 ngày nữa (docC mới ở Thùng rác 15 ngày < 30 ngày) -> purgeExpiredTrash không xóa docC!
+        currentTimeMs += 15L * 24L * 60L * 60L * 1000L
+        assertEquals(0, repo.purgeExpiredTrash().getOrThrow())
+        assertTrue(repo.documentDirectory(docC.id).exists())
+        assertEquals(15, DocumentRepository.computeRemainingTrashDays(docC.createdAt + 10L * 86_400_000L, currentTimeMs))
+
+        // 4. Thêm 16 ngày nữa (docC đã quá 31 ngày > 30 ngày) -> purgeExpiredTrash tự động dọn sạch DB + file đĩa!
+        currentTimeMs += 16L * 24L * 60L * 60L * 1000L
+        val purgedCount = repo.purgeExpiredTrash().getOrThrow()
+        assertEquals(1, purgedCount)
+        assertNull(repo.getDocumentById(docC.id))
+        assertFalse("Expired trash directory must be deleted from disk", repo.documentDirectory(docC.id).exists())
+        assertEquals(0, repo.observeTrashedCount().first())
+
+        // 5. Dọn sạch Thùng rác thủ công (emptyTrash)
+        repo.moveDocumentToTrash(docA.id).getOrThrow()
+        assertEquals(1, repo.emptyTrash().getOrThrow())
+        assertNull(repo.getDocumentById(docA.id))
+        assertFalse(repo.documentDirectory(docA.id).exists())
+    }
+
+    @Test
+    fun batchRotatePagesAndDeletePagesBlockDeletingLastPageAndRebuildPdfOnce() = runTest {
+        val dao = FakeDocumentDao()
+        val pdfBuilds = intArrayOf(0)
+        val repo = createRepo(dao = dao, pdfBuildCount = pdfBuilds)
+
+        val doc = repo.saveScannedDocument(
+            title = "Hồ sơ 3 trang",
+            pageStreamProviders = listOf(
+                { ByteArrayInputStream("p1".toByteArray()) },
+                { ByteArrayInputStream("p2".toByteArray()) },
+                { ByteArrayInputStream("p3".toByteArray()) }
+            )
+        ).getOrThrow()
+        val pages = repo.getPages(doc.id)
+        val buildsAfterCreate = pdfBuilds[0]
+
+        // Xoay hàng loạt 2 trang -> chỉ rebuild PDF đúng 1 lần ở cuối
+        val rotated = repo.rotatePages(
+            documentId = doc.id,
+            pageIds = setOf(pages[0].id, pages[2].id),
+            clockwise = true
+        ).getOrThrow()
+        assertEquals(90, rotated[0].rotationDegrees)
+        assertEquals(0, rotated[1].rotationDegrees)
+        assertEquals(90, rotated[2].rotationDegrees)
+        assertEquals(buildsAfterCreate + 1, pdfBuilds[0])
+
+        // Chặn xóa sạch cả 3 trang cuối
+        val rejectAll = repo.deletePages(
+            documentId = doc.id,
+            pageIds = pages.map { it.id }.toSet()
+        )
+        assertTrue("Must block deleting all pages", rejectAll.isFailure)
+        assertEquals(3, repo.getPages(doc.id).size)
+
+        // Xóa hàng loạt 2 trang -> còn lại 1 trang được đánh lại pageIndex = 0
+        val remaining = repo.deletePages(
+            documentId = doc.id,
+            pageIds = setOf(pages[0].id, pages[1].id)
+        ).getOrThrow()
+        assertEquals(1, remaining.size)
+        assertEquals(pages[2].id, remaining[0].id)
+        assertEquals(0, remaining[0].pageIndex)
+        assertEquals(1, repo.getDocumentById(doc.id)?.pageCount)
     }
 }

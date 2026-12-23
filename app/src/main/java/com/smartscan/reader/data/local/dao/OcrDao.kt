@@ -137,7 +137,8 @@ interface OcrDao {
             "p.orderIndex AS orderIndex, p.text AS text " +
             "FROM paragraphs p " +
             "INNER JOIN pages pg ON p.pageId = pg.id " +
-            "WHERE pg.pageIndex <= 1 " +
+            "INNER JOIN documents d ON pg.documentId = d.id " +
+            "WHERE d.deletedAt IS NULL AND pg.pageIndex <= 1 " +
             "ORDER BY pg.documentId ASC, pg.pageIndex ASC, p.orderIndex ASC"
     )
     fun observeDocumentLeadParagraphs(): Flow<List<DocumentOcrTextRow>>
@@ -147,6 +148,8 @@ interface OcrDao {
             "SUM(CASE WHEN pg.ocrStatus = 'DONE' THEN 1 ELSE 0 END) AS donePageCount, " +
             "SUM(CASE WHEN pg.ocrSource = 'TEXT_IMPORT' THEN 1 ELSE 0 END) AS textImportPageCount " +
             "FROM pages pg " +
+            "INNER JOIN documents d ON pg.documentId = d.id " +
+            "WHERE d.deletedAt IS NULL " +
             "GROUP BY pg.documentId"
     )
     fun observeDocumentPageStats(): Flow<List<DocumentPageStatsRow>>
@@ -173,6 +176,7 @@ interface OcrDao {
             "INNER JOIN pages pg ON p.pageId = pg.id " +
             "INNER JOIN documents d ON pg.documentId = d.id " +
             "WHERE paragraphs_fts MATCH :ftsQuery " +
+            "AND d.deletedAt IS NULL " +
             "AND (:selectedFolder IS NULL " +
             "OR (:selectedFolder = :uncategorizedSentinel AND d.folderName = '') " +
             "OR LOWER(d.folderName) = LOWER(:selectedFolder)) " +
@@ -197,7 +201,8 @@ interface OcrDao {
             "FROM paragraphs p " +
             "INNER JOIN pages pg ON p.pageId = pg.id " +
             "INNER JOIN documents d ON pg.documentId = d.id " +
-            "WHERE (p.text LIKE '%' || :escapedQuery || '%' ESCAPE '\\' " +
+            "WHERE d.deletedAt IS NULL " +
+            "AND (p.text LIKE '%' || :escapedQuery || '%' ESCAPE '\\' " +
             "OR (p.translatedText IS NOT NULL AND p.translatedText LIKE '%' || :escapedQuery || '%' ESCAPE '\\')) " +
             "AND (:selectedFolder IS NULL " +
             "OR (:selectedFolder = :uncategorizedSentinel AND d.folderName = '') " +

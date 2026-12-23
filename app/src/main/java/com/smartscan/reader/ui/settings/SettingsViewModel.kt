@@ -36,6 +36,7 @@ import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.sample.SampleDocumentGenerator
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
+import com.smartscan.reader.domain.security.AppLockController
 import com.smartscan.reader.domain.translate.OfflineModelState
 import com.smartscan.reader.domain.translate.OfflineTranslator
 import com.smartscan.reader.domain.tts.AiVoiceTtsManager
@@ -126,6 +127,7 @@ class SettingsViewModel(
     private val safStorageConnector: SafStorageConnector? = null,
     private val cloudConnectorRegistry: CloudConnectorRegistry? = null,
     private val cloudUploadManager: CloudUploadManager? = null,
+    private val appLockController: AppLockController? = null,
     private val exportsDir: File? = null,
     private val sampleDocumentGenerator: SampleDocumentGenerator = SampleDocumentGenerator()
 ) : ViewModel() {
@@ -483,6 +485,52 @@ class SettingsViewModel(
                     } else {
                         "Đã tắt Tiện ích Học Tiếng Anh — giao diện tối giản 2 tab."
                     }
+                )
+            }
+        }
+    }
+
+    fun setAppLockEnabled(enabled: Boolean, deviceCanAuthenticate: Boolean) {
+        if (enabled && !deviceCanAuthenticate) {
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Thiết bị chưa cài đặt Vân tay / Khuôn mặt hoặc Mã PIN màn hình. Hãy cài đặt bảo mật Android trước."
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            val timeout = _uiState.value.settings.appLockTimeoutSeconds
+            appLockController?.syncSettings(
+                enabled = enabled,
+                timeoutSeconds = timeout,
+                canAuthenticate = deviceCanAuthenticate,
+                unlockedBySettingsToggle = enabled
+            )
+            settingsDataStore.setAppLockEnabled(enabled)
+            _uiState.update {
+                it.copy(
+                    statusMessage = if (enabled) {
+                        "Đã bật Khóa ứng dụng bảo mật (${AppLockController.formatTimeoutLabel(timeout)})"
+                    } else {
+                        "Đã tắt Khóa ứng dụng"
+                    }
+                )
+            }
+        }
+    }
+
+    fun setAppLockTimeoutSeconds(seconds: Int, deviceCanAuthenticate: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.setAppLockTimeoutSeconds(seconds)
+            appLockController?.syncSettings(
+                enabled = _uiState.value.settings.appLockEnabled,
+                timeoutSeconds = seconds,
+                canAuthenticate = deviceCanAuthenticate
+            )
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Thời gian tự khóa khi ẩn ứng dụng: ${AppLockController.formatTimeoutLabel(seconds)}"
                 )
             }
         }
@@ -1170,6 +1218,37 @@ class SettingsViewModel(
         }
     }
 
+    fun saveWebDavAccount(
+        serverUrl: String,
+        username: String,
+        rawPassword: String?,
+        defaultFolderName: String
+    ) {
+        val registry = cloudConnectorRegistry ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(cloudBusyProvider = CloudProviderType.WEBDAV) }
+            val result = registry.saveAndVerifyWebDavAccount(
+                serverUrl = serverUrl,
+                username = username,
+                rawPassword = rawPassword,
+                defaultFolderName = defaultFolderName
+            )
+            _uiState.update {
+                it.copy(
+                    cloudBusyProvider = null,
+                    statusMessage = result.fold(
+                        onSuccess = { acc ->
+                            "Đã lưu & kết nối WebDAV (${acc.accountLabel} → ${acc.displayFolderLabel})"
+                        },
+                        onFailure = { err ->
+                            err.message ?: "Kết nối máy chủ WebDAV thất bại."
+                        }
+                    )
+                )
+            }
+        }
+    }
+
     fun testCloudConnection(provider: CloudProviderType) {
         val registry = cloudConnectorRegistry ?: return
         viewModelScope.launch {
@@ -1455,6 +1534,7 @@ class SettingsViewModel(
             safStorageConnector: SafStorageConnector? = null,
             cloudConnectorRegistry: CloudConnectorRegistry? = null,
             cloudUploadManager: CloudUploadManager? = null,
+            appLockController: AppLockController? = null,
             exportsDir: File,
             sampleDocumentGenerator: SampleDocumentGenerator
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
@@ -1474,6 +1554,7 @@ class SettingsViewModel(
                     safStorageConnector = safStorageConnector,
                     cloudConnectorRegistry = cloudConnectorRegistry,
                     cloudUploadManager = cloudUploadManager,
+                    appLockController = appLockController,
                     exportsDir = exportsDir,
                     sampleDocumentGenerator = sampleDocumentGenerator
                 ) as T

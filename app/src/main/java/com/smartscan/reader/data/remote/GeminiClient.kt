@@ -405,6 +405,47 @@ class GeminiClient(
         }
     }
 
+    suspend fun analyzeImageWithPrompt(
+        apiKey: String,
+        model: String,
+        prompt: String,
+        jpegBytes: ByteArray
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (jpegBytes.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Dữ liệu ảnh trống, không thể phân tích bằng AI.")
+            )
+        }
+        val encodedImage = Base64.getEncoder().encodeToString(jpegBytes)
+        val requestPayload = GeminiGenerateRequest(
+            contents = listOf(
+                GeminiContent(
+                    parts = listOf(
+                        GeminiPart(text = prompt),
+                        GeminiPart(
+                            inlineData = GeminiInlineData(
+                                mimeType = "image/jpeg",
+                                data = encodedImage
+                            )
+                        )
+                    )
+                )
+            ),
+            generationConfig = GeminiGenerationConfig(
+                temperature = 0.1,
+                responseMimeType = "application/json",
+                responseSchema = null
+            )
+        )
+        executeGenerateContent(apiKey, model, requestPayload).mapCatching { body ->
+            extractCandidateJsonText(
+                responseBody = body,
+                json = json,
+                emptyErrorMessage = "Gemini không trả về kết quả phân tích cấu trúc."
+            )
+        }
+    }
+
     suspend fun summarizeDocument(
         apiKey: String,
         model: String,

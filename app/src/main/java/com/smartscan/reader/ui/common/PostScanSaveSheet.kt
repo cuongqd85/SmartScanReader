@@ -499,6 +499,8 @@ fun PostScanSaveSheet(
                         title = provider.displayName,
                         subtitle = if (connected) {
                             "Lớp 2 API • Đẩy thẳng vào \"${account.displayFolderLabel}\""
+                        } else if (provider == CloudProviderType.WEBDAV) {
+                            "Chưa cấu hình máy chủ WebDAV — vào Cài đặt để nhập URL & tài khoản"
                         } else {
                             "Chưa liên kết OAuth — vào Cài đặt để bật đẩy 1 chạm"
                         },

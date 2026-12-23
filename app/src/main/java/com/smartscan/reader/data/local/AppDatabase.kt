@@ -40,7 +40,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun vocabDao(): VocabDao
 
     companion object {
-        const val SCHEMA_VERSION = 5
+        const val SCHEMA_VERSION = 6
         private const val DATABASE_NAME = "smartscan_reader.db"
 
         const val CREATE_PARAGRAPHS_FTS_SQL =
@@ -101,6 +101,11 @@ abstract class AppDatabase : RoomDatabase() {
             "ALTER TABLE paragraphs ADD COLUMN linesJson TEXT NOT NULL DEFAULT ''"
         )
 
+        val MIGRATION_5_6_SQL: List<String> = listOf(
+            "ALTER TABLE documents ADD COLUMN deletedAt INTEGER",
+            "CREATE INDEX IF NOT EXISTS `index_documents_deletedAt` ON `documents` (`deletedAt`)"
+        )
+
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 MIGRATION_1_2_SQL.forEach { sql ->
@@ -127,6 +132,14 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_4_5: Migration = object : Migration(4, 5) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 MIGRATION_4_5_SQL.forEach { sql ->
+                    db.execSQL(sql)
+                }
+            }
+        }
+
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                MIGRATION_5_6_SQL.forEach { sql ->
                     db.execSQL(sql)
                 }
             }
@@ -293,7 +306,13 @@ abstract class AppDatabase : RoomDatabase() {
                 AppDatabase::class.java,
                 DATABASE_NAME
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(
+                    MIGRATION_1_2,
+                    MIGRATION_2_3,
+                    MIGRATION_3_4,
+                    MIGRATION_4_5,
+                    MIGRATION_5_6
+                )
                 .addCallback(FTS_TRIGGER_CALLBACK)
                 .build()
         }

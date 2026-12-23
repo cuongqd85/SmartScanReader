@@ -11,11 +11,23 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 interface DocumentDao {
 
-    @Query("SELECT * FROM documents ORDER BY updatedAt DESC")
+    @Query("SELECT * FROM documents WHERE deletedAt IS NULL ORDER BY updatedAt DESC")
     fun observeAllDocuments(): Flow<List<DocumentEntity>>
 
-    @Query("SELECT * FROM documents ORDER BY updatedAt DESC")
+    @Query("SELECT * FROM documents WHERE deletedAt IS NULL ORDER BY updatedAt DESC")
     suspend fun getAllDocuments(): List<DocumentEntity>
+
+    @Query("SELECT * FROM documents WHERE deletedAt IS NOT NULL ORDER BY deletedAt DESC")
+    fun observeTrashedDocuments(): Flow<List<DocumentEntity>>
+
+    @Query("SELECT * FROM documents WHERE deletedAt IS NOT NULL ORDER BY deletedAt DESC")
+    suspend fun getTrashedDocuments(): List<DocumentEntity>
+
+    @Query("SELECT COUNT(*) FROM documents WHERE deletedAt IS NOT NULL")
+    fun observeTrashedCount(): Flow<Int>
+
+    @Query("SELECT * FROM documents WHERE deletedAt IS NOT NULL AND deletedAt <= :cutoffMillis")
+    suspend fun getExpiredTrashedDocuments(cutoffMillis: Long): List<DocumentEntity>
 
     @Query("SELECT * FROM documents WHERE id = :documentId")
     fun observeDocument(documentId: String): Flow<DocumentEntity?>
@@ -23,11 +35,17 @@ interface DocumentDao {
     @Query("SELECT * FROM documents WHERE id = :documentId")
     suspend fun getDocumentById(documentId: String): DocumentEntity?
 
-    @Query("SELECT COUNT(*) FROM documents")
+    @Query("SELECT COUNT(*) FROM documents WHERE deletedAt IS NULL")
     suspend fun count(): Int
 
-    @Query("SELECT DISTINCT folderName FROM documents WHERE folderName != '' ORDER BY folderName ASC")
+    @Query("SELECT DISTINCT folderName FROM documents WHERE deletedAt IS NULL AND folderName != '' ORDER BY folderName ASC")
     fun observeFolders(): Flow<List<String>>
+
+    @Query("UPDATE documents SET deletedAt = :deletedAt WHERE id = :documentId")
+    suspend fun markDocumentDeleted(documentId: String, deletedAt: Long)
+
+    @Query("UPDATE documents SET deletedAt = NULL, updatedAt = :updatedAt WHERE id = :documentId")
+    suspend fun restoreDocument(documentId: String, updatedAt: Long)
 
     @Upsert
     suspend fun upsertDocument(document: DocumentEntity)

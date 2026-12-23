@@ -31,6 +31,7 @@ import com.smartscan.reader.domain.scanner.PdfBuilder
 import com.smartscan.reader.domain.scanner.PdfImportHelper
 import com.smartscan.reader.domain.scanner.SignatureStore
 import com.smartscan.reader.domain.scanner.SmartTitleGenerator
+import com.smartscan.reader.domain.security.AppLockController
 import com.smartscan.reader.domain.share.IncomingShareHandler
 import com.smartscan.reader.domain.study.EnglishTextLessonImporter
 import com.smartscan.reader.domain.study.WebArticleLessonImporter
@@ -55,6 +56,8 @@ class AppContainer(application: Application) {
     val database: AppDatabase by lazy { AppDatabase.create(application) }
 
     val settingsDataStore: SettingsDataStore by lazy { SettingsDataStore(application) }
+
+    val appLockController: AppLockController by lazy { AppLockController() }
 
     val documentsRootDir: File by lazy {
         File(application.filesDir, "documents").apply { mkdirs() }
@@ -317,6 +320,7 @@ class SmartScanApp : Application() {
         // Tự động mã hóa gemini_api_key plaintext cũ bằng Android Keystore ngay khi khởi chạy.
         container.applicationScope.launch {
             runCatching { container.appUpdateDownloader.cleanupStaleUpdateApks() }
+            runCatching { container.documentRepository.purgeExpiredTrash() }
             runCatching { container.settingsDataStore.migratePlaintextSecretsIfNeeded() }
             runCatching {
                 container.cloudUploadManager.loadInitialQueue(resetStuckUploading = true)

@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Compare
+import androidx.compose.material.icons.rounded.ContactPage
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -64,6 +65,7 @@ import androidx.compose.material.icons.rounded.PostAdd
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -130,6 +132,8 @@ import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.ParagraphEntity
 import kotlin.math.abs
 import com.smartscan.reader.data.repository.OcrProgress
+import com.smartscan.reader.domain.ai.AiTableExtractor
+import com.smartscan.reader.domain.ai.BusinessCardVcardBuilder
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
@@ -791,6 +795,44 @@ fun DocumentDetailScreen(
                                     viewModel.summarizeDocumentWithAi()
                                 },
                                 enabled = pages.isNotEmpty() && !state.isSummarizingDocument
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (state.settings.hasAnyVisionAiProvider) {
+                                            "AI Trích bảng → Excel (.csv)"
+                                        } else {
+                                            "AI Trích bảng → Excel (Cần API Key)"
+                                        }
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.TableChart, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    currentPage?.let { page ->
+                                        viewModel.extractTableFromPage(page)
+                                    }
+                                },
+                                enabled = currentPage != null && state.busyMessage == null && state.ocrProgress == null
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (state.settings.hasAnyVisionAiProvider) {
+                                            "AI Quét danh thiếp → Danh bạ"
+                                        } else {
+                                            "AI Quét danh thiếp (Cần API Key)"
+                                        }
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.ContactPage, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    currentPage?.let { page ->
+                                        viewModel.extractBusinessCardFromPage(page)
+                                    }
+                                },
+                                enabled = currentPage != null && state.busyMessage == null && state.ocrProgress == null
                             )
                             HorizontalDivider()
                             DropdownMenuItem(
@@ -2060,11 +2102,60 @@ fun DocumentDetailScreen(
     if (showReorderSheet && pages.size > 1) {
         ReorderPagesSheet(
             pages = pages,
+            documentTitle = state.document?.title ?: "Tài liệu",
             onConfirm = { orderedIds ->
                 showReorderSheet = false
                 viewModel.reorderPages(orderedIds)
             },
+            onBatchRotatePages = { selectedIds ->
+                showReorderSheet = false
+                viewModel.rotateSelectedPages(selectedIds)
+            },
+            onBatchSplitPages = { indices, newTitle, removeFromSource ->
+                showReorderSheet = false
+                viewModel.splitDocument(indices, newTitle, removeFromSource)
+            },
+            onBatchDeletePages = { selectedIds ->
+                showReorderSheet = false
+                viewModel.deleteSelectedPages(selectedIds)
+            },
             onDismiss = { showReorderSheet = false }
+        )
+    }
+
+    state.extractedTableSheet?.let { sheet ->
+        AiTablePreviewSheet(
+            table = sheet.table,
+            providerLabel = sheet.providerLabel,
+            pageNumber = sheet.pageNumber,
+            onExportAndShareCsv = { table ->
+                viewModel.exportAndShareTableCsv(table)
+            },
+            onCopyTsv = { table ->
+                copyPlainText(context, "Bảng trích xuất AI", AiTableExtractor.buildTsvContent(table))
+                viewModel.notifyMessage("Đã copy dữ liệu bảng (có thể dán thẳng vào Excel / Google Sheets)")
+            },
+            onDismiss = { viewModel.dismissExtractedTableSheet() }
+        )
+    }
+
+    state.extractedCardSheet?.let { sheet ->
+        AiBusinessCardSheet(
+            initialCard = sheet.card,
+            providerLabel = sheet.providerLabel,
+            onSaveToContacts = { editedCard ->
+                val intent = BusinessCardVcardBuilder.buildInsertContactIntent(editedCard)
+                runCatching {
+                    context.startActivity(intent)
+                    viewModel.dismissExtractedCardSheet()
+                }.onFailure {
+                    viewModel.notifyMessage("Thiết bị không có ứng dụng Danh bạ mặc định. Hãy dùng nút Chia sẻ .vcf!")
+                }
+            },
+            onShareVcard = { editedCard ->
+                viewModel.shareBusinessCardVcf(editedCard)
+            },
+            onDismiss = { viewModel.dismissExtractedCardSheet() }
         )
     }
 
@@ -2465,8 +2556,9 @@ fun DocumentDetailScreen(
 
     if (showDeleteDocDialog && state.document != null) {
         ConfirmDeleteDialog(
-            title = "Xóa tài liệu?",
-            message = "Tài liệu \"${state.document!!.title}\" và tất cả trang sẽ bị xóa vĩnh viễn.",
+            title = "Chuyển vào Thùng rác?",
+            message = "Tài liệu \"${state.document!!.title}\" sẽ được chuyển vào Thùng rác (có thể khôi phục trong 30 ngày).",
+            confirmLabel = "Chuyển vào Thùng rác",
             onConfirm = {
                 showDeleteDocDialog = false
                 viewModel.deleteDocument()

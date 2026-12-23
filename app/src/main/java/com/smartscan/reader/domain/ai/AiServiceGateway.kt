@@ -131,6 +131,40 @@ class AiServiceGateway(
         }
     }
 
+    suspend fun extractTableFromImage(
+        jpegBytes: ByteArray
+    ): Result<AiGatewayResult<ExtractedTable>> {
+        if (jpegBytes.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Dữ liệu ảnh trống."))
+        }
+        return executeWithFallback(AiTaskType.VISION_OCR) { client, provider ->
+            client.analyzeImageWithPrompt(
+                provider = provider,
+                prompt = AiTableExtractor.TABLE_EXTRACTION_PROMPT,
+                jpegBytes = jpegBytes
+            ).mapCatching { rawJson ->
+                AiTableExtractor.parseTableJson(rawJson)
+            }
+        }
+    }
+
+    suspend fun extractBusinessCardFromImage(
+        jpegBytes: ByteArray
+    ): Result<AiGatewayResult<ExtractedBusinessCard>> {
+        if (jpegBytes.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Dữ liệu ảnh trống."))
+        }
+        return executeWithFallback(AiTaskType.VISION_OCR) { client, provider ->
+            client.analyzeImageWithPrompt(
+                provider = provider,
+                prompt = BusinessCardVcardBuilder.BUSINESS_CARD_PROMPT,
+                jpegBytes = jpegBytes
+            ).mapCatching { rawJson ->
+                BusinessCardVcardBuilder.parseBusinessCardJson(rawJson)
+            }
+        }
+    }
+
     suspend fun synthesizeSpeech(
         text: String,
         voiceName: String,

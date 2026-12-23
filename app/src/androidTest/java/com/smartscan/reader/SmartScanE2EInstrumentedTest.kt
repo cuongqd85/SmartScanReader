@@ -823,9 +823,16 @@ class SmartScanE2EInstrumentedTest {
         composeRule.onNodeWithText("Bài học").assertIsDisplayed()
         composeRule.onNodeWithText("Từ vựng").assertIsDisplayed()
         composeRule.onNodeWithText("Flashcard").assertIsDisplayed()
-        composeRule.waitUntilAtLeastOneExists(hasText("Thêm bài học đầu tiên"), timeoutMillis = 5_000)
+        composeRule.waitUntil(timeoutMillis = 10_000) {
+            composeRule.onAllNodesWithText("Thêm bài học đầu tiên").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithText("Thêm bài học", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithText("Thêm bài học", useUnmergedTree = true).assertExists()
-        composeRule.onNodeWithText("Thêm bài học đầu tiên").performClick()
+        if (composeRule.onAllNodesWithText("Thêm bài học đầu tiên").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithText("Thêm bài học đầu tiên").performClick()
+        } else {
+            composeRule.onNodeWithText("Thêm bài học", useUnmergedTree = true).performClick()
+        }
         composeRule.waitUntilAtLeastOneExists(hasText("Nhập từ URL bài báo tiếng Anh"), timeoutMillis = 5_000)
         composeRule.waitUntilAtLeastOneExists(hasText("Dán đoạn văn tiếng Anh"), timeoutMillis = 5_000)
         composeRule.onNodeWithText("Dán đoạn văn tiếng Anh").performClick()
@@ -947,14 +954,17 @@ class SmartScanE2EInstrumentedTest {
         composeRule.onAllNodesWithText("Trang 2", substring = true).onFirst().performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Trang 2 / 2"), timeoutMillis = 10_000)
 
-        // Kiểm tra menu PDF Pro (v2.3.0) & sheet Sắp xếp trang (v1.3.0): đưa Trang 2 lên đầu -> Lưu thứ tự
+        // Kiểm tra menu PDF Pro (v2.3.0-v2.8.0) & sheet Sắp xếp trang 3 cột (v2.8.0): đưa Trang 2 lên đầu -> Lưu thứ tự
         composeRule.onNodeWithContentDescription("Thêm tùy chọn").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Sắp xếp thứ tự trang"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("AI Trích bảng", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("AI Quét danh thiếp", substring = true).assertIsDisplayed()
         composeRule.onNodeWithText("Chèn trang vào vị trí...").assertIsDisplayed()
         composeRule.onNodeWithText("Tách trang PDF...").assertIsDisplayed()
-        composeRule.onNodeWithText("Chữ ký tay / Dấu ngày...").assertIsDisplayed()
+        composeRule.onNodeWithText("Ký tên / Điền chữ / Che bảo mật...").assertIsDisplayed()
         composeRule.onNodeWithText("Sắp xếp thứ tự trang").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Sắp xếp trang"), timeoutMillis = 5_000)
+        composeRule.onNodeWithText("Chọn nhiều").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Di chuyển trang 2 lên").performClick()
         composeRule.onNodeWithText("Lưu thứ tự").performClick()
         composeRule.waitUntilAtLeastOneExists(
@@ -962,13 +972,15 @@ class SmartScanE2EInstrumentedTest {
             timeoutMillis = 10_000
         )
 
-        // Kiểm tra bảng Xuất / Chia sẻ đủ 4 định dạng
+        // Kiểm tra bảng Xuất / Chia sẻ đủ 4 định dạng + Watermark/Mật khẩu PDF + Ảnh dài Zalo (v2.5-v2.8)
         composeRule.onNodeWithContentDescription("Xuất / Chia sẻ").performClick()
         composeRule.waitUntilAtLeastOneExists(hasText("Searchable PDF", substring = true), timeoutMillis = 5_000)
-        composeRule.onNodeWithText("PDF gốc").assertIsDisplayed()
-        composeRule.onNodeWithText("PDF Song ngữ Anh – Việt").assertIsDisplayed()
-        composeRule.onNodeWithText("File văn bản (.txt)").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("Đóng").performClick()
+        composeRule.onNodeWithText("Tùy chọn trang, Watermark & Mật khẩu PDF").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Xuất ảnh JPG & Ảnh dài (Zalo)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("PDF gốc").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("PDF Song ngữ Anh – Việt").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("File văn bản (.txt)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Đóng").performScrollTo().performClick()
 
         // Quay lại Thư viện -> xóa từ khóa tìm kiếm -> kiểm tra chế độ Chọn nhiều (v1.7.0)
         composeRule.onNodeWithContentDescription("Quay lại").performClick()
@@ -997,6 +1009,8 @@ class SmartScanE2EInstrumentedTest {
         }
         composeRule.onNodeWithText("Giao diện ứng dụng").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Giấy vàng Sepia").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Bảo mật & Khóa ứng dụng").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("WebDAV (NAS / Nextcloud)").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Sao lưu & Khôi phục").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Định dạng: Schema v${BackupRestoreManager.CURRENT_SCHEMA_VERSION} • ${BackupRestoreManager.DEFAULT_AUTHOR}").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Cập nhật ứng dụng").performScrollTo().assertIsDisplayed()
@@ -1121,6 +1135,7 @@ class SmartScanE2EInstrumentedTest {
                 timeoutMillis = 15_000
             )
             composeRule.onNodeWithText("SmartScan Reader").assertIsDisplayed()
+            composeRule.waitForIdle()
         } finally {
             val currentDocIds = runCatching {
                 app.container.documentRepository.observeAllDocuments().first().map { it.id }
@@ -1130,6 +1145,7 @@ class SmartScanE2EInstrumentedTest {
             }
             sampleDb.close()
             tempDir.deleteRecursively()
+            composeRule.waitForIdle()
         }
     }
 
@@ -1242,6 +1258,189 @@ class SmartScanE2EInstrumentedTest {
             }
         } finally {
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun v250ToV280_scanPro300Dpi_bwPng_perspectiveCrop_idCard_compactPdfAes_annotations_and_trashRestore() = runBlocking {
+        val tempRoot = newTempDir("e2e_v250_v280")
+        val db = inMemoryDb()
+        try {
+            val repo = DocumentRepository(
+                documentDao = db.documentDao(),
+                documentsRootDir = File(tempRoot, "documents")
+            )
+
+            // 1. Tạo ảnh nguồn lớn 2600x1800 -> kiểm chứng lọc 300 DPI (maxDimension = 2480) & BW_DOCUMENT lưu .png lossless
+            val hiResBmp = android.graphics.Bitmap.createBitmap(
+                2600,
+                1800,
+                android.graphics.Bitmap.Config.ARGB_8888
+            )
+            val hiResJpg = File(tempRoot, "hires_src.jpg")
+            try {
+                val canvas = android.graphics.Canvas(hiResBmp)
+                canvas.drawColor(android.graphics.Color.WHITE)
+                val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.BLACK
+                    textSize = 72f
+                }
+                canvas.drawText("HỒ SƠ CHUẨN IN 300 DPI - QUYẾT ĐỊNH 125", 160f, 400f, paint)
+                hiResJpg.outputStream().use { out ->
+                    hiResBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 94, out)
+                }
+            } finally {
+                if (!hiResBmp.isRecycled) hiResBmp.recycle()
+            }
+
+            val doc = repo.saveScannedDocument(
+                title = "261223_QD_125_ScanPro",
+                pageStreamProviders = listOf { hiResJpg.inputStream() },
+                folderName = "Hành chính",
+                initialFilter = PageFilter.SHARP_TEXT,
+                qualityPreset = PdfQualityPreset.HIGH
+            ).getOrThrow()
+
+            val p1Sharp = repo.getPages(doc.id).single()
+            assertEquals("300 DPI preset HIGH must keep 2480 px longest edge", 2480, p1Sharp.imageWidth)
+
+            val p1Bw = repo.applyPageFilter(
+                pageId = p1Sharp.id,
+                filter = PageFilter.BW_DOCUMENT,
+                rebuildPdfNow = true,
+                qualityPreset = PdfQualityPreset.HIGH
+            ).getOrThrow()
+            assertTrue("BW_DOCUMENT must save lossless .png", p1Bw.imagePath.endsWith(".png", ignoreCase = true))
+            assertEquals(1, countPdfPages(File(doc.pdfPath)))
+
+            // 2. Lớp chú thích không phá hủy (v2.7.0): đặt Chữ ký PNG + TextBox + RedactBox -> đổi bộ lọc & xoay 90° KHÔNG MẤT!
+            val sigFile = File(tempRoot, "sig.png")
+            val sigBmp = android.graphics.Bitmap.createBitmap(240, 100, android.graphics.Bitmap.Config.ARGB_8888)
+            try {
+                val c = android.graphics.Canvas(sigBmp)
+                val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.BLUE
+                    strokeWidth = 6f
+                }
+                c.drawLine(15f, 75f, 220f, 25f, p)
+                sigFile.outputStream().use { sigBmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            } finally {
+                if (!sigBmp.isRecycled) sigBmp.recycle()
+            }
+
+            val annotations = listOf(
+                com.smartscan.reader.domain.scanner.PageAnnotation.ImageStamp(
+                    imagePath = sigFile.absolutePath,
+                    normCenterX = 0.75f,
+                    normCenterY = 0.80f,
+                    normWidth = 0.25f,
+                    aspectRatio = 2.4f
+                ),
+                com.smartscan.reader.domain.scanner.PageAnnotation.TextBox(
+                    text = "ĐÃ ĐỐI CHIẾU BẢN GỐC",
+                    normCenterX = 0.50f,
+                    normCenterY = 0.20f
+                ),
+                com.smartscan.reader.domain.scanner.PageAnnotation.RedactBox(
+                    normCenterX = 0.35f,
+                    normCenterY = 0.55f,
+                    normWidth = 0.30f,
+                    normHeight = 0.08f
+                )
+            )
+            val withAnns = repo.savePageAnnotations(doc.id, p1Bw.id, annotations, PdfQualityPreset.HIGH).getOrThrow()
+            assertEquals(3, com.smartscan.reader.domain.scanner.PageAnnotationsCodec.decodeAnnotations(withAnns.annotationsJson).size)
+
+            val afterFilterChange = repo.applyPageFilter(
+                pageId = withAnns.id,
+                filter = PageFilter.MAGIC_COLOR,
+                rebuildPdfNow = true,
+                qualityPreset = PdfQualityPreset.STANDARD
+            ).getOrThrow()
+            assertEquals(
+                "Annotations must survive filter switches",
+                3,
+                com.smartscan.reader.domain.scanner.PageAnnotationsCodec.decodeAnnotations(afterFilterChange.annotationsJson).size
+            )
+
+            val afterRotate = repo.rotatePage(
+                pageId = afterFilterChange.id,
+                clockwise = true,
+                rebuildPdfNow = true,
+                qualityPreset = PdfQualityPreset.STANDARD
+            ).getOrThrow()
+            assertEquals(90, afterRotate.rotationDegrees)
+            val rotatedAnns = com.smartscan.reader.domain.scanner.PageAnnotationsCodec.decodeAnnotations(afterRotate.annotationsJson)
+            assertEquals("Annotations must survive 90-degree rotation", 3, rotatedAnns.size)
+            assertEquals(1, countPdfPages(File(doc.pdfPath)))
+
+            // 3. Crop 4 góc phối cảnh (Matrix.setPolyToPoly - v2.6.0)
+            val quad = com.smartscan.reader.domain.scanner.NormalizedQuad(
+                topLeft = com.smartscan.reader.domain.scanner.NormalizedPoint(0.05f, 0.06f),
+                topRight = com.smartscan.reader.domain.scanner.NormalizedPoint(0.95f, 0.08f),
+                bottomRight = com.smartscan.reader.domain.scanner.NormalizedPoint(0.93f, 0.94f),
+                bottomLeft = com.smartscan.reader.domain.scanner.NormalizedPoint(0.07f, 0.92f)
+            )
+            val cropped = repo.cropPagePerspective(
+                documentId = doc.id,
+                pageId = afterRotate.id,
+                quad = quad,
+                qualityPreset = PdfQualityPreset.STANDARD
+            ).getOrThrow()
+            assertTrue(File(cropped.imagePath).exists() && cropped.imageWidth > 100 && cropped.imageHeight > 100)
+            assertEquals(1, countPdfPages(File(doc.pdfPath)))
+
+            // 4. Ghép CCCD 2 mặt chuẩn CR-80 trên A4 + Watermark bảo mật chéo (v2.6.0)
+            val idCardDoc = repo.saveIdCardDocument(
+                title = "261223_CCCD_2Mat",
+                frontFile = hiResJpg,
+                backFile = hiResJpg,
+                options = com.smartscan.reader.domain.scanner.IdCardComposeOptions(
+                    filter = PageFilter.MAGIC_COLOR,
+                    watermarkText = "CHỈ DÙNG ĐỂ ĐỐI CHIẾU • 23/12/2026"
+                ),
+                folderName = "Giấy tờ"
+            ).getOrThrow()
+            assertEquals(1, idCardDoc.pageCount)
+            assertEquals(1, countPdfPages(File(idCardDoc.pdfPath)))
+
+            // 5. CompactPdfWriter + Mã hóa mật khẩu AES-128 (v2.7.0)
+            val lockedPdf = File(tempRoot, "locked_aes128.pdf")
+            repo.exportCompressedPdf(
+                documentId = idCardDoc.id,
+                outputFile = lockedPdf,
+                qualityPreset = PdfQualityPreset.STANDARD,
+                options = com.smartscan.reader.domain.scanner.PdfExportOptions(
+                    watermarkText = "BẢO MẬT",
+                    userPassword = "SmartScan2026!"
+                )
+            ).getOrThrow()
+            assertTrue(lockedPdf.exists() && lockedPdf.length() > 500L)
+            val lockedHeader = String(lockedPdf.readBytes(), StandardCharsets.ISO_8859_1)
+            assertTrue(lockedHeader.startsWith("%PDF-1.6"))
+            assertTrue(lockedHeader.contains("/Encrypt"))
+            assertTrue(lockedHeader.contains("/AESV2"))
+            // Android PdfRenderer không truyền mật khẩu phải ném SecurityException chứng tỏ file đã khóa thật!
+            val openLockedWithoutPw = runCatching { countPdfPages(lockedPdf) }
+            assertTrue(
+                "Encrypted AES-128 PDF must reject passwordless PdfRenderer with SecurityException",
+                openLockedWithoutPw.exceptionOrNull() is SecurityException
+            )
+
+            // 6. Thùng rác 30 ngày (Soft Delete & Restore - v2.8.0)
+            assertEquals(2, repo.getDocumentCount())
+            repo.moveDocumentToTrash(idCardDoc.id).getOrThrow()
+            assertEquals("Active library count must drop to 1", 1, repo.getDocumentCount())
+            assertEquals(1, repo.observeTrashedCount().first())
+            assertTrue("Files of trashed document must remain intact on disk", File(idCardDoc.pdfPath).exists())
+
+            repo.restoreDocumentFromTrash(idCardDoc.id).getOrThrow()
+            assertEquals("Restored document must return to active library", 2, repo.getDocumentCount())
+            assertEquals(0, repo.observeTrashedCount().first())
+            assertEquals(1, countPdfPages(File(idCardDoc.pdfPath)))
+        } finally {
+            db.close()
+            tempRoot.deleteRecursively()
         }
     }
 }

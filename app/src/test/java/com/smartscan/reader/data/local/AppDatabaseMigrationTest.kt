@@ -18,8 +18,8 @@ import java.text.Normalizer
 class AppDatabaseMigrationTest {
 
     @Test
-    fun databaseVersionIsFiveWithCompleteMigrations1To5AndMatchingExportedSchema() {
-        assertEquals(5, AppDatabase.SCHEMA_VERSION)
+    fun databaseVersionIsSixWithCompleteMigrations1To6AndMatchingExportedSchema() {
+        assertEquals(6, AppDatabase.SCHEMA_VERSION)
         val sql12 = AppDatabase.MIGRATION_1_2_SQL
         assertEquals(6, sql12.size)
         assertTrue(sql12.contains("ALTER TABLE pages ADD COLUMN qualityScore INTEGER NOT NULL DEFAULT -1"))
@@ -55,18 +55,36 @@ class AppDatabaseMigrationTest {
         assertTrue(sql45.contains("ALTER TABLE pages ADD COLUMN adjustmentsJson TEXT NOT NULL DEFAULT ''"))
         assertTrue(sql45.contains("ALTER TABLE paragraphs ADD COLUMN linesJson TEXT NOT NULL DEFAULT ''"))
 
-        // Xác minh file schema Room 5.json đã được KSP xuất ra và khớp 100% các cột mới
-        val schemaCandidates = listOf(
+        assertEquals(5, AppDatabase.MIGRATION_5_6.startVersion)
+        assertEquals(6, AppDatabase.MIGRATION_5_6.endVersion)
+        val sql56 = AppDatabase.MIGRATION_5_6_SQL
+        assertEquals(2, sql56.size)
+        assertTrue(sql56.contains("ALTER TABLE documents ADD COLUMN deletedAt INTEGER"))
+        assertTrue(sql56.contains("CREATE INDEX IF NOT EXISTS `index_documents_deletedAt` ON `documents` (`deletedAt`)"))
+
+        // Xác minh file schema Room 5.json & 6.json đã được KSP xuất ra và khớp 100% các cột mới
+        val schema5Candidates = listOf(
             File("schemas/com.smartscan.reader.data.local.AppDatabase/5.json"),
             File("app/schemas/com.smartscan.reader.data.local.AppDatabase/5.json")
         )
-        val schema5File = schemaCandidates.firstOrNull { it.exists() }
+        val schema5File = schema5Candidates.firstOrNull { it.exists() }
         assertNotNull("Expected Room exported schema 5.json to exist", schema5File)
         val schema5Json = schema5File!!.readText()
         assertTrue(schema5Json.contains("\"version\": 5"))
         assertTrue(schema5Json.contains("`annotationsJson` TEXT NOT NULL"))
         assertTrue(schema5Json.contains("`adjustmentsJson` TEXT NOT NULL"))
         assertTrue(schema5Json.contains("`linesJson` TEXT NOT NULL"))
+
+        val schema6Candidates = listOf(
+            File("schemas/com.smartscan.reader.data.local.AppDatabase/6.json"),
+            File("app/schemas/com.smartscan.reader.data.local.AppDatabase/6.json")
+        )
+        val schema6File = schema6Candidates.firstOrNull { it.exists() }
+        assertNotNull("Expected Room exported schema 6.json to exist", schema6File)
+        val schema6Json = schema6File!!.readText()
+        assertTrue(schema6Json.contains("\"version\": 6"))
+        assertTrue(schema6Json.contains("`deletedAt` INTEGER"))
+        assertTrue(schema6Json.contains("index_documents_deletedAt"))
     }
 
     private fun buildProxyCursor(
@@ -105,7 +123,7 @@ class AppDatabaseMigrationTest {
     }
 
     @Test
-    fun fullMigrationChainV1ToV5ExecutesInOrderAndPreservesLegacyData() {
+    fun fullMigrationChainV1ToV6ExecutesInOrderAndPreservesLegacyData() {
         val executedSql = mutableListOf<String>()
         val boundInserts = mutableListOf<Pair<String, List<Any?>>>()
 
@@ -154,19 +172,22 @@ class AppDatabaseMigrationTest {
             }
         } as SupportSQLiteDatabase
 
-        // Chạy tuần tự toàn bộ chuỗi Migration v1 -> v2 -> v3 -> v4 -> v5
+        // Chạy tuần tự toàn bộ chuỗi Migration v1 -> v2 -> v3 -> v4 -> v5 -> v6
         AppDatabase.MIGRATION_1_2.migrate(fakeDb)
         AppDatabase.MIGRATION_2_3.migrate(fakeDb)
         AppDatabase.MIGRATION_3_4.migrate(fakeDb)
         AppDatabase.MIGRATION_4_5.migrate(fakeDb)
+        AppDatabase.MIGRATION_5_6.migrate(fakeDb)
 
-        // Kiểm tra toàn bộ lệnh SQL quan trọng của cả 4 bước migration đã thực thi đúng thứ tự
+        // Kiểm tra toàn bộ lệnh SQL quan trọng của cả 5 bước migration đã thực thi đúng thứ tự
         val idx12 = executedSql.indexOfFirst { it.contains("ADD COLUMN qualityScore") }
         val idx23 = executedSql.indexOfFirst { it.contains("CREATE VIRTUAL TABLE IF NOT EXISTS `paragraphs_fts`") }
         val idx34 = executedSql.indexOfFirst { it.contains("ALTER TABLE `vocab_new` RENAME TO `vocab`") }
         val idx45Ann = executedSql.indexOfFirst { it.contains("ALTER TABLE pages ADD COLUMN annotationsJson") }
         val idx45Adj = executedSql.indexOfFirst { it.contains("ALTER TABLE pages ADD COLUMN adjustmentsJson") }
         val idx45Lines = executedSql.indexOfFirst { it.contains("ALTER TABLE paragraphs ADD COLUMN linesJson") }
+        val idx56Col = executedSql.indexOfFirst { it.contains("ALTER TABLE documents ADD COLUMN deletedAt INTEGER") }
+        val idx56Idx = executedSql.indexOfFirst { it.contains("index_documents_deletedAt") }
 
         assertTrue(idx12 >= 0)
         assertTrue(idx23 > idx12)
@@ -174,6 +195,8 @@ class AppDatabaseMigrationTest {
         assertTrue(idx45Ann > idx34)
         assertTrue(idx45Adj > idx34)
         assertTrue(idx45Lines > idx34)
+        assertTrue(idx56Col > idx45Lines)
+        assertTrue(idx56Idx > idx56Col)
 
         // Xác minh dữ liệu legacy đoạn văn (v2->v3) & từ vựng (v3->v4) được bảo toàn trọn vẹn qua chuỗi migrate
         assertTrue(

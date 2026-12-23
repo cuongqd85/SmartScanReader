@@ -11,7 +11,8 @@ enum class CloudProviderType(
     val redirectPath: String,
     val defaultFolderName: String,
     val scopeSummary: String,
-    val oauthScopes: List<String>
+    val oauthScopes: List<String>,
+    val usesOAuth: Boolean = true
 ) {
     GOOGLE_DRIVE(
         id = "gdrive",
@@ -39,6 +40,16 @@ enum class CloudProviderType(
         defaultFolderName = "SmartScan Reader",
         scopeSummary = "files.content.write, files.metadata.read",
         oauthScopes = listOf("files.content.write", "files.metadata.read", "account_info.read")
+    ),
+    WEBDAV(
+        id = "webdav",
+        displayName = "WebDAV (NAS / Nextcloud)",
+        shortLabel = "WebDAV",
+        redirectPath = "webdav",
+        defaultFolderName = "SmartScan Reader",
+        scopeSummary = "Nextcloud, Synology NAS, Paperless-ngx, OwnCloud",
+        oauthScopes = emptyList(),
+        usesOAuth = false
     );
 
     companion object {
@@ -60,27 +71,38 @@ data class CloudAccountConfig(
     val accountLabel: String = "",
     val defaultFolderId: String = "",
     val defaultFolderName: String = "",
+    val serverUrl: String = "",
+    val username: String = "",
+    val encryptedPassword: String = "",
     val enabled: Boolean = false,
     val lastSyncedAtMs: Long = 0L,
     val lastError: String = ""
 ) {
     val isConnected: Boolean
-        get() = enabled && (encryptedAccessToken.isNotBlank() || encryptedRefreshToken.isNotBlank())
+        get() = if (provider == CloudProviderType.WEBDAV) {
+            enabled && serverUrl.isNotBlank()
+        } else {
+            enabled && (encryptedAccessToken.isNotBlank() || encryptedRefreshToken.isNotBlank())
+        }
 
     val displayFolderLabel: String
-        get() = defaultFolderName.ifBlank {
-            if (provider == CloudProviderType.DROPBOX) "/${provider.defaultFolderName}" else "Thư mục gốc"
+        get() = when {
+            defaultFolderName.isNotBlank() -> defaultFolderName
+            provider == CloudProviderType.WEBDAV -> "/ (Thư mục gốc WebDAV)"
+            provider == CloudProviderType.DROPBOX -> "/${provider.defaultFolderName}"
+            else -> "Thư mục gốc"
         }
 
     fun toTargetFolder(): CloudFolder? {
         if (defaultFolderId.isBlank() && defaultFolderName.isBlank()) return null
+        if (provider == CloudProviderType.WEBDAV && defaultFolderName.trim() == "/") return null
         return CloudFolder(
             id = defaultFolderId,
             name = defaultFolderName.ifBlank { provider.defaultFolderName },
-            path = if (provider == CloudProviderType.DROPBOX) {
-                defaultFolderId.ifBlank { "/${defaultFolderName.trimStart('/')}" }
-            } else {
-                defaultFolderName
+            path = when (provider) {
+                CloudProviderType.DROPBOX, CloudProviderType.WEBDAV ->
+                    defaultFolderId.ifBlank { "/${defaultFolderName.trimStart('/')}" }
+                else -> defaultFolderName
             }
         )
     }
@@ -143,10 +165,11 @@ data class CloudUploadTask(
 ) {
     fun targetFolderOrNull(): CloudFolder? {
         if (folderId.isBlank() && folderName.isBlank()) return null
+        if (provider == CloudProviderType.WEBDAV && folderName.trim() == "/") return null
         return CloudFolder(
             id = folderId,
             name = folderName.ifBlank { provider.defaultFolderName },
-            path = if (provider == CloudProviderType.DROPBOX) {
+            path = if (provider == CloudProviderType.DROPBOX || provider == CloudProviderType.WEBDAV) {
                 folderId.ifBlank { "/${folderName.trimStart('/')}" }
             } else {
                 folderName
@@ -261,6 +284,21 @@ object CloudOAuthGuides {
                     "Sao chép App key dán vào ô Client ID trong SmartScan Reader rồi bấm Kết nối."
                 ),
                 note = "Dropbox hỗ trợ tốt OAuth 2.0 PKCE + refresh token (`token_access_type=offline`), thiết lập 1 lần dùng lâu dài."
+            )
+
+            CloudProviderType.WEBDAV -> CloudOAuthGuide(
+                provider = provider,
+                title = "Hướng dẫn kết nối WebDAV (Nextcloud / NAS / Paperless-ngx)",
+                consoleName = "Máy chủ WebDAV cá nhân / doanh nghiệp",
+                consoleUrl = "https://docs.nextcloud.com/server/latest/user_manual/en/files/access_webdav.html",
+                redirectUri = "https://<domain>/remote.php/dav/files/<username>/",
+                steps = listOf(
+                    "Nextcloud / OwnCloud: dùng URL `https://<domain>/remote.php/dav/files/<username>/` và tạo **App Password** trong Settings → Security.",
+                    "Synology NAS: bật gói **WebDAV Server** (cổng HTTPS `5006`), nhập `https://<ip-hoac-ddns>:5006/<shared-folder>/` kèm tài khoản DSM.",
+                    "Paperless-ngx (thư mục consume qua Nginx/Rclone/WebDAV): nhập thẳng URL WebDAV trỏ vào thư mục `consume` và đặt Thư mục đích là `/` để Paperless tự động lập chỉ mục ngay khi đẩy PDF.",
+                    "Mật khẩu WebDAV được mã hóa an toàn bằng **Android Keystore (AES-256-GCM)** ngay trên thiết bị."
+                ),
+                note = "Mẹo bảo mật: Ưu tiên dùng `https://` và mật khẩu ứng dụng riêng (App Password) thay vì mật khẩu quản trị chính."
             )
         }
     }

@@ -110,6 +110,14 @@ interface AiProviderClient {
         UnsupportedOperationException("${provider.config.displayName} chưa hỗ trợ tóm tắt tài liệu.")
     )
 
+    suspend fun analyzeImageWithPrompt(
+        provider: ResolvedAiProvider,
+        prompt: String,
+        jpegBytes: ByteArray
+    ): Result<String> = Result.failure(
+        UnsupportedOperationException("${provider.config.displayName} chưa hỗ trợ phân tích ảnh trực tiếp.")
+    )
+
     suspend fun synthesizeSpeech(
         provider: ResolvedAiProvider,
         text: String,

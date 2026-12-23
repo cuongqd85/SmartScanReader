@@ -21,6 +21,7 @@ class CloudConnectorRegistry(
     private val googleDriveConnector: CloudConnector = GoogleDriveConnector(),
     private val oneDriveConnector: CloudConnector = OneDriveConnector(),
     private val dropboxConnector: CloudConnector = DropboxConnector(),
+    private val webDavConnector: WebDavConnector = WebDavConnector(),
     private val settingsDataStore: SettingsDataStore,
     private val secretCipher: SecretCipher = settingsDataStore.secretCipher,
     private val buildConfigClientIdProvider: (CloudProviderType) -> String = { provider ->
@@ -28,6 +29,7 @@ class CloudConnectorRegistry(
             CloudProviderType.GOOGLE_DRIVE -> BuildConfig.GDRIVE_OAUTH_CLIENT_ID
             CloudProviderType.ONEDRIVE -> BuildConfig.ONEDRIVE_OAUTH_CLIENT_ID
             CloudProviderType.DROPBOX -> BuildConfig.DROPBOX_OAUTH_CLIENT_ID
+            CloudProviderType.WEBDAV -> ""
         }
     },
     private val clock: () -> Long = System::currentTimeMillis
@@ -42,6 +44,7 @@ class CloudConnectorRegistry(
         CloudProviderType.GOOGLE_DRIVE -> googleDriveConnector
         CloudProviderType.ONEDRIVE -> oneDriveConnector
         CloudProviderType.DROPBOX -> dropboxConnector
+        CloudProviderType.WEBDAV -> error("WebDAV sử dụng WebDavConnector trực tiếp.")
     }
 
     fun resolveClientId(provider: CloudProviderType, account: CloudAccountConfig?): String {
@@ -223,13 +226,92 @@ class CloudConnectorRegistry(
                 CloudAccountConfig(
                     provider = provider,
                     clientId = existing.clientId,
+                    serverUrl = if (provider == CloudProviderType.WEBDAV) existing.serverUrl else "",
+                    username = if (provider == CloudProviderType.WEBDAV) existing.username else "",
+                    defaultFolderName = if (provider == CloudProviderType.WEBDAV) existing.defaultFolderName else "",
                     enabled = false
                 )
             }
         }
     }
 
+    suspend fun saveAndVerifyWebDavAccount(
+        serverUrl: String,
+        username: String,
+        rawPassword: String?,
+        defaultFolderName: String
+    ): Result<CloudAccountConfig> = providerMutexes.getValue(CloudProviderType.WEBDAV).withLock {
+        try {
+            val normalizedUrl = WebDavConnector.normalizeServerUrl(serverUrl)
+            val cleanUser = username.trim()
+            val existing = settingsDataStore.getSettings().cloudAccountFor(CloudProviderType.WEBDAV)
+            val plainPassword = rawPassword ?: secretCipher.decrypt(existing.encryptedPassword)
+
+            val hostLabel = webDavConnector.testConnection(
+                serverUrl = normalizedUrl,
+                username = cleanUser,
+                password = plainPassword
+            ).getOrThrow()
+
+            val cleanFolder = defaultFolderName.trim()
+            if (cleanFolder.isNotBlank() && cleanFolder != "/") {
+                webDavConnector.ensureFolder(
+                    serverUrl = normalizedUrl,
+                    username = cleanUser,
+                    password = plainPassword,
+                    folderPath = cleanFolder
+                ).getOrThrow()
+            }
+
+            val folderId = when {
+                cleanFolder.isBlank() || cleanFolder == "/" -> "/"
+                else -> "/${WebDavConnector.splitCleanSegments(cleanFolder).joinToString("/")}"
+            }
+            val folderDisplay = when {
+                cleanFolder.isBlank() || cleanFolder == "/" -> "/"
+                else -> WebDavConnector.splitCleanSegments(cleanFolder).joinToString("/")
+            }
+
+            val updated = CloudAccountConfig(
+                provider = CloudProviderType.WEBDAV,
+                serverUrl = normalizedUrl,
+                username = cleanUser,
+                encryptedPassword = secretCipher.encryptIfNeeded(plainPassword),
+                accountLabel = hostLabel,
+                defaultFolderId = folderId,
+                defaultFolderName = folderDisplay,
+                enabled = true,
+                lastSyncedAtMs = clock(),
+                lastError = ""
+            )
+            settingsDataStore.upsertCloudAccount(updated)
+            Result.success(updated)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        }
+    }
+
     suspend fun testConnection(provider: CloudProviderType): Result<String> {
+        if (provider == CloudProviderType.WEBDAV) {
+            return withValidWebDavCredentials { account, plainPassword ->
+                val label = webDavConnector.testConnection(
+                    serverUrl = account.serverUrl,
+                    username = account.username,
+                    password = plainPassword
+                ).getOrThrow()
+                val folders = webDavConnector.listSubfolders(
+                    serverUrl = account.serverUrl,
+                    username = account.username,
+                    password = plainPassword
+                ).getOrDefault(emptyList())
+                settingsDataStore.mutateCloudAccount(CloudProviderType.WEBDAV) { current ->
+                    current.copy(accountLabel = label, lastError = "", lastSyncedAtMs = clock())
+                }
+                "Kết nối WebDAV tốt ($label • ${folders.size} thư mục con)"
+            }
+        }
         return withValidAccessToken(provider) { accessToken, connector ->
             val label = connector.fetchAccountLabel(accessToken).getOrThrow()
             val folders = connector.listFolders(accessToken).getOrThrow()
@@ -241,6 +323,16 @@ class CloudConnectorRegistry(
     }
 
     suspend fun listFolders(provider: CloudProviderType): Result<List<CloudFolder>> {
+        if (provider == CloudProviderType.WEBDAV) {
+            return withValidWebDavCredentials { account, plainPassword ->
+                val sub = webDavConnector.listSubfolders(
+                    serverUrl = account.serverUrl,
+                    username = account.username,
+                    password = plainPassword
+                ).getOrThrow()
+                listOf(CloudFolder(id = "/", name = "/ (Thư mục gốc WebDAV)", path = "/")) + sub
+            }
+        }
         return withValidAccessToken(provider) { accessToken, connector ->
             connector.listFolders(accessToken).getOrThrow()
         }
@@ -250,6 +342,16 @@ class CloudConnectorRegistry(
         provider: CloudProviderType,
         folderName: String
     ): Result<CloudFolder> {
+        if (provider == CloudProviderType.WEBDAV) {
+            return withValidWebDavCredentials { account, plainPassword ->
+                webDavConnector.ensureFolder(
+                    serverUrl = account.serverUrl,
+                    username = account.username,
+                    password = plainPassword,
+                    folderPath = folderName
+                ).getOrThrow()
+            }
+        }
         return withValidAccessToken(provider) { accessToken, connector ->
             connector.ensureFolder(accessToken, folderName).getOrThrow()
         }
@@ -261,6 +363,22 @@ class CloudConnectorRegistry(
         remoteFileName: String,
         targetFolder: CloudFolder?
     ): Result<CloudUploadResult> {
+        if (provider == CloudProviderType.WEBDAV) {
+            return withValidWebDavCredentials { account, plainPassword ->
+                val result = webDavConnector.uploadPdf(
+                    serverUrl = account.serverUrl,
+                    username = account.username,
+                    password = plainPassword,
+                    pdfFile = pdfFile,
+                    remoteFileName = remoteFileName,
+                    targetFolder = targetFolder
+                ).getOrThrow()
+                settingsDataStore.mutateCloudAccount(CloudProviderType.WEBDAV) { current ->
+                    current.copy(lastError = "", lastSyncedAtMs = clock())
+                }
+                result
+            }
+        }
         return withValidAccessToken(provider) { accessToken, connector ->
             val result = connector.uploadPdf(
                 accessToken = accessToken,
@@ -289,6 +407,32 @@ class CloudConnectorRegistry(
                 }
             }
             result
+        }
+    }
+
+    private suspend fun <T> withValidWebDavCredentials(
+        block: suspend (account: CloudAccountConfig, plainPassword: String) -> T
+    ): Result<T> = providerMutexes.getValue(CloudProviderType.WEBDAV).withLock {
+        try {
+            val account = settingsDataStore.getSettings().cloudAccounts
+                .firstOrNull { it.provider == CloudProviderType.WEBDAV && it.isConnected }
+                ?: error("Chưa cấu hình máy chủ WebDAV.")
+            val plainPassword = secretCipher.decrypt(account.encryptedPassword)
+            val result = try {
+                block(account, plainPassword)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                settingsDataStore.mutateCloudAccount(CloudProviderType.WEBDAV) { current ->
+                    current.copy(lastError = err.message.orEmpty())
+                }
+                throw err
+            }
+            Result.success(result)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Palette
@@ -110,6 +111,8 @@ import com.smartscan.reader.domain.branding.AppIconManager
 import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.security.AppLockController
+import com.smartscan.reader.ui.security.BiometricAuthHelper
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -163,6 +166,7 @@ fun SettingsScreen(
     var showImportAiDialog by remember { mutableStateOf(false) }
     var importedJsonDraft by remember { mutableStateOf("") }
     var cloudGuideProvider by remember { mutableStateOf<CloudProviderType?>(null) }
+    var authAvailability by remember { mutableStateOf(BiometricAuthHelper.checkAvailability(context)) }
 
     val pickSafDefaultFolderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -243,6 +247,7 @@ fun SettingsScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshTtsStatus()
         viewModel.syncDetectedAppIcon(AppIconManager.detectActiveIcon(context))
+        authAvailability = BiometricAuthHelper.checkAvailability(context)
     }
 
     LaunchedEffect(
@@ -665,6 +670,76 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+
+            // 0c. Bảo mật & Khóa ứng dụng bằng Sinh trắc học / PIN hệ thống
+            SettingsCard(
+                icon = Icons.Rounded.Fingerprint,
+                title = "Bảo mật & Khóa ứng dụng",
+                subtitle = "Bảo vệ hồ sơ riêng tư bằng Vân tay, Khuôn mặt hoặc Mã PIN màn hình thiết bị"
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Khóa ứng dụng bằng Sinh trắc học / PIN",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = authAvailability.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (authAvailability.canEnableLock) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                    }
+                    Switch(
+                        checked = state.settings.appLockEnabled && authAvailability.canEnableLock,
+                        enabled = authAvailability.canEnableLock || state.settings.appLockEnabled,
+                        onCheckedChange = { enabled ->
+                            val latest = BiometricAuthHelper.checkAvailability(context)
+                            authAvailability = latest
+                            viewModel.setAppLockEnabled(enabled, latest.canEnableLock)
+                        },
+                        modifier = Modifier.semantics {
+                            contentDescription = "Khóa ứng dụng bảo mật"
+                        }
+                    )
+                }
+
+                if (state.settings.appLockEnabled && authAvailability.canEnableLock) {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+                    Text(
+                        text = "Tự động khóa lại sau khi ẩn ứng dụng",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SettingsDataStore.PRESET_APP_LOCK_TIMEOUT_SECONDS.forEach { sec ->
+                            FilterChip(
+                                selected = state.settings.appLockTimeoutSeconds == sec,
+                                onClick = {
+                                    viewModel.setAppLockTimeoutSeconds(sec, authAvailability.canEnableLock)
+                                },
+                                label = {
+                                    Text(
+                                        text = AppLockController.formatTimeoutLabel(sec),
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
             }
 
             // 1. Đa AI Provider Mở & OCR (BYOK, mã hóa Android Keystore)
@@ -1492,6 +1567,7 @@ fun SettingsScreen(
                 onConnectOAuth = { provider, clientId ->
                     viewModel.startCloudOAuth(context, provider, clientId)
                 },
+                onSaveWebDavAccount = viewModel::saveWebDavAccount,
                 onTestConnection = viewModel::testCloudConnection,
                 onDisconnect = viewModel::disconnectCloud,
                 onOpenFolderPicker = viewModel::openCloudFolderPicker,

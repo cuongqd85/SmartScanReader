@@ -63,10 +63,22 @@ class TestDocumentDao : DocumentDao {
     val pages = MutableStateFlow<List<PageEntity>>(emptyList())
 
     override fun observeAllDocuments(): Flow<List<DocumentEntity>> =
-        docs.map { list -> list.sortedByDescending { it.updatedAt } }
+        docs.map { list -> list.filter { it.deletedAt == null }.sortedByDescending { it.updatedAt } }
 
     override suspend fun getAllDocuments(): List<DocumentEntity> =
-        docs.value.sortedByDescending { it.updatedAt }
+        docs.value.filter { it.deletedAt == null }.sortedByDescending { it.updatedAt }
+
+    override fun observeTrashedDocuments(): Flow<List<DocumentEntity>> =
+        docs.map { list -> list.filter { it.deletedAt != null }.sortedByDescending { it.deletedAt } }
+
+    override suspend fun getTrashedDocuments(): List<DocumentEntity> =
+        docs.value.filter { it.deletedAt != null }.sortedByDescending { it.deletedAt }
+
+    override fun observeTrashedCount(): Flow<Int> =
+        docs.map { list -> list.count { it.deletedAt != null } }
+
+    override suspend fun getExpiredTrashedDocuments(cutoffMillis: Long): List<DocumentEntity> =
+        docs.value.filter { it.deletedAt != null && it.deletedAt <= cutoffMillis }
 
     override fun observeDocument(documentId: String): Flow<DocumentEntity?> =
         docs.map { list -> list.firstOrNull { it.id == documentId } }
@@ -74,10 +86,26 @@ class TestDocumentDao : DocumentDao {
     override suspend fun getDocumentById(documentId: String): DocumentEntity? =
         docs.value.firstOrNull { it.id == documentId }
 
-    override suspend fun count(): Int = docs.value.size
+    override suspend fun count(): Int = docs.value.count { it.deletedAt == null }
 
     override fun observeFolders(): Flow<List<String>> = docs.map { list ->
-        list.map { it.folderName }.filter { it.isNotBlank() }.distinct().sorted()
+        list.filter { it.deletedAt == null }
+            .map { it.folderName }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sorted()
+    }
+
+    override suspend fun markDocumentDeleted(documentId: String, deletedAt: Long) {
+        docs.value = docs.value.map {
+            if (it.id == documentId) it.copy(deletedAt = deletedAt) else it
+        }
+    }
+
+    override suspend fun restoreDocument(documentId: String, updatedAt: Long) {
+        docs.value = docs.value.map {
+            if (it.id == documentId) it.copy(deletedAt = null, updatedAt = updatedAt) else it
+        }
     }
 
     override suspend fun upsertDocument(document: DocumentEntity) {
@@ -410,6 +438,7 @@ class TestOcrDao(private val docDao: TestDocumentDao) : OcrDao {
         return paragraphs.value.mapNotNull { p ->
             val pg = pageMap[p.pageId] ?: return@mapNotNull null
             val doc = docMap[pg.documentId] ?: return@mapNotNull null
+            if (doc.deletedAt != null) return@mapNotNull null
             val folderMatches = when {
                 selectedFolder == null -> true
                 selectedFolder == uncategorizedSentinel -> doc.folderName.isEmpty()

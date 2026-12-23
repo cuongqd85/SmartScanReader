@@ -71,9 +71,11 @@ data class LibraryUiState(
     val postScanDraft: PostScanSaveDraft? = null,
     val isSelectionMode: Boolean = false,
     val selectedDocumentIds: List<String> = emptyList(),
+    val trashedDocuments: List<DocumentEntity> = emptyList(),
     val settings: AppSettings = AppSettings(),
     private val selectableDocumentsById: Map<String, DocumentEntity> = emptyMap()
 ) {
+    val trashedCount: Int get() = trashedDocuments.size
     val selectedCount: Int get() = selectedDocumentIds.size
     val selectedDocuments: List<DocumentEntity>
         get() {
@@ -208,16 +210,18 @@ class LibraryViewModel(
         busyMessage,
         postScanDraft,
         settingsState,
-        selectionUiFlow
-    ) { busy, draft, settings, selection ->
-        ExtraUiTuple(busy, draft, settings, selection)
+        selectionUiFlow,
+        repository.observeTrashedDocuments()
+    ) { busy, draft, settings, selection, trashed ->
+        ExtraUiTuple(busy, draft, settings, selection, trashed)
     }
 
     private data class ExtraUiTuple(
         val busy: String?,
         val draft: PostScanSaveDraft?,
         val settings: AppSettings,
-        val selection: SelectionUiState
+        val selection: SelectionUiState,
+        val trashed: List<DocumentEntity>
     )
 
     val uiState: StateFlow<LibraryUiState> = combine(
@@ -238,6 +242,7 @@ class LibraryViewModel(
             postScanDraft = extra.draft,
             isSelectionMode = extra.selection.active && hasSelectable,
             selectedDocumentIds = sanitizedIds,
+            trashedDocuments = extra.trashed,
             settings = extra.settings
         )
     }.stateIn(
@@ -677,9 +682,39 @@ class LibraryViewModel(
     fun deleteDocument(documentId: String) {
         viewModelScope.launch {
             ocrRepository?.cancelBackgroundOcr(documentId)
-            repository.deleteDocument(documentId)
-                .onSuccess { _events.send(LibraryEvent.ShowMessage("Đã xóa tài liệu")) }
-                .onFailure { _events.send(LibraryEvent.ShowMessage(it.message ?: "Không thể xóa tài liệu")) }
+            repository.moveDocumentToTrash(documentId)
+                .onSuccess { _events.send(LibraryEvent.ShowMessage("Đã chuyển tài liệu vào Thùng rác (giữ 30 ngày)")) }
+                .onFailure { _events.send(LibraryEvent.ShowMessage(it.message ?: "Không thể chuyển vào Thùng rác")) }
+        }
+    }
+
+    fun restoreDocumentFromTrash(documentId: String) {
+        viewModelScope.launch {
+            repository.restoreDocumentFromTrash(documentId)
+                .onSuccess { _events.send(LibraryEvent.ShowMessage("Đã khôi phục tài liệu về Thư viện")) }
+                .onFailure { _events.send(LibraryEvent.ShowMessage(it.message ?: "Không thể khôi phục tài liệu")) }
+        }
+    }
+
+    fun permanentlyDeleteFromTrash(documentId: String) {
+        viewModelScope.launch {
+            ocrRepository?.cancelBackgroundOcr(documentId)
+            repository.permanentlyDeleteDocument(documentId)
+                .onSuccess { _events.send(LibraryEvent.ShowMessage("Đã xóa vĩnh viễn tài liệu")) }
+                .onFailure { _events.send(LibraryEvent.ShowMessage(it.message ?: "Không thể xóa vĩnh viễn")) }
+        }
+    }
+
+    fun emptyTrash() {
+        viewModelScope.launch {
+            busyMessage.value = "Đang dọn sạch Thùng rác..."
+            val res = repository.emptyTrash()
+            busyMessage.value = null
+            res.onSuccess { count ->
+                _events.send(LibraryEvent.ShowMessage("Đã xóa vĩnh viễn $count tài liệu khỏi Thùng rác"))
+            }.onFailure { err ->
+                _events.send(LibraryEvent.ShowMessage(err.message ?: "Không thể dọn sạch Thùng rác"))
+            }
         }
     }
 
@@ -736,15 +771,15 @@ class LibraryViewModel(
         val ids = uiState.value.selectedDocumentIds
         if (ids.isEmpty()) return
         viewModelScope.launch {
-            busyMessage.value = "Đang xóa ${ids.size} tài liệu..."
+            busyMessage.value = "Đang chuyển ${ids.size} tài liệu vào Thùng rác..."
             var deleted = 0
             ids.forEach { id ->
                 ocrRepository?.cancelBackgroundOcr(id)
-                if (repository.deleteDocument(id).isSuccess) deleted++
+                if (repository.moveDocumentToTrash(id).isSuccess) deleted++
             }
             busyMessage.value = null
             clearSelection()
-            _events.send(LibraryEvent.ShowMessage("Đã xóa $deleted/${ids.size} tài liệu"))
+            _events.send(LibraryEvent.ShowMessage("Đã chuyển $deleted/${ids.size} tài liệu vào Thùng rác (30 ngày)"))
         }
     }
 

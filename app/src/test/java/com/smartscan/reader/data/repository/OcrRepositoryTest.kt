@@ -47,14 +47,30 @@ class OcrRepositoryTest {
         private val docs = MutableStateFlow<List<DocumentEntity>>(emptyList())
         val pages = MutableStateFlow<List<PageEntity>>(emptyList())
 
-        override fun observeAllDocuments(): Flow<List<DocumentEntity>> = docs
-        override suspend fun getAllDocuments(): List<DocumentEntity> = docs.value
+        override fun observeAllDocuments(): Flow<List<DocumentEntity>> =
+            docs.map { list -> list.filter { it.deletedAt == null } }
+        override suspend fun getAllDocuments(): List<DocumentEntity> =
+            docs.value.filter { it.deletedAt == null }
+        override fun observeTrashedDocuments(): Flow<List<DocumentEntity>> =
+            docs.map { list -> list.filter { it.deletedAt != null } }
+        override suspend fun getTrashedDocuments(): List<DocumentEntity> =
+            docs.value.filter { it.deletedAt != null }
+        override fun observeTrashedCount(): Flow<Int> =
+            docs.map { list -> list.count { it.deletedAt != null } }
+        override suspend fun getExpiredTrashedDocuments(cutoffMillis: Long): List<DocumentEntity> =
+            docs.value.filter { it.deletedAt != null && it.deletedAt <= cutoffMillis }
         override fun observeDocument(documentId: String): Flow<DocumentEntity?> =
             docs.map { it.firstOrNull { d -> d.id == documentId } }
         override suspend fun getDocumentById(documentId: String): DocumentEntity? =
             docs.value.firstOrNull { it.id == documentId }
-        override suspend fun count(): Int = docs.value.size
+        override suspend fun count(): Int = docs.value.count { it.deletedAt == null }
         override fun observeFolders(): Flow<List<String>> = docs.map { emptyList() }
+        override suspend fun markDocumentDeleted(documentId: String, deletedAt: Long) {
+            docs.value = docs.value.map { if (it.id == documentId) it.copy(deletedAt = deletedAt) else it }
+        }
+        override suspend fun restoreDocument(documentId: String, updatedAt: Long) {
+            docs.value = docs.value.map { if (it.id == documentId) it.copy(deletedAt = null, updatedAt = updatedAt) else it }
+        }
         override suspend fun upsertDocument(document: DocumentEntity) {
             docs.value = docs.value.filterNot { it.id == document.id } + document
         }

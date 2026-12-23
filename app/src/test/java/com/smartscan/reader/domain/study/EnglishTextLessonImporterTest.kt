@@ -37,14 +37,21 @@ class EnglishTextLessonImporterTest {
         val docs = mutableListOf<DocumentEntity>()
         val pages = mutableListOf<PageEntity>()
 
-        override fun observeAllDocuments(): Flow<List<DocumentEntity>> = flowOf(docs)
-        override suspend fun getAllDocuments(): List<DocumentEntity> = docs.toList()
+        override fun observeAllDocuments(): Flow<List<DocumentEntity>> = flowOf(docs.filter { it.deletedAt == null })
+        override suspend fun getAllDocuments(): List<DocumentEntity> = docs.filter { it.deletedAt == null }
+        override fun observeTrashedDocuments(): Flow<List<DocumentEntity>> = flowOf(docs.filter { it.deletedAt != null })
+        override suspend fun getTrashedDocuments(): List<DocumentEntity> = docs.filter { it.deletedAt != null }
+        override fun observeTrashedCount(): Flow<Int> = flowOf(docs.count { it.deletedAt != null })
+        override suspend fun getExpiredTrashedDocuments(cutoffMillis: Long): List<DocumentEntity> =
+            docs.filter { it.deletedAt != null && it.deletedAt <= cutoffMillis }
         override fun observeDocument(documentId: String): Flow<DocumentEntity?> =
             flowOf(docs.firstOrNull { it.id == documentId })
         override suspend fun getDocumentById(documentId: String): DocumentEntity? =
             docs.firstOrNull { it.id == documentId }
-        override suspend fun count(): Int = docs.size
+        override suspend fun count(): Int = docs.count { it.deletedAt == null }
         override fun observeFolders(): Flow<List<String>> = flowOf(emptyList())
+        override suspend fun markDocumentDeleted(documentId: String, deletedAt: Long) = Unit
+        override suspend fun restoreDocument(documentId: String, updatedAt: Long) = Unit
         override suspend fun upsertDocument(document: DocumentEntity) {
             docs.removeAll { it.id == document.id }
             docs.add(document)

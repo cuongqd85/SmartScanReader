@@ -21,6 +21,11 @@ import com.smartscan.reader.data.repository.ParagraphWithSentences
 import com.smartscan.reader.data.repository.TranslationRepository
 import com.smartscan.reader.data.repository.VocabRepository
 import com.smartscan.reader.domain.ai.AiServiceGateway
+import com.smartscan.reader.domain.ai.AiTableExtractor
+import com.smartscan.reader.domain.ai.AiVisionImagePreparer
+import com.smartscan.reader.domain.ai.BusinessCardVcardBuilder
+import com.smartscan.reader.domain.ai.ExtractedBusinessCard
+import com.smartscan.reader.domain.ai.ExtractedTable
 import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.cloud.CloudUploadManager
 import com.smartscan.reader.domain.cloud.SafStorageConnector
@@ -110,6 +115,17 @@ data class ReadAlongState(
     val showTranslation: Boolean = true
 )
 
+data class ExtractedTableSheetState(
+    val table: ExtractedTable,
+    val providerLabel: String,
+    val pageNumber: Int
+)
+
+data class ExtractedCardSheetState(
+    val card: ExtractedBusinessCard,
+    val providerLabel: String
+)
+
 data class DocumentDetailUiState(
     val document: DocumentEntity? = null,
     val pages: List<PageEntity> = emptyList(),
@@ -129,7 +145,9 @@ data class DocumentDetailUiState(
     val ttsErrorDialogMessage: String? = null,
     val detectedLanguage: DocumentLanguage = DocumentLanguage.UNKNOWN,
     val isSummarizingDocument: Boolean = false,
-    val summaryError: String? = null
+    val summaryError: String? = null,
+    val extractedTableSheet: ExtractedTableSheetState? = null,
+    val extractedCardSheet: ExtractedCardSheetState? = null
 )
 
 sealed interface DocumentDetailEvent {
@@ -182,6 +200,8 @@ class DocumentDetailViewModel(
     private val ttsErrorDialogMessage = MutableStateFlow<String?>(null)
     private val isSummarizingDocument = MutableStateFlow(false)
     private val summaryError = MutableStateFlow<String?>(null)
+    private val extractedTableSheet = MutableStateFlow<ExtractedTableSheetState?>(null)
+    private val extractedCardSheet = MutableStateFlow<ExtractedCardSheetState?>(null)
     private var readAlongManuallyStopped = false
 
     private var activeOcrJob: Job? = null
@@ -300,10 +320,19 @@ class DocumentDetailViewModel(
 
     private val summaryUiFlow = combine(
         isSummarizingDocument,
-        summaryError
-    ) { busy, err ->
-        busy to err
+        summaryError,
+        extractedTableSheet,
+        extractedCardSheet
+    ) { busy, err, tableSheet, cardSheet ->
+        AiExtraUiTuple(busy, err, tableSheet, cardSheet)
     }
+
+    private data class AiExtraUiTuple(
+        val isSummarizing: Boolean,
+        val summaryError: String?,
+        val tableSheet: ExtractedTableSheetState?,
+        val cardSheet: ExtractedCardSheetState?
+    )
 
     val uiState: StateFlow<DocumentDetailUiState> = combine(
         baseStateFlow,
@@ -333,8 +362,10 @@ class DocumentDetailViewModel(
             readAlongState = meta.fourth,
             ttsErrorDialogMessage = meta.fifth,
             detectedLanguage = detectedLang,
-            isSummarizingDocument = summaryState.first,
-            summaryError = summaryState.second
+            isSummarizingDocument = summaryState.isSummarizing,
+            summaryError = summaryState.summaryError,
+            extractedTableSheet = summaryState.tableSheet,
+            extractedCardSheet = summaryState.cardSheet
         )
     }.stateIn(
         scope = viewModelScope,
@@ -1452,6 +1483,146 @@ class DocumentDetailViewModel(
         summaryError.value = null
     }
 
+    fun dismissExtractedTableSheet() {
+        extractedTableSheet.value = null
+    }
+
+    fun dismissExtractedCardSheet() {
+        extractedCardSheet.value = null
+    }
+
+    fun extractTableFromPage(page: PageEntity) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        val gateway = aiServiceGateway ?: run {
+            notifyMessage("Dịch vụ AI chưa sẵn sàng.")
+            return
+        }
+        if (!uiState.value.settings.hasAnyVisionAiProvider) {
+            notifyMessage("Chưa cấu hình AI Vision. Hãy vào Cài đặt → Đa AI Provider để thêm API Key (Gemini / OpenRouter / OpenAI / Claude / Groq / Mistral).")
+            return
+        }
+        viewModelScope.launch {
+            busyMessage.value = "AI đang trích xuất bảng biểu trang ${page.pageIndex + 1}..."
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val jpegBytes = AiVisionImagePreparer.encodeFileToJpegBytes(File(page.imagePath))
+                    gateway.extractTableFromImage(jpegBytes).getOrThrow()
+                }
+            }
+            busyMessage.value = null
+            result.onSuccess { res ->
+                val fallbackNote = if (res.usedFallback) " (dự phòng)" else ""
+                extractedTableSheet.value = ExtractedTableSheetState(
+                    table = res.value,
+                    providerLabel = "${res.providerName}$fallbackNote",
+                    pageNumber = page.pageIndex + 1
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        err.message ?: "Không thể trích xuất bảng biểu từ trang này."
+                    )
+                )
+            }
+        }
+    }
+
+    fun exportAndShareTableCsv(table: ExtractedTable) {
+        if (busyMessage.value != null) return
+        val docTitle = uiState.value.document?.title ?: "Bang_du_lieu"
+        viewModelScope.launch {
+            busyMessage.value = "Đang xuất file Excel (.csv)..."
+            val res = withContext(Dispatchers.IO) {
+                AiTableExtractor.exportToCsvFile(
+                    table = table,
+                    outputDir = exportsDir,
+                    suggestedBaseName = table.title.ifBlank { docTitle }
+                )
+            }
+            busyMessage.value = null
+            res.onSuccess { file ->
+                extractedTableSheet.value = null
+                _events.send(
+                    DocumentDetailEvent.ShareExportedFile(
+                        filePath = file.absolutePath,
+                        mimeType = "text/csv",
+                        subject = "${docTitle} (Bảng CSV)",
+                        chooserTitle = "Chia sẻ / Mở bằng Excel hoặc Google Sheets"
+                    )
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(err.message ?: "Không thể xuất file CSV.")
+                )
+            }
+        }
+    }
+
+    fun extractBusinessCardFromPage(page: PageEntity) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        val gateway = aiServiceGateway ?: run {
+            notifyMessage("Dịch vụ AI chưa sẵn sàng.")
+            return
+        }
+        if (!uiState.value.settings.hasAnyVisionAiProvider) {
+            notifyMessage("Chưa cấu hình AI Vision. Hãy vào Cài đặt → Đa AI Provider để thêm API Key (Gemini / OpenRouter / OpenAI / Claude / Groq / Mistral).")
+            return
+        }
+        viewModelScope.launch {
+            busyMessage.value = "AI đang đọc thông tin danh thiếp trang ${page.pageIndex + 1}..."
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val jpegBytes = AiVisionImagePreparer.encodeFileToJpegBytes(File(page.imagePath))
+                    gateway.extractBusinessCardFromImage(jpegBytes).getOrThrow()
+                }
+            }
+            busyMessage.value = null
+            result.onSuccess { res ->
+                val fallbackNote = if (res.usedFallback) " (dự phòng)" else ""
+                extractedCardSheet.value = ExtractedCardSheetState(
+                    card = res.value,
+                    providerLabel = "${res.providerName}$fallbackNote"
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        err.message ?: "Không nhận diện được thông tin danh thiếp trên trang này."
+                    )
+                )
+            }
+        }
+    }
+
+    fun shareBusinessCardVcf(card: ExtractedBusinessCard) {
+        if (busyMessage.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang tạo tệp danh bạ (.vcf)..."
+            val res = withContext(Dispatchers.IO) {
+                BusinessCardVcardBuilder.exportToVcfFile(
+                    card = card,
+                    outputDir = exportsDir,
+                    suggestedBaseName = card.fullName.ifBlank { card.organization }
+                )
+            }
+            busyMessage.value = null
+            res.onSuccess { file ->
+                extractedCardSheet.value = null
+                _events.send(
+                    DocumentDetailEvent.ShareExportedFile(
+                        filePath = file.absolutePath,
+                        mimeType = "text/x-vcard",
+                        subject = card.fullName.ifBlank { "Danh thiếp" },
+                        chooserTitle = "Chia sẻ Danh thiếp (.vcf)"
+                    )
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(err.message ?: "Không thể xuất tệp .vcf.")
+                )
+            }
+        }
+    }
+
     fun summarizeDocumentWithAi() {
         if (isSummarizingDocument.value) return
         val doc = uiState.value.document ?: return
@@ -1753,6 +1924,68 @@ class DocumentDetailViewModel(
                         DocumentDetailEvent.ShowMessage(err.message ?: "Không thể xóa trang")
                     )
                 }
+            busyMessage.value = null
+        }
+    }
+
+    fun deleteSelectedPages(pageIds: Set<String>) {
+        if (pageIds.isEmpty() || busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang xóa ${pageIds.size} trang đã chọn..."
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            repository.deletePages(
+                documentId = documentId,
+                pageIds = pageIds,
+                qualityPreset = preset
+            ).onSuccess { remaining ->
+                val clampedIdx = selectedPageIndex.value.coerceIn(0, (remaining.size - 1).coerceAtLeast(0))
+                selectedPageIndex.value = clampedIdx
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã xóa ${pageIds.size} trang (còn ${remaining.size} trang) và cập nhật PDF"
+                    )
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(err.message ?: "Không thể xóa các trang đã chọn.")
+                )
+            }
+            busyMessage.value = null
+        }
+    }
+
+    fun rotateSelectedPages(pageIds: Set<String>) {
+        if (pageIds.isEmpty() || busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang xoay ${pageIds.size} trang đã chọn..."
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            val targetPages = uiState.value.pages.filter { it.id in pageIds }
+            repository.rotatePages(
+                documentId = documentId,
+                pageIds = pageIds,
+                clockwise = true,
+                qualityPreset = preset,
+                onProgress = { cur, tot ->
+                    busyMessage.value = "Đang xoay trang $cur/$tot..."
+                }
+            ).onSuccess {
+                targetPages.forEach { p ->
+                    if (p.ocrStatus == OcrStatus.DONE || ocrRepository.getPageParagraphs(p.id).isNotEmpty()) {
+                        ocrRepository.clearPageOcr(p.id)
+                    }
+                }
+                overlayParagraphId.value = null
+                overlayEnabled.value = false
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(
+                        "Đã xoay ${pageIds.size} trang 90° và cập nhật PDF"
+                    )
+                )
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage(err.message ?: "Không thể xoay các trang đã chọn.")
+                )
+            }
             busyMessage.value = null
         }
     }
@@ -2133,9 +2366,9 @@ class DocumentDetailViewModel(
     fun deleteDocument() {
         viewModelScope.launch {
             ocrRepository.cancelBackgroundOcr(documentId)
-            repository.deleteDocument(documentId)
+            repository.moveDocumentToTrash(documentId)
                 .onSuccess { _events.send(DocumentDetailEvent.DocumentDeleted) }
-                .onFailure { _events.send(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể xóa tài liệu")) }
+                .onFailure { _events.send(DocumentDetailEvent.ShowMessage(it.message ?: "Không thể chuyển vào Thùng rác")) }
         }
     }
 

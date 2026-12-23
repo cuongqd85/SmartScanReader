@@ -124,7 +124,9 @@ data class AppSettings(
     val englishStudyAddonEnabled: Boolean = false,
     val hasCompletedOnboarding: Boolean = false,
     val studyStreakCount: Int = 0,
-    val studyLastDateEpochDay: Long = -1L
+    val studyLastDateEpochDay: Long = -1L,
+    val appLockEnabled: Boolean = false,
+    val appLockTimeoutSeconds: Int = SettingsDataStore.DEFAULT_APP_LOCK_TIMEOUT_SECONDS
 ) {
     fun cloudAccountFor(provider: CloudProviderType): CloudAccountConfig {
         return cloudAccounts.firstOrNull { it.provider == provider }
@@ -294,7 +296,10 @@ class SettingsDataStore(
                 englishStudyAddonEnabled = prefs[KEY_ENGLISH_STUDY_ADDON_ENABLED] ?: false,
                 hasCompletedOnboarding = prefs[KEY_HAS_COMPLETED_ONBOARDING] ?: false,
                 studyStreakCount = (prefs[KEY_STUDY_STREAK_COUNT] ?: 0).coerceAtLeast(0),
-                studyLastDateEpochDay = prefs[KEY_STUDY_LAST_DATE_EPOCH_DAY] ?: -1L
+                studyLastDateEpochDay = prefs[KEY_STUDY_LAST_DATE_EPOCH_DAY] ?: -1L,
+                appLockEnabled = prefs[KEY_APP_LOCK_ENABLED] ?: false,
+                appLockTimeoutSeconds = (prefs[KEY_APP_LOCK_TIMEOUT_SECONDS] ?: DEFAULT_APP_LOCK_TIMEOUT_SECONDS)
+                    .coerceIn(MIN_APP_LOCK_TIMEOUT_SECONDS, MAX_APP_LOCK_TIMEOUT_SECONDS)
             )
         }
 
@@ -362,6 +367,20 @@ class SettingsDataStore(
                 if (providersChanged || needsGeminiRewrite) {
                     if (providersChanged) {
                         prefs[KEY_AI_PROVIDERS] = settingsJson.encodeToString(updatedProviders)
+                    }
+                }
+
+                val existingAccounts = decodeCloudAccounts(prefs[KEY_CLOUD_ACCOUNTS])
+                if (existingAccounts.isNotEmpty()) {
+                    val migratedAccounts = existingAccounts.map { acc ->
+                        acc.copy(
+                            encryptedAccessToken = secretCipher.encryptIfNeeded(acc.encryptedAccessToken),
+                            encryptedRefreshToken = secretCipher.encryptIfNeeded(acc.encryptedRefreshToken),
+                            encryptedPassword = secretCipher.encryptIfNeeded(acc.encryptedPassword)
+                        )
+                    }
+                    if (migratedAccounts != existingAccounts) {
+                        prefs[KEY_CLOUD_ACCOUNTS] = settingsJson.encodeToString(migratedAccounts)
                     }
                 }
             }
@@ -618,7 +637,8 @@ class SettingsDataStore(
         val secured = accounts.map { acc ->
             acc.copy(
                 encryptedAccessToken = secretCipher.encryptIfNeeded(acc.encryptedAccessToken),
-                encryptedRefreshToken = secretCipher.encryptIfNeeded(acc.encryptedRefreshToken)
+                encryptedRefreshToken = secretCipher.encryptIfNeeded(acc.encryptedRefreshToken),
+                encryptedPassword = secretCipher.encryptIfNeeded(acc.encryptedPassword)
             )
         }
         dataStore.edit { prefs ->
@@ -629,7 +649,8 @@ class SettingsDataStore(
     suspend fun upsertCloudAccount(account: CloudAccountConfig) {
         val secured = account.copy(
             encryptedAccessToken = secretCipher.encryptIfNeeded(account.encryptedAccessToken),
-            encryptedRefreshToken = secretCipher.encryptIfNeeded(account.encryptedRefreshToken)
+            encryptedRefreshToken = secretCipher.encryptIfNeeded(account.encryptedRefreshToken),
+            encryptedPassword = secretCipher.encryptIfNeeded(account.encryptedPassword)
         )
         dataStore.edit { prefs ->
             val current = decodeCloudAccounts(prefs[KEY_CLOUD_ACCOUNTS]).toMutableList()
@@ -656,7 +677,8 @@ class SettingsDataStore(
             updatedSecured = next.copy(
                 provider = provider,
                 encryptedAccessToken = secretCipher.encryptIfNeeded(next.encryptedAccessToken),
-                encryptedRefreshToken = secretCipher.encryptIfNeeded(next.encryptedRefreshToken)
+                encryptedRefreshToken = secretCipher.encryptIfNeeded(next.encryptedRefreshToken),
+                encryptedPassword = secretCipher.encryptIfNeeded(next.encryptedPassword)
             )
             if (idx >= 0) {
                 current[idx] = updatedSecured
@@ -764,6 +786,21 @@ class SettingsDataStore(
         }
     }
 
+    suspend fun setAppLockEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_APP_LOCK_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setAppLockTimeoutSeconds(timeoutSeconds: Int) {
+        dataStore.edit { prefs ->
+            prefs[KEY_APP_LOCK_TIMEOUT_SECONDS] = timeoutSeconds.coerceIn(
+                MIN_APP_LOCK_TIMEOUT_SECONDS,
+                MAX_APP_LOCK_TIMEOUT_SECONDS
+            )
+        }
+    }
+
     companion object {
         const val DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
         const val DEFAULT_AI_VOICE_MODEL = "gemini-2.5-flash-preview-tts"
@@ -773,7 +810,12 @@ class SettingsDataStore(
         const val DEFAULT_READER_FONT_SIZE_SP = 17f
         const val MIN_READER_FONT_SIZE_SP = 13f
         const val MAX_READER_FONT_SIZE_SP = 26f
+        const val DEFAULT_APP_LOCK_TIMEOUT_SECONDS = 60
+        const val MIN_APP_LOCK_TIMEOUT_SECONDS = 0
+        const val MAX_APP_LOCK_TIMEOUT_SECONDS = 3600
         const val AUTO_UPDATE_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
+
+        val PRESET_APP_LOCK_TIMEOUT_SECONDS = listOf(0, 30, 60, 300)
 
         val PRESET_GEMINI_MODELS = listOf(
             "gemini-3-flash-preview",
@@ -819,6 +861,8 @@ class SettingsDataStore(
         private val KEY_HAS_COMPLETED_ONBOARDING = booleanPreferencesKey("has_completed_onboarding")
         private val KEY_STUDY_STREAK_COUNT = intPreferencesKey("study_streak_count")
         private val KEY_STUDY_LAST_DATE_EPOCH_DAY = longPreferencesKey("study_last_date_epoch_day")
+        private val KEY_APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
+        private val KEY_APP_LOCK_TIMEOUT_SECONDS = intPreferencesKey("app_lock_timeout_seconds")
 
         fun computeNextStreak(currentStreak: Int, lastEpochDay: Long, todayEpochDay: Long): Int {
             val safeCurrent = currentStreak.coerceAtLeast(0)

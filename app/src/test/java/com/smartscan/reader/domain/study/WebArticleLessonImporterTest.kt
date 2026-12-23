@@ -40,10 +40,16 @@ class WebArticleLessonImporterTest {
         val docs = mutableListOf<DocumentEntity>()
         override fun observeAllDocuments(): Flow<List<DocumentEntity>> = flowOf(docs)
         override suspend fun getAllDocuments(): List<DocumentEntity> = docs
+        override fun observeTrashedDocuments(): Flow<List<DocumentEntity>> = flowOf(emptyList())
+        override suspend fun getTrashedDocuments(): List<DocumentEntity> = emptyList()
+        override fun observeTrashedCount(): Flow<Int> = flowOf(0)
+        override suspend fun getExpiredTrashedDocuments(cutoffMillis: Long): List<DocumentEntity> = emptyList()
         override fun observeDocument(documentId: String): Flow<DocumentEntity?> = flowOf(docs.firstOrNull { it.id == documentId })
         override suspend fun getDocumentById(documentId: String): DocumentEntity? = docs.firstOrNull { it.id == documentId }
         override suspend fun count(): Int = docs.size
         override fun observeFolders(): Flow<List<String>> = flowOf(emptyList())
+        override suspend fun markDocumentDeleted(documentId: String, deletedAt: Long) = Unit
+        override suspend fun restoreDocument(documentId: String, updatedAt: Long) = Unit
         override suspend fun upsertDocument(document: DocumentEntity) {
             docs.removeAll { it.id == document.id }
             docs.add(document)

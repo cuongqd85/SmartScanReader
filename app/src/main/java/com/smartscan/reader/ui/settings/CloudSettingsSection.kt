@@ -27,6 +27,9 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,6 +53,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.smartscan.reader.data.local.AppSettings
@@ -70,6 +75,7 @@ fun CloudSettingsCard(
     onClearSafFolder: () -> Unit,
     onSaveClientId: (CloudProviderType, String) -> Unit,
     onConnectOAuth: (CloudProviderType, String) -> Unit,
+    onSaveWebDavAccount: (serverUrl: String, username: String, rawPassword: String?, defaultFolder: String) -> Unit = { _, _, _, _ -> },
     onTestConnection: (CloudProviderType) -> Unit,
     onDisconnect: (CloudProviderType) -> Unit,
     onOpenFolderPicker: (CloudProviderType) -> Unit,
@@ -85,7 +91,7 @@ fun CloudSettingsCard(
     SettingsCard(
         icon = Icons.Rounded.CloudSync,
         title = "Liên kết Cloud & Nơi lưu mặc định",
-        subtitle = "Lưu 2 lớp: SAF nhanh trên máy (không cần OAuth) + API trực tiếp Google Drive, OneDrive, Dropbox"
+        subtitle = "Lưu 2 lớp: SAF nhanh trên máy + API trực tiếp Google Drive, OneDrive, Dropbox & WebDAV (NAS / Nextcloud / Paperless-ngx)"
     ) {
         // Công tắc hỏi nơi lưu sau khi quét
         Row(
@@ -235,16 +241,16 @@ fun CloudSettingsCard(
 
         HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
-        // Lớp 2: Liên kết API Trực tiếp OAuth 2.0 PKCE
+        // Lớp 2: Liên kết API Trực tiếp OAuth 2.0 PKCE & WebDAV
         Text(
-            text = "Liên kết Cloud trực tiếp (OAuth 2.0 PKCE)",
+            text = "Liên kết Cloud & Máy chủ WebDAV trực tiếp",
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.SemiBold
         )
         Spacer(modifier = Modifier.height(6.dp))
 
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            CloudProviderType.entries.forEach { provider ->
+            CloudProviderType.entries.filter { it.usesOAuth }.forEach { provider ->
                 val account = settings.cloudAccountFor(provider)
                 CloudProviderAccountCard(
                     provider = provider,
@@ -258,6 +264,261 @@ fun CloudSettingsCard(
                     onPickFolder = { onOpenFolderPicker(provider) },
                     onOpenGuide = { onOpenGuide(provider) }
                 )
+            }
+
+            WebDavAccountCard(
+                account = settings.cloudAccountFor(CloudProviderType.WEBDAV),
+                isBusy = isCheckingCloud == CloudProviderType.WEBDAV,
+                onSaveAndConnect = onSaveWebDavAccount,
+                onTest = { onTestConnection(CloudProviderType.WEBDAV) },
+                onDisconnect = { onDisconnect(CloudProviderType.WEBDAV) },
+                onPickFolder = { onOpenFolderPicker(CloudProviderType.WEBDAV) },
+                onOpenGuide = { onOpenGuide(CloudProviderType.WEBDAV) }
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WebDavAccountCard(
+    account: com.smartscan.reader.domain.cloud.CloudAccountConfig,
+    isBusy: Boolean,
+    onSaveAndConnect: (serverUrl: String, username: String, rawPassword: String?, defaultFolder: String) -> Unit,
+    onTest: () -> Unit,
+    onDisconnect: () -> Unit,
+    onPickFolder: () -> Unit,
+    onOpenGuide: () -> Unit
+) {
+    val provider = CloudProviderType.WEBDAV
+    var serverUrlDraft by remember(account.serverUrl) { mutableStateOf(account.serverUrl) }
+    var usernameDraft by remember(account.username) { mutableStateOf(account.username) }
+    var passwordDraft by remember(account.isConnected) { mutableStateOf("") }
+    var folderDraft by remember(account.defaultFolderName) {
+        mutableStateOf(account.defaultFolderName.ifBlank { provider.defaultFolderName })
+    }
+    var showPassword by remember { mutableStateOf(false) }
+    var isEditingConnected by remember(account.isConnected) { mutableStateOf(false) }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = if (account.isConnected) Icons.Rounded.CloudDone else Icons.Rounded.Storage,
+                        contentDescription = null,
+                        tint = if (account.isConnected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column {
+                        Text(
+                            text = provider.displayName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (account.isConnected) {
+                                "Đã kết nối: ${account.accountLabel.ifBlank { account.serverUrl }}"
+                            } else {
+                                "Chưa cấu hình • ${provider.scopeSummary}"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                IconButton(onClick = onOpenGuide) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                        contentDescription = "Hướng dẫn WebDAV",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            if (account.isConnected) {
+                Text(
+                    text = "Thư mục đích: ${account.displayFolderLabel}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            if (account.lastError.isNotBlank()) {
+                Text(
+                    text = account.lastError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (!account.isConnected || isEditingConnected) {
+                OutlinedTextField(
+                    value = serverUrlDraft,
+                    onValueChange = { serverUrlDraft = it },
+                    label = {
+                        Text(
+                            "URL máy chủ WebDAV (https://...)",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    },
+                    placeholder = { Text("https://cloud.example.com/remote.php/dav/files/user/") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = usernameDraft,
+                        onValueChange = { usernameDraft = it },
+                        label = { Text("Tài khoản", style = MaterialTheme.typography.labelSmall) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = passwordDraft,
+                        onValueChange = { passwordDraft = it },
+                        label = {
+                            Text(
+                                if (account.isConnected && account.encryptedPassword.isNotBlank()) {
+                                    "Mật khẩu (bỏ trống = giữ cũ)"
+                                } else {
+                                    "Mật khẩu / App Password"
+                                },
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = if (showPassword) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showPassword = !showPassword }) {
+                                Icon(
+                                    imageVector = if (showPassword) {
+                                        Icons.Rounded.VisibilityOff
+                                    } else {
+                                        Icons.Rounded.Visibility
+                                    },
+                                    contentDescription = if (showPassword) "Ẩn mật khẩu" else "Hiện mật khẩu"
+                                )
+                            }
+                        },
+                        modifier = Modifier.weight(1.2f)
+                    )
+                }
+                OutlinedTextField(
+                    value = folderDraft,
+                    onValueChange = { folderDraft = it },
+                    label = {
+                        Text(
+                            "Thư mục đích (nhập '/' nếu đẩy thẳng Paperless-ngx consume)",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (!account.isConnected || isEditingConnected) {
+                    Button(
+                        onClick = {
+                            val pwOverride = if (account.isConnected && passwordDraft.isEmpty()) {
+                                null
+                            } else {
+                                passwordDraft
+                            }
+                            onSaveAndConnect(
+                                serverUrlDraft.trim(),
+                                usernameDraft.trim(),
+                                pwOverride,
+                                folderDraft.trim()
+                            )
+                            isEditingConnected = false
+                            passwordDraft = ""
+                        },
+                        enabled = !isBusy && serverUrlDraft.isNotBlank()
+                    ) {
+                        if (isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+                        Text("Lưu & Kiểm tra kết nối", style = MaterialTheme.typography.labelMedium)
+                    }
+                    if (account.isConnected) {
+                        TextButton(onClick = { isEditingConnected = false }) {
+                            Text("Đóng sửa", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                } else {
+                    OutlinedButton(onClick = onPickFolder, enabled = !isBusy) {
+                        Icon(Icons.Rounded.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Thư mục đích", style = MaterialTheme.typography.labelSmall)
+                    }
+                    OutlinedButton(onClick = onTest, enabled = !isBusy) {
+                        if (isBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Kiểm tra", style = MaterialTheme.typography.labelSmall)
+                    }
+                    TextButton(onClick = { isEditingConnected = true }) {
+                        Text("Sửa cấu hình", style = MaterialTheme.typography.labelSmall)
+                    }
+                    TextButton(onClick = onDisconnect, enabled = !isBusy) {
+                        Icon(
+                            Icons.Rounded.LinkOff,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            "Ngắt kết nối",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
             }
         }
     }

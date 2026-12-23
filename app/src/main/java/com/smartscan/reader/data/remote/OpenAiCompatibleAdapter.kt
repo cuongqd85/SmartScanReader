@@ -222,6 +222,30 @@ class OpenAiCompatibleAdapter(
         }
     }
 
+    override suspend fun analyzeImageWithPrompt(
+        provider: ResolvedAiProvider,
+        prompt: String,
+        jpegBytes: ByteArray
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (jpegBytes.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Dữ liệu ảnh trống."))
+        }
+        val b64 = Base64.getEncoder().encodeToString(jpegBytes)
+        val userContent = buildJsonArray {
+            add(buildJsonObject {
+                put("type", "text")
+                put("text", prompt)
+            })
+            add(buildJsonObject {
+                put("type", "image_url")
+                put("image_url", buildJsonObject {
+                    put("url", "data:image/jpeg;base64,$b64")
+                })
+            })
+        }
+        executeChatCompletion(provider, userContent, temperature = 0.1)
+    }
+
     override suspend fun synthesizeSpeech(
         provider: ResolvedAiProvider,
         text: String,

@@ -50,7 +50,8 @@ object CloudSyncStatus {
     tableName = "documents",
     indices = [
         Index(value = ["folderName"]),
-        Index(value = ["updatedAt"])
+        Index(value = ["updatedAt"]),
+        Index(value = ["deletedAt"])
     ]
 )
 data class DocumentEntity(
@@ -66,7 +67,8 @@ data class DocumentEntity(
     val docCategory: String = "",
     val aiSummary: String = "",
     val cloudSyncStatus: String = CloudSyncStatus.LOCAL_ONLY,
-    val cloudRemotePath: String = ""
+    val cloudRemotePath: String = "",
+    val deletedAt: Long? = null
 )
 
 @Entity(

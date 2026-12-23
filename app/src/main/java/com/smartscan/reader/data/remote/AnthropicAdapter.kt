@@ -252,6 +252,32 @@ class AnthropicAdapter(
         }
     }
 
+    override suspend fun analyzeImageWithPrompt(
+        provider: ResolvedAiProvider,
+        prompt: String,
+        jpegBytes: ByteArray
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (jpegBytes.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Dữ liệu ảnh trống."))
+        }
+        val b64 = Base64.getEncoder().encodeToString(jpegBytes)
+        val content = buildJsonArray {
+            add(buildJsonObject {
+                put("type", "image")
+                put("source", buildJsonObject {
+                    put("type", "base64")
+                    put("media_type", "image/jpeg")
+                    put("data", b64)
+                })
+            })
+            add(buildJsonObject {
+                put("type", "text")
+                put("text", prompt)
+            })
+        }
+        executeMessage(provider, content, maxTokens = 4096)
+    }
+
     override suspend fun synthesizeSpeech(
         provider: ResolvedAiProvider,
         text: String,

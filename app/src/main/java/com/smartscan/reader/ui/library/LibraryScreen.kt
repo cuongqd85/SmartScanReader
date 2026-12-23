@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
@@ -159,6 +160,7 @@ fun LibraryScreen(
     var showBatchMergeDialog by remember { mutableStateOf(false) }
     var showBatchCloudDialog by remember { mutableStateOf(false) }
     var headerMenuExpanded by remember { mutableStateOf(false) }
+    var showTrashSheet by remember { mutableStateOf(false) }
     var scanMenuExpanded by remember { mutableStateOf(false) }
     var showIdCardDialog by remember { mutableStateOf(false) }
     var showBookSplitSourceDialog by remember { mutableStateOf(false) }
@@ -485,6 +487,24 @@ fun LibraryScreen(
                                         startImportPdf()
                                     }
                                 )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (state.trashedCount > 0) {
+                                                "Thùng rác (${state.trashedCount})"
+                                            } else {
+                                                "Thùng rác"
+                                            }
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.DeleteSweep, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        headerMenuExpanded = false
+                                        showTrashSheet = true
+                                    }
+                                )
                             }
                         }
                     },
@@ -639,6 +659,8 @@ fun LibraryScreen(
 
                 state.totalDocumentCount == 0 -> {
                     EmptyLibraryState(
+                        trashedCount = state.trashedCount,
+                        onOpenTrashClick = { showTrashSheet = true },
                         onScanClick = startScan,
                         onIdCardClick = { showIdCardDialog = true },
                         onBookSplitClick = { showBookSplitSourceDialog = true },
@@ -806,13 +828,24 @@ fun LibraryScreen(
 
     deleteTarget?.let { target ->
         ConfirmDeleteDialog(
-            title = "Xóa tài liệu?",
-            message = "Tài liệu \"${target.title}\" và toàn bộ ${target.pageCount} trang ảnh cục bộ sẽ bị xóa vĩnh viễn.",
+            title = "Chuyển vào Thùng rác?",
+            message = "Tài liệu \"${target.title}\" (${target.pageCount} trang) sẽ được chuyển vào Thùng rác và tự xóa vĩnh viễn sau 30 ngày.",
+            confirmLabel = "Chuyển vào Thùng rác",
             onConfirm = {
                 deleteTarget = null
                 viewModel.deleteDocument(target.id)
             },
             onDismiss = { deleteTarget = null }
+        )
+    }
+
+    if (showTrashSheet) {
+        TrashSheet(
+            trashedDocuments = state.trashedDocuments,
+            onRestore = { doc -> viewModel.restoreDocumentFromTrash(doc.id) },
+            onDeletePermanently = { doc -> viewModel.permanentlyDeleteFromTrash(doc.id) },
+            onEmptyTrash = { viewModel.emptyTrash() },
+            onDismiss = { showTrashSheet = false }
         )
     }
 
@@ -830,9 +863,9 @@ fun LibraryScreen(
 
     if (showBatchDeleteDialog && state.selectedCount > 0) {
         ConfirmDeleteDialog(
-            title = "Xóa ${state.selectedCount} tài liệu?",
-            message = "Toàn bộ ${state.selectedCount} tài liệu đã chọn và các trang ảnh cục bộ sẽ bị xóa vĩnh viễn.",
-            confirmLabel = "Xóa ${state.selectedCount}",
+            title = "Chuyển ${state.selectedCount} tài liệu vào Thùng rác?",
+            message = "Toàn bộ ${state.selectedCount} tài liệu đã chọn sẽ được giữ trong Thùng rác 30 ngày trước khi xóa vĩnh viễn.",
+            confirmLabel = "Chuyển ${state.selectedCount}",
             onConfirm = {
                 showBatchDeleteDialog = false
                 viewModel.deleteSelectedDocuments()
@@ -1003,6 +1036,8 @@ private fun ScanModeOptionChip(
 
 @Composable
 private fun EmptyLibraryState(
+    trashedCount: Int = 0,
+    onOpenTrashClick: () -> Unit = {},
     onScanClick: () -> Unit,
     onIdCardClick: () -> Unit,
     onBookSplitClick: () -> Unit,
@@ -1093,6 +1128,17 @@ private fun EmptyLibraryState(
             Icon(Icons.Rounded.AutoStories, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(8.dp))
             Text("Tạo tài liệu mẫu (English)")
+        }
+        if (trashedCount > 0) {
+            Spacer(modifier = Modifier.height(10.dp))
+            TextButton(
+                onClick = onOpenTrashClick,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Mở Thùng rác ($trashedCount tài liệu)")
+            }
         }
     }
 }

@@ -45,6 +45,14 @@ class DocumentRepository(
 ) {
     fun observeAllDocuments(): Flow<List<DocumentEntity>> = documentDao.observeAllDocuments()
 
+    fun observeTrashedDocuments(): Flow<List<DocumentEntity>> = documentDao.observeTrashedDocuments()
+
+    fun observeTrashedCount(): Flow<Int> = documentDao.observeTrashedCount()
+
+    suspend fun getTrashedDocuments(): List<DocumentEntity> = withContext(ioDispatcher) {
+        documentDao.getTrashedDocuments()
+    }
+
     fun observeDocument(documentId: String): Flow<DocumentEntity?> =
         documentDao.observeDocument(documentId)
 
@@ -982,6 +990,75 @@ class DocumentRepository(
                 reindexed
             }
         }
+
+    suspend fun deletePages(
+        documentId: String,
+        pageIds: Set<String>,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
+    ): Result<List<PageEntity>> = withContext(ioDispatcher) {
+        runCatching {
+            require(pageIds.isNotEmpty()) { "Vui lòng chọn ít nhất 1 trang để xóa." }
+            val document = documentDao.getDocumentById(documentId)
+                ?: error("Không tìm thấy tài liệu")
+            val pages = documentDao.getPagesByDocument(documentId).sortedBy { it.pageIndex }
+            val toDelete = pages.filter { it.id in pageIds }
+            require(toDelete.isNotEmpty()) { "Không tìm thấy trang cần xóa." }
+            val remaining = pages.filterNot { it.id in pageIds }
+            require(remaining.isNotEmpty()) {
+                "Không thể xóa hết tất cả trang — cần giữ lại ít nhất 1 trang trong tài liệu."
+            }
+
+            val pdfFile = File(
+                document.pdfPath.ifEmpty { File(documentDirectory(documentId), "document.pdf").absolutePath }
+            )
+            pdfBuilder.buildPdf(
+                imageFiles = remaining.map { File(it.imagePath) },
+                outputFile = pdfFile,
+                qualityPreset = qualityPreset
+            ).getOrThrow()
+
+            val reindexed = documentDao.deletePagesAndReindex(
+                documentId = documentId,
+                pageIds = toDelete.map { it.id }.toSet(),
+                pdfPath = pdfFile.absolutePath,
+                updatedAt = clock()
+            )
+            toDelete.forEach { target ->
+                File(target.imagePath).delete()
+                if (target.originalImagePath.isNotEmpty() && target.originalImagePath != target.imagePath) {
+                    File(target.originalImagePath).delete()
+                }
+            }
+            cleanupOrphanedAnnotationAssets(documentId = documentId)
+            reindexed
+        }
+    }
+
+    suspend fun rotatePages(
+        documentId: String,
+        pageIds: Set<String>,
+        clockwise: Boolean = true,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<List<PageEntity>> = withContext(ioDispatcher) {
+        runCatching {
+            require(pageIds.isNotEmpty()) { "Vui lòng chọn ít nhất 1 trang để xoay." }
+            val allPages = documentDao.getPagesByDocument(documentId).sortedBy { it.pageIndex }
+            val targets = allPages.filter { it.id in pageIds }
+            require(targets.isNotEmpty()) { "Không tìm thấy trang đã chọn để xoay." }
+            targets.forEachIndexed { idx, page ->
+                onProgress(idx + 1, targets.size)
+                rotatePage(
+                    pageId = page.id,
+                    clockwise = clockwise,
+                    rebuildPdfNow = false,
+                    qualityPreset = qualityPreset
+                ).getOrThrow()
+            }
+            rebuildDocumentPdf(documentId, qualityPreset = qualityPreset).getOrThrow()
+            documentDao.getPagesByDocument(documentId)
+        }
+    }
 
     suspend fun reorderPages(
         documentId: String,
@@ -2182,6 +2259,59 @@ class DocumentRepository(
         }
     }
 
+    suspend fun moveDocumentToTrash(documentId: String): Result<Unit> = withContext(ioDispatcher) {
+        runCatching {
+            val doc = documentDao.getDocumentById(documentId)
+                ?: error("Không tìm thấy tài liệu.")
+            if (doc.deletedAt == null) {
+                documentDao.markDocumentDeleted(documentId = documentId, deletedAt = clock())
+            }
+        }
+    }
+
+    suspend fun restoreDocumentFromTrash(documentId: String): Result<Unit> = withContext(ioDispatcher) {
+        runCatching {
+            val doc = documentDao.getDocumentById(documentId)
+                ?: error("Không tìm thấy tài liệu trong Thùng rác.")
+            if (doc.deletedAt != null) {
+                documentDao.restoreDocument(documentId = documentId, updatedAt = clock())
+            }
+        }
+    }
+
+    suspend fun permanentlyDeleteDocument(documentId: String): Result<Unit> = deleteDocument(documentId)
+
+    suspend fun emptyTrash(): Result<Int> = withContext(ioDispatcher) {
+        runCatching {
+            val trashed = documentDao.getTrashedDocuments()
+            trashed.forEach { doc ->
+                documentDao.deleteDocumentById(doc.id)
+                val dir = documentDirectory(doc.id)
+                if (dir.exists()) {
+                    dir.deleteRecursively()
+                }
+            }
+            trashed.size
+        }
+    }
+
+    suspend fun purgeExpiredTrash(retentionMs: Long = TRASH_RETENTION_MS): Result<Int> =
+        withContext(ioDispatcher) {
+            runCatching {
+                val safeRetention = retentionMs.coerceAtLeast(0L)
+                val cutoff = clock() - safeRetention
+                val expired = documentDao.getExpiredTrashedDocuments(cutoffMillis = cutoff)
+                expired.forEach { doc ->
+                    documentDao.deleteDocumentById(doc.id)
+                    val dir = documentDirectory(doc.id)
+                    if (dir.exists()) {
+                        dir.deleteRecursively()
+                    }
+                }
+                expired.size
+            }
+        }
+
     suspend fun deleteDocument(documentId: String): Result<Unit> = withContext(ioDispatcher) {
         runCatching {
             documentDao.deleteDocumentById(documentId)
@@ -2204,5 +2334,17 @@ class DocumentRepository(
             0
         }
         StorageStats(documentCount = count, totalBytes = totalBytes)
+    }
+
+    companion object {
+        const val TRASH_RETENTION_DAYS = 30L
+        const val TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24L * 60L * 60L * 1000L
+
+        fun computeRemainingTrashDays(deletedAtMs: Long, nowMs: Long = System.currentTimeMillis()): Int {
+            val expiresAt = deletedAtMs + TRASH_RETENTION_MS
+            val remainingMs = (expiresAt - nowMs).coerceAtLeast(0L)
+            val days = (remainingMs + (24L * 60L * 60L * 1000L - 1L)) / (24L * 60L * 60L * 1000L)
+            return days.toInt().coerceIn(0, TRASH_RETENTION_DAYS.toInt())
+        }
     }
 }
