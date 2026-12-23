@@ -12,7 +12,11 @@ import com.smartscan.reader.domain.scanner.IdCardComposeOptions
 import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageQualityResult
+import com.smartscan.reader.domain.scanner.ImageSize
 import com.smartscan.reader.domain.scanner.NormalizedQuad
+import com.smartscan.reader.domain.scanner.PageAnnotation
+import com.smartscan.reader.domain.scanner.PageAnnotationTransformer
+import com.smartscan.reader.domain.scanner.PageAnnotationsCodec
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.PdfBuilder
@@ -71,6 +75,115 @@ class DocumentRepository(
 
     private fun filterMaxDimensionFor(qualityPreset: PdfQualityPreset): Int {
         return qualityPreset.maxBitmapDimension.coerceAtLeast(2200)
+    }
+
+    /**
+     * Render trang không phá hủy từ `originalFile` -> `filter` -> `adjustments` -> `annotations`.
+     * Khi `ORIGINAL` + `adjustments` trung tính + không có `annotations`, tự trỏ thẳng về `originalFile`
+     * để khử nhân đôi dung lượng đĩa.
+     */
+    private fun renderNonDestructiveDisplayFile(
+        documentId: String,
+        pageId: String,
+        originalFile: File,
+        filter: PageFilter,
+        adjustments: ImageAdjustments,
+        annotations: List<PageAnnotation>,
+        stamp: Long,
+        qualityPreset: PdfQualityPreset,
+        knownOriginalSize: ImageSize? = null
+    ): Pair<File, ImageSize> {
+        val clampedAdj = adjustments.clamped()
+        if (filter == PageFilter.ORIGINAL && clampedAdj.isNeutral && annotations.isEmpty()) {
+            val size = knownOriginalSize ?: imageProcessor.readImageSize(originalFile)
+            return originalFile to size
+        }
+        val pagesDir = File(documentDirectory(documentId), "pages").apply { mkdirs() }
+        val displayExt = displayExtensionForFilter(filter)
+        val suffixTag = buildString {
+            append(filter.name.lowercase())
+            if (!clampedAdj.isNeutral) append("_adj")
+            if (annotations.isNotEmpty()) append("_ann")
+        }
+        val outFile = File(pagesDir, "${pageId}_${suffixTag}_$stamp.$displayExt")
+        val maxDim = filterMaxDimensionFor(qualityPreset)
+        val size = imageProcessor.renderPagePipeline(
+            originalFile = originalFile,
+            outputFile = outFile,
+            filter = filter,
+            adjustments = clampedAdj,
+            annotations = annotations,
+            maxDimension = maxDim
+        )
+        return outFile to size
+    }
+
+    /**
+     * Sao chép tệp PNG chữ ký / con dấu vào thư mục riêng `documents/<docId>/pages/annotations/`
+     * để chữ ký không bao giờ bị mất khi dọn cache hoặc xóa mẫu chữ ký trong kho chung.
+     */
+    private fun stageAnnotationsForDocument(
+        documentId: String,
+        annotations: List<PageAnnotation>
+    ): List<PageAnnotation> {
+        if (annotations.isEmpty()) return emptyList()
+        val annotationsDir = File(File(documentDirectory(documentId), "pages"), "annotations")
+        val canonicalDir = runCatching { annotationsDir.canonicalPath }.getOrNull()
+        return annotations.map { ann ->
+            if (ann is PageAnnotation.ImageStamp) {
+                val srcFile = File(ann.imagePath)
+                if (!srcFile.exists() || srcFile.length() <= 0L) {
+                    ann
+                } else {
+                    val srcCanonical = runCatching { srcFile.canonicalPath }.getOrNull()
+                    val alreadyOwned = canonicalDir != null &&
+                        srcCanonical != null &&
+                        srcCanonical.startsWith(canonicalDir + File.separator)
+                    if (alreadyOwned) {
+                        ann
+                    } else {
+                        annotationsDir.mkdirs()
+                        val ext = srcFile.extension.lowercase().ifBlank { "png" }
+                        val ownedFile = File(annotationsDir, "${ann.id}.$ext")
+                        if (srcFile.absolutePath != ownedFile.absolutePath) {
+                            srcFile.copyTo(ownedFile, overwrite = true)
+                        }
+                        ann.copy(imagePath = ownedFile.absolutePath)
+                    }
+                }
+            } else {
+                ann
+            }
+        }
+    }
+
+    private suspend fun cleanupOrphanedAnnotationAssets(
+        documentId: String,
+        overridePageId: String? = null,
+        overrideAnnotations: List<PageAnnotation>? = null
+    ) {
+        val annotationsDir = File(File(documentDirectory(documentId), "pages"), "annotations")
+        if (!annotationsDir.exists() || !annotationsDir.isDirectory) return
+        val allPages = documentDao.getPagesByDocument(documentId)
+        val referencedPaths = HashSet<String>()
+        allPages.forEach { p ->
+            val list = if (p.id == overridePageId && overrideAnnotations != null) {
+                overrideAnnotations
+            } else {
+                PageAnnotationsCodec.decodeAnnotations(p.annotationsJson)
+            }
+            list.filterIsInstance<PageAnnotation.ImageStamp>().forEach { stamp ->
+                runCatching { File(stamp.imagePath).canonicalPath }.getOrNull()?.let { referencedPaths.add(it) }
+            }
+        }
+        annotationsDir.listFiles()?.forEach { file ->
+            if (file.isFile) {
+                val canonical = runCatching { file.canonicalPath }.getOrNull()
+                if (canonical != null && canonical !in referencedPaths) {
+                    file.delete()
+                }
+            }
+        }
     }
 
     suspend fun saveScannedDocument(
@@ -484,7 +597,9 @@ class DocumentRepository(
                     qualityScore = qualityScore,
                     qualityIssues = qualityIssues,
                     ocrStatus = OcrStatus.NONE,
-                    ocrSource = OcrSource.NONE
+                    ocrSource = OcrSource.NONE,
+                    annotationsJson = "",
+                    adjustmentsJson = ""
                 )
 
                 val rebuiltPages = allPages.toMutableList().apply {
@@ -510,7 +625,9 @@ class DocumentRepository(
                     qualityScore = updatedPage.qualityScore,
                     qualityIssues = updatedPage.qualityIssues,
                     ocrStatus = OcrStatus.NONE,
-                    ocrSource = OcrSource.NONE
+                    ocrSource = OcrSource.NONE,
+                    annotationsJson = "",
+                    adjustmentsJson = ""
                 )
                 documentDao.updateDocumentMeta(
                     documentId = documentId,
@@ -603,11 +720,8 @@ class DocumentRepository(
         val total = targetPages.size
         val completedCount = AtomicInteger(0)
         val stamp = clock()
-        val pagesDir = File(documentDirectory(documentId), "pages").apply { mkdirs() }
-        val filterMaxDim = filterMaxDimensionFor(qualityPreset)
-        val displayExt = displayExtensionForFilter(filter)
 
-        // Render ảnh lọc + phân tích độ nét song song giới hạn 2 luồng (Semaphore(2)) để tránh OOM,
+        // Render ảnh lọc + giữ nguyên adjustments & annotations song song giới hạn 2 luồng (Semaphore(2)) để tránh OOM,
         // sau đó ghi Room tuần tự để đảm bảo không xảy ra race condition.
         val rendered = ImageFilterProcessor.mapConcurrentlyBounded(
             items = targetPages,
@@ -619,12 +733,18 @@ class DocumentRepository(
                 val originalPath = page.originalImagePath.ifEmpty { page.imagePath }
                 val originalFile = File(originalPath)
                 require(originalFile.exists()) { "Không tìm thấy ảnh gốc của trang ${page.pageIndex + 1}" }
-                val (newDisplayFile, size) = if (filter == PageFilter.ORIGINAL) {
-                    originalFile to imageProcessor.readImageSize(originalFile)
-                } else {
-                    val out = File(pagesDir, "${page.id}_${filter.name.lowercase()}_$stamp.$displayExt")
-                    out to imageProcessor.renderFilteredPage(originalFile, out, filter, filterMaxDim)
-                }
+                val adjustments = PageAnnotationsCodec.decodeAdjustments(page.adjustmentsJson)
+                val annotations = PageAnnotationsCodec.decodeAnnotations(page.annotationsJson)
+                val (newDisplayFile, size) = renderNonDestructiveDisplayFile(
+                    documentId = documentId,
+                    pageId = page.id,
+                    originalFile = originalFile,
+                    filter = filter,
+                    adjustments = adjustments,
+                    annotations = annotations,
+                    stamp = stamp,
+                    qualityPreset = qualityPreset
+                )
                 val quality = if (reanalyzeQuality) qualityAnalyzer.analyzeFile(newDisplayFile) else null
                 Triple(
                     page.copy(
@@ -646,14 +766,16 @@ class DocumentRepository(
 
         var updatedCount = 0
         rendered.filterNotNull().forEach { (updatedPage, oldDisplayFile, originalFile) ->
-            documentDao.updatePageImageAndFilter(
+            documentDao.updatePageRenderState(
                 pageId = updatedPage.id,
                 imagePath = updatedPage.imagePath,
                 originalImagePath = updatedPage.originalImagePath,
                 filterType = updatedPage.filterType,
                 rotationDegrees = updatedPage.rotationDegrees,
                 width = updatedPage.imageWidth,
-                height = updatedPage.imageHeight
+                height = updatedPage.imageHeight,
+                annotationsJson = updatedPage.annotationsJson,
+                adjustmentsJson = updatedPage.adjustmentsJson
             )
             if (reanalyzeQuality && updatedPage.qualityScore >= 0) {
                 documentDao.updatePageQuality(
@@ -683,25 +805,30 @@ class DocumentRepository(
         require(originalFile.exists()) { "Không tìm thấy ảnh gốc của trang ${page.pageIndex + 1}" }
 
         val stamp = clock()
-        val filterMaxDim = filterMaxDimensionFor(qualityPreset)
-        val (newDisplayFile, size) = if (filter == PageFilter.ORIGINAL) {
-            originalFile to imageProcessor.readImageSize(originalFile)
-        } else {
-            val pagesDir = File(documentDirectory(page.documentId), "pages").apply { mkdirs() }
-            val displayExt = displayExtensionForFilter(filter)
-            val out = File(pagesDir, "${page.id}_${filter.name.lowercase()}_$stamp.$displayExt")
-            out to imageProcessor.renderFilteredPage(originalFile, out, filter, filterMaxDim)
-        }
+        val adjustments = PageAnnotationsCodec.decodeAdjustments(page.adjustmentsJson)
+        val annotations = PageAnnotationsCodec.decodeAnnotations(page.annotationsJson)
+        val (newDisplayFile, size) = renderNonDestructiveDisplayFile(
+            documentId = page.documentId,
+            pageId = page.id,
+            originalFile = originalFile,
+            filter = filter,
+            adjustments = adjustments,
+            annotations = annotations,
+            stamp = stamp,
+            qualityPreset = qualityPreset
+        )
 
         val oldDisplayFile = File(page.imagePath)
-        documentDao.updatePageImageAndFilter(
+        documentDao.updatePageRenderState(
             pageId = page.id,
             imagePath = newDisplayFile.absolutePath,
             originalImagePath = originalPath,
             filterType = filter.name,
             rotationDegrees = page.rotationDegrees,
             width = size.width,
-            height = size.height
+            height = size.height,
+            annotationsJson = page.annotationsJson,
+            adjustmentsJson = page.adjustmentsJson
         )
         if (page.pageIndex == 0) {
             val doc = documentDao.getDocumentById(page.documentId)
@@ -741,30 +868,50 @@ class DocumentRepository(
             val originalFile = File(originalPath)
             require(originalFile.exists()) { "Không tìm thấy ảnh gốc để xoay" }
 
-            // Xoay ảnh gốc trước, sau đó render lại đúng bộ lọc hiện tại (hoặc dùng trực tiếp ảnh gốc nếu ORIGINAL).
+            val preRotateOrigSize = if (page.imageWidth > 0 && page.imageHeight > 0) {
+                ImageSize(page.imageWidth, page.imageHeight)
+            } else {
+                imageProcessor.readImageSize(originalFile)
+            }
+
+            // Xoay ảnh gốc 90°, quy đổi toàn bộ tọa độ chú thích theo góc xoay 90° và render lại không phá hủy!
             val rotatedSize = imageProcessor.rotateImageFile(originalFile, originalFile, clockwise)
             val newRotation = ((page.rotationDegrees + if (clockwise) 90 else -90) % 360 + 360) % 360
             val currentFilter = PageFilter.fromName(page.filterType)
-            val filterMaxDim = filterMaxDimensionFor(qualityPreset)
+            val adjustments = PageAnnotationsCodec.decodeAdjustments(page.adjustmentsJson)
+            val existingAnnotations = PageAnnotationsCodec.decodeAnnotations(page.annotationsJson)
+            val rotatedAnnotations = PageAnnotationTransformer.rotate90All(
+                annotations = existingAnnotations,
+                clockwise = clockwise,
+                oldPageWidth = preRotateOrigSize.width,
+                oldPageHeight = preRotateOrigSize.height
+            )
+            val newAnnotationsJson = PageAnnotationsCodec.encodeAnnotations(rotatedAnnotations)
+
             val stamp = clock()
-            val (newDisplayFile, size) = if (currentFilter == PageFilter.ORIGINAL) {
-                originalFile to rotatedSize
-            } else {
-                val pagesDir = File(documentDirectory(page.documentId), "pages").apply { mkdirs() }
-                val displayExt = displayExtensionForFilter(currentFilter)
-                val out = File(pagesDir, "${page.id}_r${newRotation}_$stamp.$displayExt")
-                out to imageProcessor.renderFilteredPage(originalFile, out, currentFilter, filterMaxDim)
-            }
+            val (newDisplayFile, size) = renderNonDestructiveDisplayFile(
+                documentId = page.documentId,
+                pageId = page.id,
+                originalFile = originalFile,
+                filter = currentFilter,
+                adjustments = adjustments,
+                annotations = rotatedAnnotations,
+                stamp = stamp,
+                qualityPreset = qualityPreset,
+                knownOriginalSize = rotatedSize
+            )
 
             val oldDisplayFile = File(page.imagePath)
-            documentDao.updatePageImageAndFilter(
+            documentDao.updatePageRenderState(
                 pageId = page.id,
                 imagePath = newDisplayFile.absolutePath,
                 originalImagePath = originalPath,
                 filterType = currentFilter.name,
                 rotationDegrees = newRotation,
                 width = size.width,
-                height = size.height
+                height = size.height,
+                annotationsJson = newAnnotationsJson,
+                adjustmentsJson = page.adjustmentsJson
             )
             if (page.pageIndex == 0) {
                 val doc = documentDao.getDocumentById(page.documentId)
@@ -791,7 +938,8 @@ class DocumentRepository(
                 originalImagePath = originalPath,
                 rotationDegrees = newRotation,
                 imageWidth = size.width,
-                imageHeight = size.height
+                imageHeight = size.height,
+                annotationsJson = newAnnotationsJson
             )
         }
     }
@@ -935,39 +1083,42 @@ class DocumentRepository(
         runCatching {
             val page = documentDao.getPageById(pageId) ?: error("Không tìm thấy trang tài liệu")
             val clamped = adjustments.clamped()
-            if (clamped.isNeutral) return@runCatching page
-
-            val currentDisplayFile = File(page.imagePath)
-            require(currentDisplayFile.exists() && currentDisplayFile.length() > 0L) {
-                "Không tìm thấy ảnh trang hiện tại."
+            val newAdjustmentsJson = PageAnnotationsCodec.encodeAdjustments(clamped)
+            if (clamped.isNeutral && page.adjustmentsJson.isBlank()) {
+                return@runCatching page
             }
+
             val originalPath = page.originalImagePath.ifEmpty { page.imagePath }
             val originalFile = File(originalPath)
+            require(originalFile.exists() && originalFile.length() > 0L) {
+                "Không tìm thấy ảnh gốc của trang hiện tại."
+            }
+            val oldDisplayFile = File(page.imagePath)
             val currentFilter = PageFilter.fromName(page.filterType)
-            val isBw = currentFilter == PageFilter.BW_DOCUMENT
-            val displayExt = displayExtensionForFilter(currentFilter)
-            val pagesDir = File(documentDirectory(documentId), "pages").apply { mkdirs() }
+            val annotations = PageAnnotationsCodec.decodeAnnotations(page.annotationsJson)
             val stamp = clock()
-            val stampedTag = if (page.imagePath.contains("_stamped_")) "_stamped_" else "_"
-            val adjustedFile = File(pagesDir, "${page.id}${stampedTag}adj_$stamp.$displayExt")
-            val maxDim = filterMaxDimensionFor(qualityPreset)
+            val (newDisplayFile, size) = renderNonDestructiveDisplayFile(
+                documentId = documentId,
+                pageId = page.id,
+                originalFile = originalFile,
+                filter = currentFilter,
+                adjustments = clamped,
+                annotations = annotations,
+                stamp = stamp,
+                qualityPreset = qualityPreset
+            )
 
             try {
-                val size = imageProcessor.renderAdjustedPage(
-                    sourceFile = currentDisplayFile,
-                    outputFile = adjustedFile,
-                    adjustments = clamped,
-                    isBlackAndWhiteMode = isBw,
-                    maxDimension = maxDim
-                )
-                documentDao.updatePageImageAndFilter(
+                documentDao.updatePageRenderState(
                     pageId = page.id,
-                    imagePath = adjustedFile.absolutePath,
+                    imagePath = newDisplayFile.absolutePath,
                     originalImagePath = originalPath,
                     filterType = page.filterType,
                     rotationDegrees = page.rotationDegrees,
                     width = size.width,
-                    height = size.height
+                    height = size.height,
+                    annotationsJson = page.annotationsJson,
+                    adjustmentsJson = newAdjustmentsJson
                 )
                 if (page.pageIndex == 0) {
                     val doc = documentDao.getDocumentById(documentId)
@@ -975,27 +1126,31 @@ class DocumentRepository(
                         documentDao.updateDocumentMeta(
                             documentId = doc.id,
                             pdfPath = doc.pdfPath,
-                            coverImagePath = adjustedFile.absolutePath,
+                            coverImagePath = newDisplayFile.absolutePath,
                             pageCount = doc.pageCount,
                             updatedAt = stamp
                         )
                     }
                 }
                 rebuildDocumentPdf(documentId, qualityPreset = qualityPreset).getOrThrow()
-                if (currentDisplayFile.absolutePath != originalFile.absolutePath &&
-                    currentDisplayFile.absolutePath != adjustedFile.absolutePath
+                if (oldDisplayFile.absolutePath != originalFile.absolutePath &&
+                    oldDisplayFile.absolutePath != newDisplayFile.absolutePath
                 ) {
-                    currentDisplayFile.delete()
+                    oldDisplayFile.delete()
                 }
                 page.copy(
-                    imagePath = adjustedFile.absolutePath,
+                    imagePath = newDisplayFile.absolutePath,
                     originalImagePath = originalPath,
                     imageWidth = size.width,
-                    imageHeight = size.height
+                    imageHeight = size.height,
+                    adjustmentsJson = newAdjustmentsJson
                 )
             } catch (e: Throwable) {
-                if (adjustedFile.exists() && adjustedFile.absolutePath != originalFile.absolutePath) {
-                    adjustedFile.delete()
+                if (newDisplayFile.exists() &&
+                    newDisplayFile.absolutePath != originalFile.absolutePath &&
+                    newDisplayFile.absolutePath != oldDisplayFile.absolutePath
+                ) {
+                    newDisplayFile.delete()
                 }
                 throw e
             }
@@ -1057,15 +1212,18 @@ class DocumentRepository(
                 val qualityScore = quality?.score ?: ImageQualityResult.UNANALYZED_SCORE
                 val qualityIssues = quality?.serializedIssues.orEmpty()
 
-                val finalSize = if (currentFilter == PageFilter.ORIGINAL) {
+                val existingAdj = PageAnnotationsCodec.decodeAdjustments(existingPage.adjustmentsJson)
+                val finalSize = if (currentFilter == PageFilter.ORIGINAL && existingAdj.isNeutral) {
                     finalDisplayFile = newOriginalFile
                     warpedSize
                 } else {
                     finalDisplayFile = candidateDisplayFile
-                    imageProcessor.renderFilteredPage(
+                    imageProcessor.renderPagePipeline(
                         originalFile = newOriginalFile,
                         outputFile = candidateDisplayFile,
                         filter = currentFilter,
+                        adjustments = existingAdj,
+                        annotations = emptyList(),
                         maxDimension = filterMaxDim
                     )
                 }
@@ -1080,7 +1238,9 @@ class DocumentRepository(
                     qualityScore = qualityScore,
                     qualityIssues = qualityIssues,
                     ocrStatus = OcrStatus.NONE,
-                    ocrSource = OcrSource.NONE
+                    ocrSource = OcrSource.NONE,
+                    annotationsJson = "",
+                    adjustmentsJson = existingPage.adjustmentsJson
                 )
 
                 val rebuiltPages = allPages.toMutableList().apply { set(targetIndex, updatedPage) }
@@ -1104,7 +1264,9 @@ class DocumentRepository(
                     qualityScore = updatedPage.qualityScore,
                     qualityIssues = updatedPage.qualityIssues,
                     ocrStatus = OcrStatus.NONE,
-                    ocrSource = OcrSource.NONE
+                    ocrSource = OcrSource.NONE,
+                    annotationsJson = updatedPage.annotationsJson,
+                    adjustmentsJson = updatedPage.adjustmentsJson
                 )
                 documentDao.updateDocumentMeta(
                     documentId = documentId,
@@ -1434,6 +1596,17 @@ class DocumentRepository(
                         }
                     }
 
+                    val copiedAnnotations = stageAnnotationsForDocument(
+                        documentId = mergedDocId,
+                        annotations = PageAnnotationsCodec.decodeAnnotations(srcPage.annotationsJson)
+                            .map { ann ->
+                                if (ann is PageAnnotation.ImageStamp) {
+                                    ann.copy(id = PageAnnotation.newAnnotationId("stamp"))
+                                } else {
+                                    ann
+                                }
+                            }
+                    )
                     onProgress(completed.incrementAndGet(), total)
 
                     PageEntity(
@@ -1449,7 +1622,9 @@ class DocumentRepository(
                         ocrStatus = OcrStatus.NONE,
                         ocrSource = OcrSource.NONE,
                         qualityScore = srcPage.qualityScore,
-                        qualityIssues = srcPage.qualityIssues
+                        qualityIssues = srcPage.qualityIssues,
+                        annotationsJson = PageAnnotationsCodec.encodeAnnotations(copiedAnnotations),
+                        adjustmentsJson = srcPage.adjustmentsJson
                     )
                 }
 
@@ -1684,6 +1859,17 @@ class DocumentRepository(
                         }
                     }
 
+                    val copiedAnnotations = stageAnnotationsForDocument(
+                        documentId = newDocId,
+                        annotations = PageAnnotationsCodec.decodeAnnotations(srcPage.annotationsJson)
+                            .map { ann ->
+                                if (ann is PageAnnotation.ImageStamp) {
+                                    ann.copy(id = PageAnnotation.newAnnotationId("stamp"))
+                                } else {
+                                    ann
+                                }
+                            }
+                    )
                     onProgress(completed.incrementAndGet(), total)
                     PageEntity(
                         id = newPageId,
@@ -1698,7 +1884,9 @@ class DocumentRepository(
                         ocrStatus = OcrStatus.NONE,
                         ocrSource = OcrSource.NONE,
                         qualityScore = srcPage.qualityScore,
-                        qualityIssues = srcPage.qualityIssues
+                        qualityIssues = srcPage.qualityIssues,
+                        annotationsJson = PageAnnotationsCodec.encodeAnnotations(copiedAnnotations),
+                        adjustmentsJson = srcPage.adjustmentsJson
                     )
                 }
 
@@ -1754,11 +1942,14 @@ class DocumentRepository(
         }
     }
 
-    suspend fun applyStampToPage(
+    /**
+     * Lưu toàn bộ danh sách chú thích không phá hủy (`annotationsJson`) cho một trang,
+     * tự động render lại từ `originalImagePath` -> `filter` -> `adjustments` -> `annotations` và tái tạo PDF.
+     */
+    suspend fun savePageAnnotations(
         documentId: String,
         pageId: String,
-        stampImageFile: File,
-        placement: StampPlacement,
+        annotations: List<PageAnnotation>,
         qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
     ): Result<PageEntity> = withContext(ioDispatcher) {
         runCatching {
@@ -1766,33 +1957,39 @@ class DocumentRepository(
                 ?: error("Không tìm thấy tài liệu")
             val allPages = documentDao.getPagesByDocument(documentId).sortedBy { it.pageIndex }
             val targetIdx = allPages.indexOfFirst { it.id == pageId }
-            require(targetIdx >= 0) { "Không tìm thấy trang cần đóng dấu/ký tên." }
+            require(targetIdx >= 0) { "Không tìm thấy trang cần cập nhật chú thích." }
             val page = allPages[targetIdx]
 
-            val baseDisplayFile = File(page.imagePath)
-            require(baseDisplayFile.exists() && baseDisplayFile.length() > 0L) {
-                "Không tìm thấy ảnh trang hiện tại."
-            }
             val originalPath = page.originalImagePath.ifEmpty { page.imagePath }
             val originalFile = File(originalPath)
-            val pagesDir = File(documentDirectory(documentId), "pages").apply { mkdirs() }
+            require(originalFile.exists() && originalFile.length() > 0L) {
+                "Không tìm thấy ảnh gốc của trang hiện tại."
+            }
+            val oldDisplayFile = File(page.imagePath)
+            val stagedAnnotations = stageAnnotationsForDocument(documentId, annotations)
+            val newAnnotationsJson = PageAnnotationsCodec.encodeAnnotations(stagedAnnotations)
+            val currentFilter = PageFilter.fromName(page.filterType)
+            val adjustments = PageAnnotationsCodec.decodeAdjustments(page.adjustmentsJson)
             val stamp = clock()
-            // Luôn ghi ra file hiển thị mới để KHÔNG BAO GIỜ ghi đè mất originalImagePath.
-            val stampExt = if (baseDisplayFile.extension.equals("png", ignoreCase = true)) "png" else "jpg"
-            val stampedFile = File(pagesDir, "${page.id}_stamped_$stamp.$stampExt")
+
+            val (newDisplayFile, newSize) = renderNonDestructiveDisplayFile(
+                documentId = documentId,
+                pageId = page.id,
+                originalFile = originalFile,
+                filter = currentFilter,
+                adjustments = adjustments,
+                annotations = stagedAnnotations,
+                stamp = stamp,
+                qualityPreset = qualityPreset
+            )
 
             try {
-                val newSize = imageProcessor.compositeStampOnPage(
-                    baseFile = baseDisplayFile,
-                    stampFile = stampImageFile,
-                    outputFile = stampedFile,
-                    placement = placement
-                )
                 val updatedPage = page.copy(
-                    imagePath = stampedFile.absolutePath,
+                    imagePath = newDisplayFile.absolutePath,
                     originalImagePath = originalPath,
                     imageWidth = newSize.width,
-                    imageHeight = newSize.height
+                    imageHeight = newSize.height,
+                    annotationsJson = newAnnotationsJson
                 )
                 val updatedPages = allPages.toMutableList().apply { set(targetIdx, updatedPage) }
                 val pdfFile = File(
@@ -1804,14 +2001,16 @@ class DocumentRepository(
                     qualityPreset = qualityPreset
                 ).getOrThrow()
 
-                documentDao.updatePageImageAndFilter(
+                documentDao.updatePageRenderState(
                     pageId = page.id,
                     imagePath = updatedPage.imagePath,
                     originalImagePath = originalPath,
                     filterType = updatedPage.filterType,
                     rotationDegrees = updatedPage.rotationDegrees,
                     width = updatedPage.imageWidth,
-                    height = updatedPage.imageHeight
+                    height = updatedPage.imageHeight,
+                    annotationsJson = newAnnotationsJson,
+                    adjustmentsJson = page.adjustmentsJson
                 )
                 documentDao.updateDocumentMeta(
                     documentId = documentId,
@@ -1821,18 +2020,62 @@ class DocumentRepository(
                     updatedAt = stamp
                 )
 
-                if (baseDisplayFile.absolutePath != originalFile.absolutePath &&
-                    baseDisplayFile.absolutePath != stampedFile.absolutePath
+                if (oldDisplayFile.absolutePath != originalFile.absolutePath &&
+                    oldDisplayFile.absolutePath != newDisplayFile.absolutePath
                 ) {
-                    baseDisplayFile.delete()
+                    oldDisplayFile.delete()
                 }
+                cleanupOrphanedAnnotationAssets(
+                    documentId = documentId,
+                    overridePageId = page.id,
+                    overrideAnnotations = stagedAnnotations
+                )
                 updatedPage
             } catch (e: Throwable) {
-                if (stampedFile.exists() && stampedFile.absolutePath != originalFile.absolutePath) {
-                    stampedFile.delete()
+                if (newDisplayFile.exists() &&
+                    newDisplayFile.absolutePath != originalFile.absolutePath &&
+                    newDisplayFile.absolutePath != oldDisplayFile.absolutePath
+                ) {
+                    newDisplayFile.delete()
                 }
                 throw e
             }
+        }
+    }
+
+    suspend fun applyStampToPage(
+        documentId: String,
+        pageId: String,
+        stampImageFile: File,
+        placement: StampPlacement,
+        qualityPreset: PdfQualityPreset = PdfQualityPreset.STANDARD
+    ): Result<PageEntity> = withContext(ioDispatcher) {
+        runCatching {
+            require(stampImageFile.exists() && stampImageFile.length() > 0L) {
+                "Không tìm thấy tệp chữ ký hoặc con dấu."
+            }
+            val page = documentDao.getPageById(pageId)
+                ?: error("Không tìm thấy trang cần đóng dấu/ký tên.")
+            val stampSize = runCatching { imageProcessor.readImageSize(stampImageFile) }.getOrNull()
+            val aspect = if (stampSize != null && stampSize.width > 0 && stampSize.height > 0) {
+                stampSize.width.toFloat() / stampSize.height.toFloat()
+            } else {
+                2.4f
+            }
+            val existing = PageAnnotationsCodec.decodeAnnotations(page.annotationsJson)
+            val newStamp = PageAnnotation.ImageStamp(
+                imagePath = stampImageFile.absolutePath,
+                normCenterX = placement.normCenterX,
+                normCenterY = placement.normCenterY,
+                normWidth = placement.normWidth,
+                aspectRatio = aspect
+            )
+            savePageAnnotations(
+                documentId = documentId,
+                pageId = pageId,
+                annotations = existing + newStamp,
+                qualityPreset = qualityPreset
+            ).getOrThrow()
         }
     }
 
@@ -1848,37 +2091,47 @@ class DocumentRepository(
             val originalFile = File(originalPath)
             require(originalFile.exists()) { "Không tìm thấy ảnh gốc để khôi phục." }
             val currentFilter = PageFilter.fromName(page.filterType)
-            val filterMaxDim = filterMaxDimensionFor(qualityPreset)
             val stamp = clock()
-            val (restoredFile, size) = if (currentFilter == PageFilter.ORIGINAL) {
-                originalFile to imageProcessor.readImageSize(originalFile)
-            } else {
-                val pagesDir = File(documentDirectory(documentId), "pages").apply { mkdirs() }
-                val displayExt = displayExtensionForFilter(currentFilter)
-                val out = File(pagesDir, "${page.id}_${currentFilter.name.lowercase()}_$stamp.$displayExt")
-                out to imageProcessor.renderFilteredPage(originalFile, out, currentFilter, filterMaxDim)
-            }
+            val (restoredFile, size) = renderNonDestructiveDisplayFile(
+                documentId = documentId,
+                pageId = page.id,
+                originalFile = originalFile,
+                filter = currentFilter,
+                adjustments = ImageAdjustments(),
+                annotations = emptyList(),
+                stamp = stamp,
+                qualityPreset = qualityPreset
+            )
             val oldDisplay = File(page.imagePath)
-            documentDao.updatePageImageAndFilter(
+            documentDao.updatePageRenderState(
                 pageId = page.id,
                 imagePath = restoredFile.absolutePath,
                 originalImagePath = originalPath,
                 filterType = currentFilter.name,
                 rotationDegrees = page.rotationDegrees,
                 width = size.width,
-                height = size.height
+                height = size.height,
+                annotationsJson = "",
+                adjustmentsJson = ""
             )
             if (oldDisplay.absolutePath != originalFile.absolutePath &&
                 oldDisplay.absolutePath != restoredFile.absolutePath
             ) {
                 oldDisplay.delete()
             }
+            cleanupOrphanedAnnotationAssets(
+                documentId = documentId,
+                overridePageId = page.id,
+                overrideAnnotations = emptyList()
+            )
             rebuildDocumentPdf(documentId, qualityPreset = qualityPreset).getOrThrow()
             page.copy(
                 imagePath = restoredFile.absolutePath,
                 originalImagePath = originalPath,
                 imageWidth = size.width,
-                imageHeight = size.height
+                imageHeight = size.height,
+                annotationsJson = "",
+                adjustmentsJson = ""
             )
         }
     }

@@ -8,13 +8,16 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.os.Build
 import androidx.annotation.RequiresApi
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.Serializable
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -29,6 +32,7 @@ import kotlin.math.sin
  * - [contrast]: Độ tương phản (0.7f .. 1.5f, mặc định 1f)
  * - [sharpnessOrThreshold]: Độ sắc nét (-1f .. +1f cho ảnh màu/xám; hoặc dịch ngưỡng đậm/nhạt cho Đen-Trắng)
  */
+@Serializable
 data class ImageAdjustments(
     val brightness: Float = 0f,
     val contrast: Float = 1f,
@@ -806,6 +810,198 @@ object ImageFilterProcessor {
             }
         }
         return dst
+    }
+
+    /**
+     * Tách nền chữ ký viết trên giấy trắng (mực xanh / đen / đỏ) thành ảnh ARGB nền trong suốt (`alpha = 0`)
+     * bằng thuật toán ước lượng lưới nền cục bộ (`estimateBackgroundGrid`) thuần Kotlin:
+     * - Khử bóng điện thoại và ánh sáng vàng không đều.
+     * - Bảo toàn màu mực gốc (xanh bút bi, đen, đỏ con dấu) không để viền trắng (*white halo*).
+     * - Làm mượt biên alpha chống răng cưa, lọc hạt bụi 1px đơn lẻ và tự cắt sát khung chữ ký (`autoTrim`).
+     */
+    fun extractSignatureFromPaperPixels(
+        source: IntArray,
+        width: Int,
+        height: Int,
+        autoTrim: Boolean = true
+    ): PixelBuffer {
+        require(width > 0 && height > 0) { "Kích thước ảnh chữ ký phải lớn hơn 0" }
+        require(source.size == width * height) { "Kích thước mảng pixel chữ ký không khớp" }
+
+        val bg = estimateBackgroundGrid(source, width, height)
+        val invBgW = if (bg.gridW > 1) (bg.gridW - 1).toFloat() / max(1, width - 1) else 0f
+        val invBgH = if (bg.gridH > 1) (bg.gridH - 1).toFloat() / max(1, height - 1) else 0f
+
+        val alphas = IntArray(source.size)
+        val outRgb = IntArray(source.size)
+        val lowCut = 34f
+        val highCut = 112f
+
+        for (y in 0 until height) {
+            val gy = y * invBgH
+            val rowOffset = y * width
+            for (x in 0 until width) {
+                val gx = x * invBgW
+                val bgR = sampleGridBilinear(bg.r, bg.gridW, bg.gridH, gx, gy).coerceAtLeast(45f)
+                val bgG = sampleGridBilinear(bg.g, bg.gridW, bg.gridH, gx, gy).coerceAtLeast(45f)
+                val bgB = sampleGridBilinear(bg.b, bg.gridW, bg.gridH, gx, gy).coerceAtLeast(45f)
+
+                val px = source[rowOffset + x]
+                val srcA = (px ushr 24) and 0xFF
+                if (srcA < 16) {
+                    alphas[rowOffset + x] = 0
+                    continue
+                }
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+
+                val nr = (r * 255f / bgR).coerceIn(0f, 255f)
+                val ng = (g * 255f / bgG).coerceIn(0f, 255f)
+                val nb = (b * 255f / bgB).coerceIn(0f, 255f)
+
+                val lumDarkness = 255f - (0.299f * nr + 0.587f * ng + 0.114f * nb)
+                // Bắt nhạy cả bút bi xanh (hấp thụ mạnh kênh Đỏ) và bút đỏ (hấp thụ mạnh kênh Lam/Lục)
+                val channelAbsorption = 255f - min(nr, min(ng, nb))
+                val inkStrength = max(lumDarkness, channelAbsorption * 0.90f)
+
+                if (inkStrength <= lowCut) {
+                    alphas[rowOffset + x] = 0
+                } else {
+                    val alpha = if (inkStrength >= highCut) {
+                        255
+                    } else {
+                        (((inkStrength - lowCut) / (highCut - lowCut)) * 255f)
+                            .roundToInt()
+                            .coerceIn(1, 255)
+                    }
+                    // Khử pha trộn màu trắng của nền giấy ở vùng rìa nét bút để không bị viền mờ trắng (halo)
+                    val t = (alpha / 255f).coerceAtLeast(0.20f)
+                    val pureR = (255f - ((255f - nr) / t) * 1.08f).roundToInt().coerceIn(0, 225)
+                    val pureG = (255f - ((255f - ng) / t) * 1.08f).roundToInt().coerceIn(0, 225)
+                    val pureB = (255f - ((255f - nb) / t) * 1.08f).roundToInt().coerceIn(0, 240)
+                    alphas[rowOffset + x] = (alpha * srcA + 127) / 255
+                    outRgb[rowOffset + x] = (pureR shl 16) or (pureG shl 8) or pureB
+                }
+            }
+        }
+
+        // Lọc bỏ hạt nhiễu 1px cô lập trên mặt giấy
+        val cleaned = IntArray(source.size)
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+        var strongInkPixels = 0
+
+        for (y in 0 until height) {
+            val rowOffset = y * width
+            for (x in 0 until width) {
+                val idx = rowOffset + x
+                val a = alphas[idx]
+                if (a <= 0) continue
+
+                var neighborCount = 0
+                val y0 = max(0, y - 1)
+                val y1 = min(height - 1, y + 1)
+                val x0 = max(0, x - 1)
+                val x1 = min(width - 1, x + 1)
+                for (ny in y0..y1) {
+                    val nRow = ny * width
+                    for (nx in x0..x1) {
+                        if (nx == x && ny == y) continue
+                        if (alphas[nRow + nx] >= 36) neighborCount++
+                    }
+                }
+                if (neighborCount == 0 && width >= 6 && height >= 6) {
+                    continue
+                }
+                cleaned[idx] = (a shl 24) or outRgb[idx]
+                if (a >= 48) {
+                    strongInkPixels++
+                    if (x < minX) minX = x
+                    if (y < minY) minY = y
+                    if (x > maxX) maxX = x
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+
+        require(strongInkPixels > 0 && maxX >= minX && maxY >= minY) {
+            "Không phát hiện nét chữ ký rõ ràng trên nền giấy. Hãy chụp chữ ký viết trên giấy trắng nơi đủ sáng."
+        }
+
+        if (!autoTrim) {
+            return PixelBuffer(cleaned, width, height)
+        }
+
+        val pad = (min(width, height) * 0.03f).roundToInt().coerceIn(4, 24)
+        val cropLeft = (minX - pad).coerceIn(0, width - 1)
+        val cropTop = (minY - pad).coerceIn(0, height - 1)
+        val cropRight = (maxX + 1 + pad).coerceIn(cropLeft + 1, width)
+        val cropBottom = (maxY + 1 + pad).coerceIn(cropTop + 1, height)
+        val cropW = cropRight - cropLeft
+        val cropH = cropBottom - cropTop
+
+        val trimmed = IntArray(cropW * cropH)
+        for (cy in 0 until cropH) {
+            val srcRow = (cropTop + cy) * width + cropLeft
+            val dstRow = cy * cropW
+            System.arraycopy(cleaned, srcRow, trimmed, dstRow, cropW)
+        }
+        return PixelBuffer(trimmed, cropW, cropH)
+    }
+
+    /**
+     * Đọc file ảnh chụp chữ ký trên giấy, tách nền trong suốt và xuất ra mảng byte PNG lossless.
+     */
+    fun extractSignatureFromPaperFileToPngBytes(
+        sourceFile: File,
+        maxDimension: Int = 1600
+    ): ByteArray {
+        require(sourceFile.exists() && sourceFile.length() > 0L) {
+            "Không tìm thấy tệp ảnh chữ ký để tách nền."
+        }
+        val decoded = decodeSampledBitmap(sourceFile, maxDimension = maxDimension.coerceIn(320, 2480))
+        var outBitmap: Bitmap? = null
+        return try {
+            val w = decoded.width
+            val h = decoded.height
+            val pixels = IntArray(w * h)
+            decoded.getPixels(pixels, 0, w, 0, 0, w, h)
+            val extracted = extractSignatureFromPaperPixels(pixels, w, h, autoTrim = true)
+            val bmp = Bitmap.createBitmap(extracted.width, extracted.height, Bitmap.Config.ARGB_8888)
+            bmp.setPixels(extracted.pixels, 0, extracted.width, 0, 0, extracted.width, extracted.height)
+            outBitmap = bmp
+            val out = ByteArrayOutputStream()
+            check(bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                "Không thể mã hóa chữ ký tách nền sang PNG."
+            }
+            out.toByteArray()
+        } finally {
+            outBitmap?.takeIf { !it.isRecycled }?.recycle()
+            if (!decoded.isRecycled) decoded.recycle()
+        }
+    }
+
+    fun extractSignatureFromPaperStreamToPngBytes(
+        inputStreamProvider: () -> InputStream?,
+        tempDir: File,
+        maxDimension: Int = 1600
+    ): ByteArray {
+        tempDir.mkdirs()
+        val tempIn = File.createTempFile("paper_sig_in_", ".jpg", tempDir)
+        return try {
+            inputStreamProvider()?.use { ins ->
+                FileOutputStream(tempIn).use { outs ->
+                    ins.copyTo(outs)
+                    outs.flush()
+                }
+            } ?: error("Không thể đọc ảnh chữ ký đã chọn.")
+            extractSignatureFromPaperFileToPngBytes(tempIn, maxDimension = maxDimension)
+        } finally {
+            if (tempIn.exists()) tempIn.delete()
+        }
     }
 
     private fun stretchLevel(value: Float, blackPoint: Float, whitePoint: Float): Float {

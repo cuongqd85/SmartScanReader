@@ -8,7 +8,9 @@ import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageSize
 import com.smartscan.reader.domain.scanner.NormalizedQuad
+import com.smartscan.reader.domain.scanner.PageAnnotation
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PageRenderPipeline
 import com.smartscan.reader.domain.scanner.PerspectiveCropEngine
 import com.smartscan.reader.domain.scanner.StampBitmapRenderer
 import com.smartscan.reader.domain.scanner.StampPlacement
@@ -66,6 +68,125 @@ interface PageImageProcessor {
         outputFile: File,
         placement: StampPlacement
     ): ImageSize = error("Chưa hỗ trợ đóng dấu/ký tên trên processor này.")
+
+    fun renderAnnotationsOnPage(
+        baseFile: File,
+        outputFile: File,
+        annotations: List<PageAnnotation>
+    ): ImageSize {
+        if (annotations.isEmpty()) {
+            if (baseFile.absolutePath != outputFile.absolutePath) {
+                outputFile.parentFile?.mkdirs()
+                baseFile.copyTo(outputFile, overwrite = true)
+            }
+            return readImageSize(outputFile)
+        }
+        var currentBase = baseFile
+        var lastSize = readImageSize(baseFile)
+        val tempFiles = mutableListOf<File>()
+        try {
+            annotations.forEachIndexed { idx, ann ->
+                val isLast = idx == annotations.lastIndex
+                val stepOut = if (isLast) {
+                    outputFile
+                } else {
+                    File.createTempFile("ann_step_${idx}_", ".${outputFile.extension.ifBlank { "jpg" }}", outputFile.parentFile)
+                        .also { tempFiles.add(it) }
+                }
+                when (ann) {
+                    is PageAnnotation.ImageStamp -> {
+                        lastSize = compositeStampOnPage(
+                            baseFile = currentBase,
+                            stampFile = File(ann.imagePath),
+                            outputFile = stepOut,
+                            placement = StampPlacement(
+                                normCenterX = ann.normCenterX,
+                                normCenterY = ann.normCenterY,
+                                normWidth = ann.normWidth
+                            )
+                        )
+                    }
+                    is PageAnnotation.TextBox -> {
+                        stepOut.parentFile?.mkdirs()
+                        stepOut.writeText("${currentBase.readText()}+TEXT(${ann.text})")
+                    }
+                    is PageAnnotation.RedactBox -> {
+                        stepOut.parentFile?.mkdirs()
+                        stepOut.writeText("${currentBase.readText()}+REDACT(${ann.style.name})")
+                    }
+                    is PageAnnotation.HighlightRect -> {
+                        stepOut.parentFile?.mkdirs()
+                        stepOut.writeText("${currentBase.readText()}+HIGHLIGHT(${ann.colorArgb})")
+                    }
+                }
+                currentBase = stepOut
+            }
+            return lastSize
+        } finally {
+            tempFiles.forEach { if (it.exists() && it.absolutePath != outputFile.absolutePath) it.delete() }
+        }
+    }
+
+    /**
+     * Pipeline render không phá hủy: `originalFile` -> `filter` -> `adjustments` -> `annotations`.
+     */
+    fun renderPagePipeline(
+        originalFile: File,
+        outputFile: File,
+        filter: PageFilter,
+        adjustments: ImageAdjustments = ImageAdjustments(),
+        annotations: List<PageAnnotation> = emptyList(),
+        maxDimension: Int = ImageFilterProcessor.DEFAULT_MAX_DIMENSION
+    ): ImageSize {
+        outputFile.parentFile?.mkdirs()
+        val clampedAdj = adjustments.clamped()
+        val ext = outputFile.extension.ifBlank { "jpg" }
+        val tempFiles = mutableListOf<File>()
+        try {
+            var currentSource = originalFile
+            var lastSize = readImageSize(originalFile)
+
+            if (filter != PageFilter.ORIGINAL) {
+                val filterOut = if (clampedAdj.isNeutral && annotations.isEmpty()) {
+                    outputFile
+                } else {
+                    File.createTempFile("pipe_flt_", ".$ext", outputFile.parentFile).also { tempFiles.add(it) }
+                }
+                lastSize = renderFilteredPage(currentSource, filterOut, filter, maxDimension)
+                currentSource = filterOut
+            }
+
+            if (!clampedAdj.isNeutral) {
+                val adjOut = if (annotations.isEmpty()) {
+                    outputFile
+                } else {
+                    File.createTempFile("pipe_adj_", ".$ext", outputFile.parentFile).also { tempFiles.add(it) }
+                }
+                lastSize = renderAdjustedPage(
+                    sourceFile = currentSource,
+                    outputFile = adjOut,
+                    adjustments = clampedAdj,
+                    isBlackAndWhiteMode = filter == PageFilter.BW_DOCUMENT,
+                    maxDimension = maxDimension
+                )
+                currentSource = adjOut
+            }
+
+            if (annotations.isNotEmpty()) {
+                lastSize = renderAnnotationsOnPage(
+                    baseFile = currentSource,
+                    outputFile = outputFile,
+                    annotations = annotations
+                )
+                currentSource = outputFile
+            } else if (currentSource.absolutePath != outputFile.absolutePath) {
+                currentSource.copyTo(outputFile, overwrite = true)
+            }
+            return lastSize
+        } finally {
+            tempFiles.forEach { if (it.exists() && it.absolutePath != outputFile.absolutePath) it.delete() }
+        }
+    }
 
     fun warpPerspectiveFile(
         sourceFile: File,
@@ -161,6 +282,24 @@ object DefaultPageImageProcessor : PageImageProcessor {
             stampFile = stampFile,
             outputFile = outputFile,
             placement = placement
+        )
+    }
+
+    override fun renderPagePipeline(
+        originalFile: File,
+        outputFile: File,
+        filter: PageFilter,
+        adjustments: ImageAdjustments,
+        annotations: List<PageAnnotation>,
+        maxDimension: Int
+    ): ImageSize {
+        return PageRenderPipeline.renderPageToFile(
+            originalFile = originalFile,
+            outputFile = outputFile,
+            filter = filter,
+            adjustments = adjustments,
+            annotations = annotations,
+            maxDimension = maxDimension
         )
     }
 

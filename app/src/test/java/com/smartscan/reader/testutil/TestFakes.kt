@@ -200,6 +200,33 @@ class TestDocumentDao : DocumentDao {
         }
     }
 
+    override suspend fun updatePageRenderState(
+        pageId: String,
+        imagePath: String,
+        originalImagePath: String,
+        filterType: String,
+        rotationDegrees: Int,
+        width: Int,
+        height: Int,
+        annotationsJson: String,
+        adjustmentsJson: String
+    ) {
+        pages.value = pages.value.map {
+            if (it.id == pageId) {
+                it.copy(
+                    imagePath = imagePath,
+                    originalImagePath = originalImagePath,
+                    filterType = filterType,
+                    rotationDegrees = rotationDegrees,
+                    imageWidth = width,
+                    imageHeight = height,
+                    annotationsJson = annotationsJson,
+                    adjustmentsJson = adjustmentsJson
+                )
+            } else it
+        }
+    }
+
     override suspend fun updatePageQuality(pageId: String, qualityScore: Int, qualityIssues: String) {
         pages.value = pages.value.map {
             if (it.id == pageId) it.copy(qualityScore = qualityScore, qualityIssues = qualityIssues) else it
@@ -217,7 +244,9 @@ class TestDocumentDao : DocumentDao {
         qualityScore: Int,
         qualityIssues: String,
         ocrStatus: String,
-        ocrSource: String
+        ocrSource: String,
+        annotationsJson: String,
+        adjustmentsJson: String
     ) {
         pages.value = pages.value.map {
             if (it.id == pageId) {
@@ -231,7 +260,9 @@ class TestDocumentDao : DocumentDao {
                     qualityScore = qualityScore,
                     qualityIssues = qualityIssues,
                     ocrStatus = ocrStatus,
-                    ocrSource = ocrSource
+                    ocrSource = ocrSource,
+                    annotationsJson = annotationsJson,
+                    adjustmentsJson = adjustmentsJson
                 )
             } else it
         }
@@ -278,7 +309,7 @@ class TestOcrDao(private val docDao: TestDocumentDao) : OcrDao {
 
     override suspend fun updateParagraphTextAndClearTranslation(paragraphId: String, text: String) {
         paragraphs.value = paragraphs.value.map {
-            if (it.id == paragraphId) it.copy(text = text, translatedText = null) else it
+            if (it.id == paragraphId) it.copy(text = text, translatedText = null, linesJson = "") else it
         }
     }
 

@@ -40,7 +40,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun vocabDao(): VocabDao
 
     companion object {
-        const val SCHEMA_VERSION = 4
+        const val SCHEMA_VERSION = 5
         private const val DATABASE_NAME = "smartscan_reader.db"
 
         const val CREATE_PARAGRAPHS_FTS_SQL =
@@ -95,6 +95,12 @@ abstract class AppDatabase : RoomDatabase() {
             "CREATE INDEX IF NOT EXISTS `index_vocab_nextReviewAt` ON `vocab` (`nextReviewAt`)"
         )
 
+        val MIGRATION_4_5_SQL: List<String> = listOf(
+            "ALTER TABLE pages ADD COLUMN annotationsJson TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE pages ADD COLUMN adjustmentsJson TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE paragraphs ADD COLUMN linesJson TEXT NOT NULL DEFAULT ''"
+        )
+
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 MIGRATION_1_2_SQL.forEach { sql ->
@@ -115,6 +121,14 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_3_4: Migration = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 migrateVocabV3ToV4(db)
+            }
+        }
+
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                MIGRATION_4_5_SQL.forEach { sql ->
+                    db.execSQL(sql)
+                }
             }
         }
 
@@ -279,7 +293,7 @@ abstract class AppDatabase : RoomDatabase() {
                 AppDatabase::class.java,
                 DATABASE_NAME
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .addCallback(FTS_TRIGGER_CALLBACK)
                 .build()
         }

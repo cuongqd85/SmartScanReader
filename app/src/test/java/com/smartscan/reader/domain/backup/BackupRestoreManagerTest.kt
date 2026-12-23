@@ -26,8 +26,15 @@ import com.smartscan.reader.domain.ai.PasswordRequiredException
 import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.cloud.CloudAccountConfig
 import com.smartscan.reader.domain.cloud.CloudProviderType
+import com.smartscan.reader.domain.ocr.NormalizedRect
+import com.smartscan.reader.domain.ocr.OcrLine
+import com.smartscan.reader.domain.ocr.OcrLinesCodec
+import com.smartscan.reader.domain.scanner.ImageAdjustments
+import com.smartscan.reader.domain.scanner.PageAnnotation
+import com.smartscan.reader.domain.scanner.PageAnnotationsCodec
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
+import com.smartscan.reader.domain.scanner.RedactStyle
 import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.VoiceProviderMode
 import kotlinx.coroutines.flow.Flow
@@ -959,5 +966,114 @@ class BackupRestoreManagerTest {
         assertEquals("", settings.safDefaultFolderLabel)
         assertTrue(warnings.any { it.contains("SAF") })
         assertEquals("REAL-GEMINI-KEY", settings.geminiApiKey)
+    }
+
+    @Test
+    fun fullLibraryBackupAndRestorePreservesAnnotationsAssetsAdjustmentsAndOcrLinesJson() = runTest {
+        val srcRoot = tempFolder.newFolder("lib_v5_src")
+        val dstRoot = tempFolder.newFolder("lib_v5_dst")
+        val srcDocDir = File(srcRoot, "doc-ann-1").apply { mkdirs() }
+        val srcPdf = File(srcDocDir, "document.pdf").apply { writeText("%PDF-1.6-TEST") }
+        val srcOrigImg = File(srcDocDir, "orig.jpg").apply { writeText("ORIG-PIXELS") }
+        val srcDispImg = File(srcDocDir, "disp.jpg").apply { writeText("DISP-WITH-ANN") }
+        val srcStampPng = File(srcDocDir, "stamp_sig.png").apply { writeText("TRANSPARENT-SIG-PNG") }
+
+        val annotations = listOf(
+            PageAnnotation.ImageStamp(
+                id = "stamp_v5",
+                imagePath = srcStampPng.absolutePath,
+                normCenterX = 0.72f,
+                normCenterY = 0.84f,
+                normWidth = 0.28f
+            ),
+            PageAnnotation.RedactBox(
+                id = "redact_v5",
+                normCenterX = 0.45f,
+                normCenterY = 0.32f,
+                normWidth = 0.35f,
+                normHeight = 0.05f,
+                style = RedactStyle.MOSAIC_PIXELATE
+            )
+        )
+        val adjustments = ImageAdjustments(brightness = 14f, contrast = 1.18f, sharpnessOrThreshold = 0.3f)
+        val linesJson = OcrLinesCodec.encode(
+            listOf(
+                OcrLine("Line 1 exact bbox", NormalizedRect(0.10f, 0.20f, 0.85f, 0.24f)),
+                OcrLine("Line 2 exact bbox", NormalizedRect(0.10f, 0.25f, 0.70f, 0.29f))
+            )
+        )
+
+        val srcPort = FakeLibraryPort(srcRoot).apply {
+            docs["doc-ann-1"] = DocumentEntity(
+                id = "doc-ann-1",
+                title = "Annotated Document",
+                pdfPath = srcPdf.absolutePath,
+                coverImagePath = srcDispImg.absolutePath,
+                pageCount = 1,
+                sourceType = SourceType.SCAN,
+                createdAt = 1000L,
+                updatedAt = 2000L
+            )
+            pages["pg-ann-1"] = PageEntity(
+                id = "pg-ann-1",
+                documentId = "doc-ann-1",
+                pageIndex = 0,
+                imagePath = srcDispImg.absolutePath,
+                originalImagePath = srcOrigImg.absolutePath,
+                filterType = PageFilter.SHARP_TEXT.name,
+                annotationsJson = PageAnnotationsCodec.encodeAnnotations(annotations),
+                adjustmentsJson = PageAnnotationsCodec.encodeAdjustments(adjustments)
+            )
+            paragraphs["para-ann-1"] = ParagraphEntity(
+                id = "para-ann-1",
+                pageId = "pg-ann-1",
+                orderIndex = 0,
+                text = "Line 1 exact bbox Line 2 exact bbox",
+                bboxLeft = 0.10f,
+                bboxTop = 0.20f,
+                bboxRight = 0.85f,
+                bboxBottom = 0.29f,
+                linesJson = linesJson
+            )
+        }
+
+        val exporter = BackupRestoreManager(
+            vocabDao = FakeVocabDao(),
+            translationDao = FakeTranslationDao(),
+            settingsProvider = { AppSettings() },
+            settingsApplier = { _, _ -> false },
+            libraryBackupPort = srcPort
+        )
+        val zipOut = ByteArrayOutputStream()
+        exporter.exportToStream(zipOut, includeApiKey = false, includeLibrary = true).getOrThrow()
+
+        // Xóa thư mục nguồn để chứng minh bản khôi phục tự giải nén tệp PNG chữ ký sang đường dẫn mới độc lập!
+        srcRoot.deleteRecursively()
+
+        val dstPort = FakeLibraryPort(dstRoot)
+        val restorer = BackupRestoreManager(
+            vocabDao = FakeVocabDao(),
+            translationDao = FakeTranslationDao(),
+            settingsProvider = { AppSettings() },
+            settingsApplier = { _, _ -> false },
+            libraryBackupPort = dstPort
+        )
+        val restoreRes = restorer.restoreFromStream(ByteArrayInputStream(zipOut.toByteArray())).getOrThrow()
+        assertEquals(1, restoreRes.documentsAdded)
+
+        val restoredPage = dstPort.pages.getValue("pg-ann-1")
+        assertEquals(adjustments, PageAnnotationsCodec.decodeAdjustments(restoredPage.adjustmentsJson))
+        val restoredAnns = PageAnnotationsCodec.decodeAnnotations(restoredPage.annotationsJson)
+        assertEquals(2, restoredAnns.size)
+        val restoredStamp = restoredAnns.filterIsInstance<PageAnnotation.ImageStamp>().single()
+        assertTrue(
+            "Restored stamp imagePath must be remapped into destination library folder",
+            restoredStamp.imagePath.startsWith(dstRoot.absolutePath)
+        )
+        assertEquals("TRANSPARENT-SIG-PNG", File(restoredStamp.imagePath).readText())
+
+        val restoredPara = dstPort.paragraphs.getValue("para-ann-1")
+        assertEquals(2, OcrLinesCodec.decode(restoredPara.linesJson).size)
+        assertEquals("Line 2 exact bbox", OcrLinesCodec.decode(restoredPara.linesJson)[1].text)
     }
 }

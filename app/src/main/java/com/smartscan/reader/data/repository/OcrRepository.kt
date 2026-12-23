@@ -10,6 +10,7 @@ import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.ParagraphEntity
 import com.smartscan.reader.data.local.entity.SentenceEntity
 import com.smartscan.reader.domain.export.ExportPageData
+import com.smartscan.reader.domain.ocr.OcrLinesCodec
 import com.smartscan.reader.domain.ocr.OcrRunner
 import com.smartscan.reader.domain.ocr.SentenceSplitter
 import com.smartscan.reader.domain.ocr.TextNormalizer
@@ -322,6 +323,7 @@ class OcrRepository(
 
             val paragraphId = idGenerator()
             val clampedBox = block.bbox.clamped()
+            val encodedLines = OcrLinesCodec.encode(block.lines)
             val paragraphEntity = ParagraphEntity(
                 id = paragraphId,
                 pageId = pageId,
@@ -331,7 +333,8 @@ class OcrRepository(
                 bboxLeft = clampedBox.left,
                 bboxTop = clampedBox.top,
                 bboxRight = clampedBox.right,
-                bboxBottom = clampedBox.bottom
+                bboxBottom = clampedBox.bottom,
+                linesJson = encodedLines
             )
             val splitSentences = SentenceSplitter.split(normalizedText)
             val pSentences = splitSentences.mapIndexed { sentenceIdx, sentenceText ->
@@ -521,7 +524,7 @@ class OcrRepository(
             newSentences = newSentences
         )
 
-        val updatedParagraph = existing.copy(text = cleanText, translatedText = null)
+        val updatedParagraph = existing.copy(text = cleanText, translatedText = null, linesJson = "")
         Result.success(ParagraphWithSentences(updatedParagraph, newSentences))
     }
 

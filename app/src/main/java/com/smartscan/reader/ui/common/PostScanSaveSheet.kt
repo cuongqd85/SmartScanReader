@@ -1,5 +1,6 @@
 package com.smartscan.reader.ui.common
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,8 +29,11 @@ import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -41,6 +45,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -54,6 +59,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.smartscan.reader.data.local.entity.DocumentEntity
@@ -90,7 +97,8 @@ data class PostScanSaveRequest(
     val qualityPreset: PdfQualityPreset,
     val destination: PostScanDestination,
     val autoTitled: Boolean,
-    val initialQualityPreset: PdfQualityPreset = qualityPreset
+    val initialQualityPreset: PdfQualityPreset = qualityPreset,
+    val pdfPassword: String = ""
 )
 
 /**
@@ -119,6 +127,12 @@ fun PostScanSaveSheet(
     var outputFormat by remember(draft.document.id) { mutableStateOf(PostScanOutputFormat.ORIGINAL_PDF) }
     var qualityPreset by remember(draft.document.id) { mutableStateOf(draft.initialQualityPreset) }
     var destination by remember(draft.document.id) { mutableStateOf<PostScanDestination>(PostScanDestination.AppOnly) }
+    var passwordEnabled by remember(draft.document.id) { mutableStateOf(false) }
+    var pdfPassword by remember(draft.document.id) { mutableStateOf("") }
+    var confirmPdfPassword by remember(draft.document.id) { mutableStateOf("") }
+    var showPdfPassword by remember(draft.document.id) { mutableStateOf(false) }
+
+    val isPasswordValid = !passwordEnabled || (pdfPassword.isNotEmpty() && pdfPassword == confirmPdfPassword)
 
     val folderOptions = remember(existingFolders, draft.suggestedFolder) {
         buildList {
@@ -281,15 +295,21 @@ fun PostScanSaveSheet(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     PostScanOutputFormat.entries.forEach { format ->
+                        val enabled = !passwordEnabled || format == PostScanOutputFormat.ORIGINAL_PDF
                         FilterChip(
                             selected = outputFormat == format,
+                            enabled = enabled,
                             onClick = { outputFormat = format },
                             label = { Text(format.label, style = MaterialTheme.typography.labelSmall) }
                         )
                     }
                 }
                 Text(
-                    text = outputFormat.subtitle,
+                    text = if (passwordEnabled) {
+                        "Mã hóa mật khẩu AES-128 áp dụng cho định dạng PDF gốc nén chuẩn."
+                    } else {
+                        outputFormat.subtitle
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -310,6 +330,120 @@ fun PostScanSaveSheet(
                             onClick = { qualityPreset = preset },
                             label = { Text(preset.displayName, style = MaterialTheme.typography.labelSmall) }
                         )
+                    }
+                }
+            }
+
+            // Tùy chọn Đặt mật khẩu bảo vệ PDF (AES-128, mặc định tắt)
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = if (passwordEnabled) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = "Đặt mật khẩu bảo vệ PDF",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Mã hóa AES-128 chuẩn ISO 32000-1",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = passwordEnabled,
+                            onCheckedChange = { enabled ->
+                                passwordEnabled = enabled
+                                if (enabled) {
+                                    outputFormat = PostScanOutputFormat.ORIGINAL_PDF
+                                } else {
+                                    pdfPassword = ""
+                                    confirmPdfPassword = ""
+                                }
+                            }
+                        )
+                    }
+
+                    AnimatedVisibility(visible = passwordEnabled) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val visualTransformation = if (showPdfPassword) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            }
+                            OutlinedTextField(
+                                value = pdfPassword,
+                                onValueChange = { pdfPassword = it.take(64) },
+                                label = { Text("Mật khẩu mở file PDF") },
+                                singleLine = true,
+                                visualTransformation = visualTransformation,
+                                trailingIcon = {
+                                    IconButton(onClick = { showPdfPassword = !showPdfPassword }) {
+                                        Icon(
+                                            imageVector = if (showPdfPassword) {
+                                                Icons.Rounded.VisibilityOff
+                                            } else {
+                                                Icons.Rounded.Visibility
+                                            },
+                                            contentDescription = if (showPdfPassword) "Ẩn mật khẩu" else "Hiện mật khẩu"
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = confirmPdfPassword,
+                                onValueChange = { confirmPdfPassword = it.take(64) },
+                                label = { Text("Xác nhận mật khẩu") },
+                                singleLine = true,
+                                visualTransformation = visualTransformation,
+                                isError = confirmPdfPassword.isNotEmpty() && pdfPassword != confirmPdfPassword,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (!isPasswordValid) {
+                                Text(
+                                    text = if (pdfPassword.isEmpty()) {
+                                        "Vui lòng nhập mật khẩu mở file PDF."
+                                    } else {
+                                        "Mật khẩu xác nhận chưa khớp."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -407,6 +541,7 @@ fun PostScanSaveSheet(
                     Text("Để sau")
                 }
                 Button(
+                    enabled = isPasswordValid,
                     onClick = {
                         val cleanedTitle = titleDraft.trim().ifBlank { draft.document.title }
                         onConfirm(
@@ -418,7 +553,8 @@ fun PostScanSaveSheet(
                                 qualityPreset = qualityPreset,
                                 destination = destination,
                                 autoTitled = draft.autoTitled,
-                                initialQualityPreset = draft.initialQualityPreset
+                                initialQualityPreset = draft.initialQualityPreset,
+                                pdfPassword = if (passwordEnabled && isPasswordValid) pdfPassword else ""
                             )
                         )
                     },

@@ -118,6 +118,25 @@ interface DocumentDao {
     )
 
     @Query(
+        "UPDATE pages SET imagePath = :imagePath, originalImagePath = :originalImagePath, " +
+            "filterType = :filterType, rotationDegrees = :rotationDegrees, " +
+            "imageWidth = :width, imageHeight = :height, " +
+            "annotationsJson = :annotationsJson, adjustmentsJson = :adjustmentsJson " +
+            "WHERE id = :pageId"
+    )
+    suspend fun updatePageRenderState(
+        pageId: String,
+        imagePath: String,
+        originalImagePath: String,
+        filterType: String,
+        rotationDegrees: Int,
+        width: Int,
+        height: Int,
+        annotationsJson: String,
+        adjustmentsJson: String
+    )
+
+    @Query(
         "UPDATE pages SET qualityScore = :qualityScore, qualityIssues = :qualityIssues WHERE id = :pageId"
     )
     suspend fun updatePageQuality(
@@ -131,7 +150,9 @@ interface DocumentDao {
             "filterType = :filterType, rotationDegrees = :rotationDegrees, " +
             "imageWidth = :width, imageHeight = :height, " +
             "qualityScore = :qualityScore, qualityIssues = :qualityIssues, " +
-            "ocrStatus = :ocrStatus, ocrSource = :ocrSource WHERE id = :pageId"
+            "ocrStatus = :ocrStatus, ocrSource = :ocrSource, " +
+            "annotationsJson = :annotationsJson, adjustmentsJson = :adjustmentsJson " +
+            "WHERE id = :pageId"
     )
     suspend fun replacePageImageAndQuality(
         pageId: String,
@@ -144,7 +165,9 @@ interface DocumentDao {
         qualityScore: Int,
         qualityIssues: String,
         ocrStatus: String,
-        ocrSource: String
+        ocrSource: String,
+        annotationsJson: String = "",
+        adjustmentsJson: String = ""
     )
 
     @Transaction

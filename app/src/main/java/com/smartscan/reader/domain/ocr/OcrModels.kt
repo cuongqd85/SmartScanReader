@@ -1,12 +1,17 @@
 package com.smartscan.reader.domain.ocr
 
 import com.smartscan.reader.data.local.OcrMode
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 import kotlin.math.roundToInt
 
 /**
  * Bounding box chuẩn hóa theo tỉ lệ [0f..1f] so với kích thước ảnh trang.
  */
+@Serializable
 data class NormalizedRect(
     val left: Float,
     val top: Float,
@@ -78,10 +83,83 @@ data class NormalizedRect(
     }
 }
 
-data class OcrBlock(
+@Serializable
+data class OcrLine(
     val text: String,
     val bbox: NormalizedRect = NormalizedRect.EMPTY
 )
+
+data class OcrBlock(
+    val text: String,
+    val bbox: NormalizedRect = NormalizedRect.EMPTY,
+    val lines: List<OcrLine> = emptyList()
+)
+
+/**
+ * Bộ tuần tự hóa JSON gọn nhẹ cho danh sách dòng OCR (`ParagraphEntity.linesJson`)
+ * phục vụ xuất Searchable PDF chính xác tới từng dòng.
+ */
+object OcrLinesCodec {
+    @Serializable
+    private data class CompactLineDto(
+        @SerialName("t") val text: String,
+        @SerialName("l") val left: Float,
+        @SerialName("tp") val top: Float,
+        @SerialName("r") val right: Float,
+        @SerialName("b") val bottom: Float
+    )
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = false
+    }
+
+    private fun round4(value: Float): Float {
+        if (!value.isFinite()) return 0f
+        return (value * 10_000f).roundToInt() / 10_000f
+    }
+
+    fun encode(lines: List<OcrLine>): String {
+        if (lines.isEmpty()) return ""
+        val valid = lines.mapNotNull { line ->
+            val clean = line.text.replace(Regex("""\s+"""), " ").trim()
+            val box = line.bbox.clamped()
+            if (clean.isEmpty() || !box.isValid) {
+                null
+            } else {
+                CompactLineDto(
+                    text = clean,
+                    left = round4(box.left),
+                    top = round4(box.top),
+                    right = round4(box.right),
+                    bottom = round4(box.bottom)
+                )
+            }
+        }
+        if (valid.isEmpty()) return ""
+        return json.encodeToString(valid)
+    }
+
+    fun decode(rawJson: String?): List<OcrLine> {
+        val trimmed = rawJson?.trim().orEmpty()
+        if (trimmed.isEmpty()) return emptyList()
+        runCatching {
+            val dtos = json.decodeFromString<List<CompactLineDto>>(trimmed)
+            return dtos.mapNotNull { dto ->
+                val clean = dto.text.replace(Regex("""\s+"""), " ").trim()
+                val box = NormalizedRect(dto.left, dto.top, dto.right, dto.bottom).clamped()
+                if (clean.isEmpty() || !box.isValid) null else OcrLine(text = clean, bbox = box)
+            }
+        }
+        return runCatching {
+            json.decodeFromString<List<OcrLine>>(trimmed).mapNotNull { line ->
+                val clean = line.text.replace(Regex("""\s+"""), " ").trim()
+                val box = line.bbox.clamped()
+                if (clean.isEmpty() || !box.isValid) null else OcrLine(text = clean, bbox = box)
+            }
+        }.getOrDefault(emptyList())
+    }
+}
 
 data class OcrPageResult(
     val source: String,

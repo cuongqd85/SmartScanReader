@@ -6,6 +6,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import com.smartscan.reader.data.local.entity.ParagraphEntity
+import com.smartscan.reader.domain.ocr.OcrLine
+import com.smartscan.reader.domain.ocr.OcrLinesCodec
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.PdfCanvasDecorationDrawer
 import com.smartscan.reader.domain.scanner.PdfExportOptions
@@ -33,11 +35,16 @@ data class HiddenTextLine(
  */
 object SearchablePdfLayoutPlanner {
     private const val MIN_FONT_SIZE_PT = 4f
+    private const val MIN_LINE_FONT_SIZE_PT = 2.5f
     private const val MAX_FONT_SIZE_PT = 36f
     private const val LINE_HEIGHT_RATIO = 1.18f
     private const val ASCENT_RATIO = 0.82f
+    private const val LINE_ASCENT_RATIO = 0.80f
+    private const val LINE_FONT_HEIGHT_RATIO = 0.88f
     private const val MIN_SCALE_X = 0.5f
     private const val MAX_SCALE_X = 1.6f
+    private const val MIN_LINE_SCALE_X = 0.35f
+    private const val MAX_LINE_SCALE_X = 2.2f
 
     /**
      * Tạo bbox dự phòng theo thứ tự khổ khi nguồn OCR không có tọa độ hợp lệ.
@@ -54,6 +61,9 @@ object SearchablePdfLayoutPlanner {
 
     /**
      * Quy đổi bounding box của một [ParagraphEntity] sang danh sách dòng text ẩn trong tọa độ PDF (pt).
+     * Ưu tiên dùng danh sách `OcrLine(text, bbox)` cấp dòng trong [ParagraphEntity.linesJson] nếu có
+     * để vùng bôi đen copy chữ khớp sát từng dòng thực tế; tự động fallback về thuật toán wrap cấp đoạn
+     * khi `linesJson` rỗng (ví dụ tài liệu OCR cũ, AI Vision không có line bbox hoặc đoạn đã sửa tay).
      */
     fun planHiddenTextLines(
         paragraph: ParagraphEntity,
@@ -62,11 +72,25 @@ object SearchablePdfLayoutPlanner {
         placement: PdfPagePlacement,
         measureTextWidth: (text: String, fontSizePt: Float) -> Float
     ): List<HiddenTextLine> {
-        val cleanText = paragraph.text.replace(Regex("""\s+"""), " ").trim()
-        if (cleanText.isEmpty()) return emptyList()
-
         val imageW = (placement.drawRight - placement.drawLeft).coerceAtLeast(1f)
         val imageH = (placement.drawBottom - placement.drawTop).coerceAtLeast(1f)
+
+        val ocrLines = OcrLinesCodec.decode(paragraph.linesJson)
+        if (ocrLines.isNotEmpty()) {
+            val plannedFromLines = planExactOcrLines(
+                ocrLines = ocrLines,
+                placement = placement,
+                imageW = imageW,
+                imageH = imageH,
+                measureTextWidth = measureTextWidth
+            )
+            if (plannedFromLines.isNotEmpty()) {
+                return plannedFromLines
+            }
+        }
+
+        val cleanText = paragraph.text.replace(Regex("""\s+"""), " ").trim()
+        if (cleanText.isEmpty()) return emptyList()
 
         val (nLeft, nTop, nRight, nBottom) = if (OverlayCoordinateCalculator.hasValidBbox(paragraph)) {
             val l = paragraph.bboxLeft.coerceIn(0f, 1f)
@@ -129,6 +153,40 @@ object SearchablePdfLayoutPlanner {
                 baselineYPt = baselineY,
                 fontSizePt = effectiveFontSize,
                 boxWidthPt = boxWidth,
+                horizontalScaleX = scaleX
+            )
+        }
+    }
+
+    private fun planExactOcrLines(
+        ocrLines: List<OcrLine>,
+        placement: PdfPagePlacement,
+        imageW: Float,
+        imageH: Float,
+        measureTextWidth: (text: String, fontSizePt: Float) -> Float
+    ): List<HiddenTextLine> {
+        return ocrLines.mapNotNull { ocrLine ->
+            val cleanLine = ocrLine.text.replace(Regex("""\s+"""), " ").trim()
+            val box = ocrLine.bbox.clamped()
+            if (cleanLine.isEmpty() || !box.isValid) return@mapNotNull null
+
+            val lineLeft = placement.drawLeft + imageW * box.left
+            val lineTop = placement.drawTop + imageH * box.top
+            val lineWidth = (imageW * box.width).coerceAtLeast(4f)
+            val lineHeight = (imageH * box.height).coerceAtLeast(2f)
+
+            val fontSize = (lineHeight * LINE_FONT_HEIGHT_RATIO)
+                .coerceIn(MIN_LINE_FONT_SIZE_PT, MAX_FONT_SIZE_PT)
+            val baselineY = lineTop + lineHeight * LINE_ASCENT_RATIO
+            val measuredW = measureTextWidth(cleanLine, fontSize).coerceAtLeast(0.5f)
+            val scaleX = (lineWidth / measuredW).coerceIn(MIN_LINE_SCALE_X, MAX_LINE_SCALE_X)
+
+            HiddenTextLine(
+                text = cleanLine,
+                xPt = lineLeft,
+                baselineYPt = baselineY,
+                fontSizePt = fontSize,
+                boxWidthPt = lineWidth,
                 horizontalScaleX = scaleX
             )
         }
@@ -209,6 +267,9 @@ class AndroidSearchablePdfBackend(
         maxBitmapDimension: Int,
         options: PdfExportOptions
     ): Int {
+        require(!options.hasPassword) {
+            "Searchable PDF không hỗ trợ mã hóa mật khẩu AES-128 trực tiếp. Hãy tắt mật khẩu hoặc xuất PDF gốc nén chuẩn."
+        }
         val safeMaxDim = maxBitmapDimension.coerceIn(600, 4096)
         val pdfDocument = PdfDocument()
         val hiddenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

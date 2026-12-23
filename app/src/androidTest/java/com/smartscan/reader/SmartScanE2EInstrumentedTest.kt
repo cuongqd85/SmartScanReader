@@ -1192,4 +1192,56 @@ class SmartScanE2EInstrumentedTest {
             runCatching { app.container.documentRepository.deleteDocument(createdDoc.id) }
         }
     }
+
+    @Test
+    fun compactPdfWriter_rendersJpegPassthroughAnd1BitBwReadableByAndroidPdfRenderer() = runBlocking {
+        val tempDir = newTempDir("compact_pdf_renderer")
+        try {
+            val sampleBundle = SampleDocumentGenerator().generateSampleEnglishDocument()
+            val jpgPage = File(tempDir, "p1_color.jpg").apply {
+                writeBytes(sampleBundle.pages.first().jpegBytes)
+            }
+            val bwPage = File(tempDir, "p2_bw.png")
+            com.smartscan.reader.domain.scanner.ImageFilterProcessor.renderFilteredPage(
+                originalFile = jpgPage,
+                outputFile = bwPage,
+                filter = PageFilter.BW_DOCUMENT,
+                maxDimension = 1800
+            )
+            val outPdf = File(tempDir, "compact_mixed.pdf")
+            val built = com.smartscan.reader.domain.scanner.PdfBuilder().buildPdf(
+                imageFiles = listOf(jpgPage, bwPage),
+                outputFile = outPdf,
+                qualityPreset = PdfQualityPreset.STANDARD,
+                options = com.smartscan.reader.domain.scanner.PdfExportOptions(
+                    showPageNumbers = true,
+                    watermarkText = "CHỈ DÙNG ĐỂ ĐỐI CHIẾU"
+                )
+            ).getOrThrow()
+
+            assertTrue(built.exists() && built.length() > 0L)
+            ParcelFileDescriptor.open(built, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    assertEquals(2, renderer.pageCount)
+                    for (idx in 0 until renderer.pageCount) {
+                        renderer.openPage(idx).use { page ->
+                            val bmp = android.graphics.Bitmap.createBitmap(
+                                page.width.coerceAtLeast(10),
+                                page.height.coerceAtLeast(10),
+                                android.graphics.Bitmap.Config.ARGB_8888
+                            )
+                            try {
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                assertTrue(bmp.width > 0 && bmp.height > 0)
+                            } finally {
+                                if (!bmp.isRecycled) bmp.recycle()
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

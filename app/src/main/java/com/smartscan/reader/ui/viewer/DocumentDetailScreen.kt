@@ -134,7 +134,11 @@ import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.ImageQualityResult
+import com.smartscan.reader.domain.scanner.PageAnnotation
+import com.smartscan.reader.domain.scanner.PageAnnotationsCodec
 import com.smartscan.reader.domain.scanner.PageFilter
+import com.smartscan.reader.domain.scanner.PageRenderPipeline
+import com.smartscan.reader.domain.scanner.RedactStyle
 import com.smartscan.reader.domain.tts.OverlayInteractionMode
 import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
 import com.smartscan.reader.domain.viewer.ZoomTransform
@@ -167,7 +171,15 @@ private sealed interface PendingStampedOverwriteAction {
     data class BookSplit(val page: PageEntity) : PendingStampedOverwriteAction
 }
 
-private fun PageEntity.isStampedPage(): Boolean = imagePath.contains("_stamped_")
+/**
+ * Chỉ các trang bản cũ (trước v2.7.0) đã ghi cứng `_stamped_` vào ảnh mà không có `annotationsJson`
+ * mới bị mất dấu khi đổi bộ lọc / xoay. Trang v2.7.0+ dùng `annotationsJson` giữ nguyên 100%!
+ */
+private fun PageEntity.isLegacyBakedStampOnly(): Boolean =
+    imagePath.contains("_stamped_") && annotationsJson.isBlank()
+
+private fun PageEntity.hasAnyAnnotationsOrBakedStamp(): Boolean =
+    annotationsJson.isNotBlank() || imagePath.contains("_stamped_")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -194,9 +206,20 @@ fun DocumentDetailScreen(
     var showSplitDialog by remember { mutableStateOf(false) }
     var showInsertSheet by remember { mutableStateOf(false) }
     var showSignatureSheet by remember { mutableStateOf(false) }
+    var signatureSheetInitialTab by remember { mutableStateOf(StampSheetTab.SIGNATURE) }
     var savedSignatures by remember { mutableStateOf<List<File>>(emptyList()) }
-    var activeStampFile by remember { mutableStateOf<File?>(null) }
-    var activeStampIsTemp by remember { mutableStateOf(false) }
+    var extractedPaperSigPng by remember { mutableStateOf<ByteArray?>(null) }
+    var isExtractingPaperSig by remember { mutableStateOf(false) }
+    var paperSigError by remember { mutableStateOf<String?>(null) }
+
+    var showAnnotationStudio by remember { mutableStateOf(false) }
+    var studioPageId by remember { mutableStateOf<String?>(null) }
+    var studioAnnotations by remember { mutableStateOf<List<PageAnnotation>>(emptyList()) }
+    var studioSelectedId by remember { mutableStateOf<String?>(null) }
+    var studioUndoStack by remember { mutableStateOf<List<List<PageAnnotation>>>(emptyList()) }
+    var studioBaseBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var showTextBoxDialog by remember { mutableStateOf(false) }
+    var editingTextBoxTarget by remember { mutableStateOf<PageAnnotation.TextBox?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showFolderDialog by remember { mutableStateOf(false) }
     var showDeleteDocDialog by remember { mutableStateOf(false) }
@@ -385,6 +408,60 @@ fun DocumentDetailScreen(
         }
     }
 
+    val extractPaperSignatureUri: (android.net.Uri) -> Unit = { uri ->
+        isExtractingPaperSig = true
+        paperSigError = null
+        signatureSheetInitialTab = StampSheetTab.PAPER_SIGNATURE
+        showSignatureSheet = true
+        scope.launch {
+            viewModel.extractPaperSignatureFromUri(context.contentResolver, uri)
+                .onSuccess { pngBytes ->
+                    extractedPaperSigPng = pngBytes
+                    paperSigError = null
+                }
+                .onFailure { err ->
+                    extractedPaperSigPng = null
+                    paperSigError = err.message ?: "Không thể tách nền chữ ký từ ảnh này."
+                }
+            isExtractingPaperSig = false
+        }
+    }
+
+    val paperSignatureCameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val scanData = scannerHelper.parseScanResult(result.data)
+            val uri = scanData?.pageUris?.firstOrNull()
+            if (uri != null) {
+                extractPaperSignatureUri(uri)
+            }
+        }
+    }
+
+    val paperSignatureGalleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            extractPaperSignatureUri(uri)
+        }
+    }
+
+    val startCapturePaperSignatureCamera: () -> Unit = {
+        val activity = context.findActivity()
+        if (activity != null) {
+            scope.launch {
+                scannerHelper.getStartSinglePageScanIntentSender(activity)
+                    .onSuccess { sender ->
+                        paperSignatureCameraLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                    }
+                    .onFailure { err ->
+                        paperSigError = "Không mở được máy quét: ${err.message ?: "Hãy thử Chọn ảnh từ thư viện"}"
+                    }
+            }
+        }
+    }
+
     val pages = state.pages
     val flaggedQualityPages = remember(pages) {
         pages.filter { page ->
@@ -426,8 +503,78 @@ fun DocumentDetailScreen(
         }
     }
 
+    val openAnnotationStudioFor: (PageEntity) -> Unit = { page ->
+        viewerMode = ViewerMode.PDF
+        showAdjustmentsPanel = false
+        val decoded = PageAnnotationsCodec.decodeAnnotations(page.annotationsJson)
+        studioPageId = page.id
+        studioAnnotations = decoded
+        studioSelectedId = decoded.lastOrNull()?.id
+        studioUndoStack = emptyList()
+        showAnnotationStudio = true
+    }
+
+    val addAnnotationToStudio: (PageEntity, PageAnnotation) -> Unit = { page, newAnn ->
+        if (!showAnnotationStudio || studioPageId != page.id) {
+            val existing = PageAnnotationsCodec.decodeAnnotations(page.annotationsJson)
+            studioPageId = page.id
+            studioUndoStack = listOf(existing)
+            studioAnnotations = existing + newAnn
+            studioSelectedId = newAnn.id
+            showAdjustmentsPanel = false
+            viewerMode = ViewerMode.PDF
+            showAnnotationStudio = true
+        } else {
+            studioUndoStack = (studioUndoStack + listOf(studioAnnotations)).takeLast(30)
+            studioAnnotations = studioAnnotations + newAnn
+            studioSelectedId = newAnn.id
+        }
+    }
+
+    // Giải mã trang nền sạch (original -> filter -> adjustments, không nướng sẵn annotations cũ) cho Studio Chú thích
+    LaunchedEffect(
+        showAnnotationStudio,
+        currentPage?.id,
+        currentPage?.originalImagePath,
+        currentPage?.filterType,
+        currentPage?.adjustmentsJson
+    ) {
+        if (!showAnnotationStudio || currentPage == null) {
+            studioBaseBitmap?.takeIf { !it.isRecycled }?.recycle()
+            studioBaseBitmap = null
+            return@LaunchedEffect
+        }
+        if (studioPageId != currentPage.id) {
+            showAnnotationStudio = false
+            return@LaunchedEffect
+        }
+        val origPath = currentPage.originalImagePath.ifEmpty { currentPage.imagePath }
+        val filter = PageFilter.fromName(currentPage.filterType)
+        val adj = PageAnnotationsCodec.decodeAdjustments(currentPage.adjustmentsJson)
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val f = File(origPath)
+                if (f.exists() && f.length() > 0L) {
+                    PageRenderPipeline.decodeCleanFilteredAdjustedBitmap(
+                        originalFile = f,
+                        filter = filter,
+                        adjustments = adj,
+                        maxDimension = 1280
+                    )
+                } else {
+                    null
+                }
+            }.getOrNull()
+        }
+        val old = studioBaseBitmap
+        studioBaseBitmap = loaded
+        if (old != null && !old.isRecycled && old !== loaded) {
+            old.recycle()
+        }
+    }
+
     // Đóng panel chỉnh ảnh thủ công và giải phóng bitmap xem trước khi đổi trang hoặc thoát chế độ chỉnh.
-    LaunchedEffect(currentPage?.id, currentPage?.imagePath, showAdjustmentsPanel) {
+    LaunchedEffect(currentPage?.id, currentPage?.originalImagePath, currentPage?.filterType, currentPage?.adjustmentsJson, showAdjustmentsPanel) {
         if (!showAdjustmentsPanel || currentPage == null) {
             adjustmentPreviewBitmap?.takeIf { !it.isRecycled && it !== adjustmentBaseBitmap }?.recycle()
             adjustmentPreviewBitmap = null
@@ -436,13 +583,19 @@ fun DocumentDetailScreen(
             pendingAdjustments = ImageAdjustments()
             return@LaunchedEffect
         }
-        pendingAdjustments = ImageAdjustments()
-        val path = currentPage.imagePath
+        pendingAdjustments = PageAnnotationsCodec.decodeAdjustments(currentPage.adjustmentsJson)
+        val origPath = currentPage.originalImagePath.ifEmpty { currentPage.imagePath }
+        val filter = PageFilter.fromName(currentPage.filterType)
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
-                val f = File(path)
+                val f = File(origPath)
                 if (f.exists() && f.length() > 0L) {
-                    ImageFilterProcessor.decodeSampledBitmap(f, maxDimension = 720)
+                    PageRenderPipeline.decodeCleanFilteredAdjustedBitmap(
+                        originalFile = f,
+                        filter = filter,
+                        adjustments = ImageAdjustments(),
+                        maxDimension = 720
+                    )
                 } else {
                     null
                 }
@@ -460,22 +613,35 @@ fun DocumentDetailScreen(
         }
     }
 
-    LaunchedEffect(showAdjustmentsPanel, adjustmentBaseBitmap, pendingAdjustments, currentPage?.filterType) {
+    LaunchedEffect(
+        showAdjustmentsPanel,
+        adjustmentBaseBitmap,
+        pendingAdjustments,
+        currentPage?.filterType,
+        currentPage?.annotationsJson
+    ) {
         if (!showAdjustmentsPanel) return@LaunchedEffect
         val base = adjustmentBaseBitmap ?: return@LaunchedEffect
         if (base.isRecycled) return@LaunchedEffect
-        if (pendingAdjustments.isNeutral) {
-            val prev = adjustmentPreviewBitmap
-            adjustmentPreviewBitmap = null
-            if (prev != null && !prev.isRecycled && prev !== base) prev.recycle()
-            return@LaunchedEffect
-        }
         val isBw = PageFilter.fromName(currentPage?.filterType) == PageFilter.BW_DOCUMENT
         val adjSnapshot = pendingAdjustments
+        val anns = PageAnnotationsCodec.decodeAnnotations(currentPage?.annotationsJson)
         val rendered = withContext(Dispatchers.Default) {
             if (base.isRecycled) null
             else runCatching {
-                ImageFilterProcessor.applyAdjustments(base, adjSnapshot, isBlackAndWhiteMode = isBw)
+                val step = if (adjSnapshot.isNeutral) {
+                    base.copy(Bitmap.Config.ARGB_8888, true)
+                } else {
+                    ImageFilterProcessor.applyAdjustments(base, adjSnapshot, isBlackAndWhiteMode = isBw)
+                        .let { bmp ->
+                            if (bmp.isMutable || anns.isEmpty()) bmp
+                            else bmp.copy(Bitmap.Config.ARGB_8888, true).also { if (!bmp.isRecycled) bmp.recycle() }
+                        }
+                }
+                if (anns.isNotEmpty() && step.isMutable) {
+                    PageRenderPipeline.drawAnnotationsOnBitmap(step, anns)
+                }
+                step
             }.getOrNull()
         }
         val prev = adjustmentPreviewBitmap
@@ -489,10 +655,13 @@ fun DocumentDetailScreen(
         onDispose {
             val prev = adjustmentPreviewBitmap
             val base = adjustmentBaseBitmap
+            val sBase = studioBaseBitmap
             adjustmentPreviewBitmap = null
             adjustmentBaseBitmap = null
+            studioBaseBitmap = null
             if (prev != null && !prev.isRecycled && prev !== base) prev.recycle()
             if (base != null && !base.isRecycled) base.recycle()
+            if (sBase != null && !sBase.isRecycled) sBase.recycle()
         }
     }
 
@@ -677,7 +846,7 @@ fun DocumentDetailScreen(
                                     menuExpanded = false
                                     currentPage?.let { target ->
                                         viewerMode = ViewerMode.PDF
-                                        if (target.isStampedPage()) {
+                                        if (target.hasAnyAnnotationsOrBakedStamp()) {
                                             pendingStampedAction = PendingStampedOverwriteAction.Crop(target)
                                         } else {
                                             cropTargetPage = target
@@ -693,7 +862,7 @@ fun DocumentDetailScreen(
                                     menuExpanded = false
                                     currentPage?.let { target ->
                                         viewerMode = ViewerMode.PDF
-                                        if (target.isStampedPage()) {
+                                        if (target.hasAnyAnnotationsOrBakedStamp()) {
                                             pendingStampedAction = PendingStampedOverwriteAction.BookSplit(target)
                                         } else {
                                             bookSplitTargetPage = target
@@ -702,14 +871,14 @@ fun DocumentDetailScreen(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Chữ ký tay / Dấu ngày...") },
+                                text = { Text("Ký tên / Điền chữ / Che bảo mật...") },
                                 leadingIcon = { Icon(Icons.Rounded.Draw, contentDescription = null) },
                                 enabled = currentPage != null,
                                 onClick = {
                                     menuExpanded = false
-                                    viewerMode = ViewerMode.PDF
-                                    savedSignatures = viewModel.listSavedSignatures()
-                                    showSignatureSheet = true
+                                    currentPage?.let { target ->
+                                        openAnnotationStudioFor(target)
+                                    }
                                 }
                             )
                             DropdownMenuItem(
@@ -1196,101 +1365,150 @@ fun DocumentDetailScreen(
                                 .weight(1f)
                                 .fillMaxWidth()
                         ) {
-                            HorizontalPager(
-                                state = pagerState,
-                                key = { index -> pages.getOrNull(index)?.id ?: "empty_$index" },
-                                modifier = Modifier.fillMaxSize()
-                            ) { pageIndex ->
-                                val page = pages.getOrNull(pageIndex) ?: return@HorizontalPager
-                                val isActivePage = pageIndex == safeCurrentIndex
-                                val pageParagraphs = if (isActivePage) currentPageParagraphEntities else emptyList()
-                                val displayImagePath = if (isActivePage &&
-                                    holdingCompareOriginal &&
-                                    page.originalImagePath.isNotBlank() &&
-                                    File(page.originalImagePath).exists()
-                                ) {
-                                    page.originalImagePath
-                                } else {
-                                    page.imagePath
-                                }
-                                if (isActivePage && showAdjustmentsPanel &&
-                                    adjustmentPreviewBitmap != null &&
-                                    !adjustmentPreviewBitmap!!.isRecycled &&
-                                    !holdingCompareOriginal
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(8.dp),
-                                        contentAlignment = Alignment.Center
+                            if (showAnnotationStudio && currentPage != null && studioPageId == currentPage.id) {
+                                PageAnnotationStudioOverlay(
+                                    baseBitmap = studioBaseBitmap,
+                                    fallbackImagePath = currentPage.originalImagePath.ifEmpty { currentPage.imagePath },
+                                    pageWidth = currentPage.imageWidth.coerceAtLeast(100),
+                                    pageHeight = currentPage.imageHeight.coerceAtLeast(140),
+                                    annotations = studioAnnotations,
+                                    selectedAnnotationId = studioSelectedId,
+                                    canUndo = studioUndoStack.isNotEmpty(),
+                                    onSelectAnnotation = { studioSelectedId = it },
+                                    onUpdateAnnotations = { updatedList, pushUndo ->
+                                        if (pushUndo) {
+                                            studioUndoStack = (studioUndoStack + listOf(studioAnnotations)).takeLast(30)
+                                        }
+                                        studioAnnotations = updatedList
+                                    },
+                                    onDeleteSelected = {
+                                        val sel = studioSelectedId ?: return@PageAnnotationStudioOverlay
+                                        studioUndoStack = (studioUndoStack + listOf(studioAnnotations)).takeLast(30)
+                                        studioAnnotations = studioAnnotations.filterNot { it.id == sel }
+                                        studioSelectedId = studioAnnotations.lastOrNull()?.id
+                                    },
+                                    onUndo = {
+                                        if (studioUndoStack.isNotEmpty()) {
+                                            val prev = studioUndoStack.last()
+                                            studioUndoStack = studioUndoStack.dropLast(1)
+                                            studioAnnotations = prev
+                                            if (studioSelectedId != null && prev.none { it.id == studioSelectedId }) {
+                                                studioSelectedId = prev.lastOrNull()?.id
+                                            }
+                                        }
+                                    },
+                                    onRequestAddStamp = {
+                                        savedSignatures = viewModel.listSavedSignatures()
+                                        signatureSheetInitialTab = StampSheetTab.SIGNATURE
+                                        showSignatureSheet = true
+                                    },
+                                    onRequestAddTextBox = {
+                                        editingTextBoxTarget = null
+                                        showTextBoxDialog = true
+                                    },
+                                    onRequestEditTextBox = { targetTb ->
+                                        editingTextBoxTarget = targetTb
+                                        showTextBoxDialog = true
+                                    },
+                                    onAddRedactBox = {
+                                        val offsetStep = (studioAnnotations.size % 5) * 0.04f
+                                        addAnnotationToStudio(
+                                            currentPage,
+                                            PageAnnotation.RedactBox(
+                                                normCenterX = (0.48f + offsetStep).coerceIn(0.2f, 0.8f),
+                                                normCenterY = (0.46f + offsetStep).coerceIn(0.2f, 0.8f),
+                                                style = RedactStyle.MOSAIC_PIXELATE
+                                            )
+                                        )
+                                    },
+                                    onAddHighlightRect = {
+                                        val offsetStep = (studioAnnotations.size % 5) * 0.04f
+                                        addAnnotationToStudio(
+                                            currentPage,
+                                            PageAnnotation.HighlightRect(
+                                                normCenterX = (0.50f + offsetStep).coerceIn(0.2f, 0.8f),
+                                                normCenterY = (0.42f + offsetStep).coerceIn(0.2f, 0.8f)
+                                            )
+                                        )
+                                    },
+                                    onSave = {
+                                        val toSave = studioAnnotations
+                                        showAnnotationStudio = false
+                                        viewModel.savePageAnnotations(currentPage, toSave)
+                                    },
+                                    onCancel = {
+                                        showAnnotationStudio = false
+                                    }
+                                )
+                            } else {
+                                HorizontalPager(
+                                    state = pagerState,
+                                    key = { index -> pages.getOrNull(index)?.id ?: "empty_$index" },
+                                    modifier = Modifier.fillMaxSize()
+                                ) { pageIndex ->
+                                    val page = pages.getOrNull(pageIndex) ?: return@HorizontalPager
+                                    val isActivePage = pageIndex == safeCurrentIndex
+                                    val pageParagraphs = if (isActivePage) currentPageParagraphEntities else emptyList()
+                                    val displayImagePath = if (isActivePage &&
+                                        holdingCompareOriginal &&
+                                        page.originalImagePath.isNotBlank() &&
+                                        File(page.originalImagePath).exists()
                                     ) {
-                                        Image(
-                                            bitmap = adjustmentPreviewBitmap!!.asImageBitmap(),
-                                            contentDescription = "Xem trước chỉnh sáng/nét trang ${pageIndex + 1}",
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize()
+                                        page.originalImagePath
+                                    } else {
+                                        page.imagePath
+                                    }
+                                    if (isActivePage && showAdjustmentsPanel &&
+                                        adjustmentPreviewBitmap != null &&
+                                        !adjustmentPreviewBitmap!!.isRecycled &&
+                                        !holdingCompareOriginal
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(8.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Image(
+                                                bitmap = adjustmentPreviewBitmap!!.asImageBitmap(),
+                                                contentDescription = "Xem trước chỉnh sáng/nét trang ${pageIndex + 1}",
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
+                                    } else {
+                                        ZoomablePageImage(
+                                            imagePath = displayImagePath,
+                                            rotationDegrees = page.rotationDegrees,
+                                            contentDescription = "Trang ${pageIndex + 1}",
+                                            isCurrentPage = pageIndex == pagerState.currentPage,
+                                            knownImageWidth = page.imageWidth,
+                                            knownImageHeight = page.imageHeight,
+                                            overlayEnabled = isActivePage && state.overlayEnabled && currentHasValidBbox && !holdingCompareOriginal,
+                                            paragraphs = pageParagraphs,
+                                            selectedParagraphId = if (isActivePage) highlightedParagraphId else null,
+                                            highlightAsSpeaking = isReadAlongOverlay,
+                                            onParagraphTap = { paragraph ->
+                                                viewModel.handleOverlayParagraphTap(paragraph.id)
+                                            }
                                         )
                                     }
-                                } else {
-                                    ZoomablePageImage(
-                                        imagePath = displayImagePath,
-                                        rotationDegrees = page.rotationDegrees,
-                                        contentDescription = "Trang ${pageIndex + 1}",
-                                        isCurrentPage = pageIndex == pagerState.currentPage,
-                                        knownImageWidth = page.imageWidth,
-                                        knownImageHeight = page.imageHeight,
-                                        overlayEnabled = isActivePage && state.overlayEnabled && currentHasValidBbox && !holdingCompareOriginal,
-                                        paragraphs = pageParagraphs,
-                                        selectedParagraphId = if (isActivePage) highlightedParagraphId else null,
-                                        highlightAsSpeaking = isReadAlongOverlay,
-                                        onParagraphTap = { paragraph ->
-                                            viewModel.handleOverlayParagraphTap(paragraph.id)
-                                        }
-                                    )
                                 }
-                            }
-                            if (holdingCompareOriginal) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.tertiary,
-                                    shape = RoundedCornerShape(16.dp),
-                                    modifier = Modifier
-                                        .align(Alignment.TopCenter)
-                                        .padding(top = 12.dp)
-                                ) {
-                                    Text(
-                                        text = "Đang xem ảnh gốc (Trước khi làm nét)",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onTertiary,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                                    )
-                                }
-                            }
-                            activeStampFile?.let { stamp ->
-                                currentPage?.let { targetPage ->
-                                    SignatureStampOverlay(
-                                        stampFile = stamp,
-                                        pageWidth = targetPage.imageWidth.coerceAtLeast(100),
-                                        pageHeight = targetPage.imageHeight.coerceAtLeast(140),
-                                        onApply = { placement ->
-                                            val isTemp = activeStampIsTemp
-                                            activeStampFile = null
-                                            activeStampIsTemp = false
-                                            viewModel.applyStampToPage(
-                                                page = targetPage,
-                                                stampFile = stamp,
-                                                placement = placement,
-                                                deleteStampAfter = isTemp
-                                            )
-                                        },
-                                        onCancel = {
-                                            if (activeStampIsTemp) {
-                                                runCatching { stamp.delete() }
-                                            }
-                                            activeStampFile = null
-                                            activeStampIsTemp = false
-                                        },
-                                        modifier = Modifier.padding(8.dp)
-                                    )
+                                if (holdingCompareOriginal) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        shape = RoundedCornerShape(16.dp),
+                                        modifier = Modifier
+                                            .align(Alignment.TopCenter)
+                                            .padding(top = 12.dp)
+                                    ) {
+                                        Text(
+                                            text = "Đang xem ảnh gốc (Trước khi làm nét)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onTertiary,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1354,7 +1572,7 @@ fun DocumentDetailScreen(
                         }
 
                         // Dải ảnh thu nhỏ để nhảy nhanh tới bất kỳ trang nào
-                        if (pages.size > 1) {
+                        if (pages.size > 1 && !showAnnotationStudio) {
                             LazyRow(
                                 state = thumbListState,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -1437,13 +1655,14 @@ fun DocumentDetailScreen(
                         }
 
                         // Thanh công cụ bộ lọc & thao tác trang (hoặc panel Chỉnh sáng/nét thủ công)
-                        if (!isReadAlongOverlay) currentPage?.let { page ->
+                        if (!isReadAlongOverlay && !showAnnotationStudio) currentPage?.let { page ->
                             val activeFilter = PageFilter.fromName(page.filterType)
                             if (showAdjustmentsPanel) {
                                 PageImageAdjustmentsPanel(
                                     adjustments = pendingAdjustments,
                                     isBlackAndWhiteMode = activeFilter == PageFilter.BW_DOCUMENT,
                                     isBusy = state.busyMessage != null || state.ocrProgress != null,
+                                    canApplyNeutralReset = page.adjustmentsJson.isNotBlank(),
                                     onAdjustmentsChange = { pendingAdjustments = it },
                                     onReset = { pendingAdjustments = ImageAdjustments() },
                                     onApply = {
@@ -1475,7 +1694,7 @@ fun DocumentDetailScreen(
                                                     selected = activeFilter == filter,
                                                     onClick = {
                                                         if (page.filterType != filter.name) {
-                                                            if (page.isStampedPage()) {
+                                                            if (page.isLegacyBakedStampOnly()) {
                                                                 pendingStampedAction =
                                                                     PendingStampedOverwriteAction.ApplyFilter(page, filter)
                                                             } else {
@@ -1491,6 +1710,9 @@ fun DocumentDetailScreen(
                                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                                         )
+                                        val pageAnnotationCount = remember(page.annotationsJson) {
+                                            PageAnnotationsCodec.decodeAnnotations(page.annotationsJson).size
+                                        }
                                         LazyRow(
                                             contentPadding = PaddingValues(horizontal = 4.dp),
                                             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -1500,7 +1722,7 @@ fun DocumentDetailScreen(
                                             item {
                                                 TextButton(
                                                     onClick = {
-                                                        if (page.isStampedPage()) {
+                                                        if (page.hasAnyAnnotationsOrBakedStamp()) {
                                                             pendingStampedAction =
                                                                 PendingStampedOverwriteAction.Crop(page)
                                                         } else {
@@ -1535,7 +1757,7 @@ fun DocumentDetailScreen(
                                             item {
                                                 TextButton(
                                                     onClick = {
-                                                        if (page.isStampedPage()) {
+                                                        if (page.isLegacyBakedStampOnly()) {
                                                             pendingStampedAction =
                                                                 PendingStampedOverwriteAction.Rotate(page, clockwise = true)
                                                         } else {
@@ -1556,12 +1778,12 @@ fun DocumentDetailScreen(
                                             item {
                                                 TextButton(
                                                     onClick = {
-                                                        val stampedCount = pages.count { it.isStampedPage() }
-                                                        if (stampedCount > 0) {
+                                                        val legacyCount = pages.count { it.isLegacyBakedStampOnly() }
+                                                        if (legacyCount > 0) {
                                                             pendingStampedAction =
                                                                 PendingStampedOverwriteAction.ApplyFilterAll(
                                                                     filter = activeFilter,
-                                                                    stampedCount = stampedCount
+                                                                    stampedCount = legacyCount
                                                                 )
                                                         } else {
                                                             viewModel.applyFilterToAll(activeFilter)
@@ -1581,10 +1803,7 @@ fun DocumentDetailScreen(
                                             }
                                             item {
                                                 TextButton(
-                                                    onClick = {
-                                                        savedSignatures = viewModel.listSavedSignatures()
-                                                        showSignatureSheet = true
-                                                    },
+                                                    onClick = { openAnnotationStudioFor(page) },
                                                     contentPadding = PaddingValues(horizontal = 6.dp)
                                                 ) {
                                                     Icon(
@@ -1593,10 +1812,15 @@ fun DocumentDetailScreen(
                                                         modifier = Modifier.size(18.dp)
                                                     )
                                                     Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("Ký/Dấu", maxLines = 1)
+                                                    val label = if (pageAnnotationCount > 0) {
+                                                        "Chú thích ($pageAnnotationCount)"
+                                                    } else {
+                                                        "Ký/Chú thích"
+                                                    }
+                                                    Text(label, maxLines = 1)
                                                 }
                                             }
-                                            if (page.isStampedPage() &&
+                                            if ((page.hasAnyAnnotationsOrBakedStamp() || page.adjustmentsJson.isNotBlank()) &&
                                                 page.originalImagePath.isNotBlank() &&
                                                 page.originalImagePath != page.imagePath
                                             ) {
@@ -1669,7 +1893,7 @@ fun DocumentDetailScreen(
                                             item {
                                                 TextButton(
                                                     onClick = {
-                                                        if (page.isStampedPage()) {
+                                                        if (page.hasAnyAnnotationsOrBakedStamp()) {
                                                             pendingStampedAction =
                                                                 PendingStampedOverwriteAction.BookSplit(page)
                                                         } else {
@@ -1933,17 +2157,89 @@ fun DocumentDetailScreen(
         }
     }
 
+    if (showTextBoxDialog && currentPage != null) {
+        TextBoxAnnotationDialog(
+            initial = editingTextBoxTarget,
+            onConfirm = { text, colorArgb, align, bold ->
+                val targetEdit = editingTextBoxTarget
+                showTextBoxDialog = false
+                editingTextBoxTarget = null
+                if (targetEdit != null) {
+                    studioUndoStack = (studioUndoStack + listOf(studioAnnotations)).takeLast(30)
+                    studioAnnotations = studioAnnotations.map {
+                        if (it.id == targetEdit.id && it is PageAnnotation.TextBox) {
+                            it.copy(text = text, colorArgb = colorArgb, alignment = align, bold = bold)
+                        } else {
+                            it
+                        }
+                    }
+                    studioSelectedId = targetEdit.id
+                } else {
+                    val step = (studioAnnotations.size % 5) * 0.04f
+                    addAnnotationToStudio(
+                        currentPage,
+                        PageAnnotation.TextBox(
+                            text = text,
+                            normCenterX = (0.48f + step).coerceIn(0.2f, 0.8f),
+                            normCenterY = (0.48f + step).coerceIn(0.2f, 0.8f),
+                            colorArgb = colorArgb,
+                            alignment = align,
+                            bold = bold
+                        )
+                    )
+                }
+            },
+            onDismiss = {
+                showTextBoxDialog = false
+                editingTextBoxTarget = null
+            }
+        )
+    }
+
     if (showSignatureSheet && currentPage != null) {
         SignatureStampSheet(
             savedSignatures = savedSignatures,
+            initialTab = signatureSheetInitialTab,
+            onCapturePaperSignatureCamera = {
+                startCapturePaperSignatureCamera()
+            },
+            onPickPaperSignatureGallery = {
+                paperSignatureGalleryLauncher.launch(arrayOf("image/*"))
+            },
+            extractedPaperSignaturePng = extractedPaperSigPng,
+            isExtractingPaperSignature = isExtractingPaperSig,
+            paperSignatureError = paperSigError,
+            onClearExtractedPaperSignature = {
+                extractedPaperSigPng = null
+                paperSigError = null
+            },
             onSaveNewSignature = { pngBytes ->
                 showSignatureSheet = false
+                extractedPaperSigPng = null
+                paperSigError = null
                 scope.launch {
                     viewModel.saveSignaturePng(pngBytes)
                         .onSuccess { savedFile ->
                             savedSignatures = viewModel.listSavedSignatures()
-                            activeStampFile = savedFile
-                            activeStampIsTemp = false
+                            val size = withContext(Dispatchers.IO) {
+                                runCatching { ImageFilterProcessor.readImageSize(savedFile) }.getOrNull()
+                            }
+                            val aspect = if (size != null && size.width > 0 && size.height > 0) {
+                                size.width.toFloat() / size.height.toFloat()
+                            } else {
+                                2.4f
+                            }
+                            val step = (studioAnnotations.size % 4) * 0.04f
+                            addAnnotationToStudio(
+                                currentPage,
+                                PageAnnotation.ImageStamp(
+                                    imagePath = savedFile.absolutePath,
+                                    normCenterX = (0.70f - step).coerceIn(0.2f, 0.85f),
+                                    normCenterY = (0.78f - step).coerceIn(0.2f, 0.88f),
+                                    normWidth = 0.30f,
+                                    aspectRatio = aspect
+                                )
+                            )
                         }
                         .onFailure { err ->
                             viewModel.notifyMessage(err.message ?: "Không thể lưu chữ ký.")
@@ -1952,8 +2248,27 @@ fun DocumentDetailScreen(
             },
             onSelectSignatureFile = { file ->
                 showSignatureSheet = false
-                activeStampFile = file
-                activeStampIsTemp = false
+                scope.launch {
+                    val size = withContext(Dispatchers.IO) {
+                        runCatching { ImageFilterProcessor.readImageSize(file) }.getOrNull()
+                    }
+                    val aspect = if (size != null && size.width > 0 && size.height > 0) {
+                        size.width.toFloat() / size.height.toFloat()
+                    } else {
+                        2.4f
+                    }
+                    val step = (studioAnnotations.size % 4) * 0.04f
+                    addAnnotationToStudio(
+                        currentPage,
+                        PageAnnotation.ImageStamp(
+                            imagePath = file.absolutePath,
+                            normCenterX = (0.70f - step).coerceIn(0.2f, 0.85f),
+                            normCenterY = (0.78f - step).coerceIn(0.2f, 0.88f),
+                            normWidth = 0.30f,
+                            aspectRatio = aspect
+                        )
+                    )
+                }
             },
             onDeleteSignatureFile = { file ->
                 if (viewModel.deleteSignatureFile(file)) {
@@ -1965,15 +2280,36 @@ fun DocumentDetailScreen(
                 scope.launch {
                     viewModel.writeTempDateStampPng(pngBytes)
                         .onSuccess { tempFile ->
-                            activeStampFile = tempFile
-                            activeStampIsTemp = true
+                            val size = withContext(Dispatchers.IO) {
+                                runCatching { ImageFilterProcessor.readImageSize(tempFile) }.getOrNull()
+                            }
+                            val aspect = if (size != null && size.width > 0 && size.height > 0) {
+                                size.width.toFloat() / size.height.toFloat()
+                            } else {
+                                2.4f
+                            }
+                            val step = (studioAnnotations.size % 4) * 0.04f
+                            addAnnotationToStudio(
+                                currentPage,
+                                PageAnnotation.ImageStamp(
+                                    imagePath = tempFile.absolutePath,
+                                    normCenterX = (0.68f - step).coerceIn(0.2f, 0.85f),
+                                    normCenterY = (0.76f - step).coerceIn(0.2f, 0.88f),
+                                    normWidth = 0.28f,
+                                    aspectRatio = aspect
+                                )
+                            )
                         }
                         .onFailure { err ->
                             viewModel.notifyMessage(err.message ?: "Không thể tạo con dấu ngày.")
                         }
                 }
             },
-            onDismiss = { showSignatureSheet = false }
+            onDismiss = {
+                showSignatureSheet = false
+                extractedPaperSigPng = null
+                paperSigError = null
+            }
         )
     }
 

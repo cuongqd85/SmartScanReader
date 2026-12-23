@@ -56,7 +56,29 @@ class MlKitOcrEngine(
                     } else {
                         NormalizedRect.EMPTY
                     }
-                    OcrBlock(text = text, bbox = normalized)
+                    val rawLines = block.lines.mapNotNull { line ->
+                        val lineText = line.text.replace(Regex("""\s+"""), " ").trim()
+                        if (lineText.isEmpty()) return@mapNotNull null
+                        val lBox = line.boundingBox
+                        val lNorm = if (lBox != null) {
+                            NormalizedRect.fromPixels(
+                                left = lBox.left,
+                                top = lBox.top,
+                                right = lBox.right,
+                                bottom = lBox.bottom,
+                                imageWidth = width,
+                                imageHeight = height
+                            )
+                        } else {
+                            NormalizedRect.EMPTY
+                        }
+                        OcrLine(text = lineText, bbox = lNorm)
+                    }
+                    OcrBlock(
+                        text = text,
+                        bbox = normalized,
+                        lines = sortLinesInBlock(rawLines)
+                    )
                 }
 
                 OcrPageResult(
@@ -92,6 +114,23 @@ class MlKitOcrEngine(
                 msg.contains("not yet available") ||
                 msg.contains("not installed") ||
                 msg.contains("play services")
+        }
+
+        internal fun sortLinesInBlock(lines: List<OcrLine>): List<OcrLine> {
+            if (lines.size <= 1) return lines
+            return lines.sortedWith { a, b ->
+                if (!a.bbox.isValid || !b.bbox.isValid) {
+                    0
+                } else {
+                    val avgH = ((a.bbox.height + b.bbox.height) * 0.5f).coerceAtLeast(0.004f)
+                    val dy = a.bbox.centerY - b.bbox.centerY
+                    if (kotlin.math.abs(dy) <= avgH * 0.45f) {
+                        a.bbox.left.compareTo(b.bbox.left)
+                    } else {
+                        a.bbox.top.compareTo(b.bbox.top)
+                    }
+                }
+            }
         }
 
         internal fun mapOcrError(error: Throwable): Throwable {

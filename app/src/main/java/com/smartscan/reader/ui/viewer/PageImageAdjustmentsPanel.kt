@@ -38,6 +38,7 @@ fun PageImageAdjustmentsPanel(
     adjustments: ImageAdjustments,
     isBlackAndWhiteMode: Boolean,
     isBusy: Boolean,
+    canApplyNeutralReset: Boolean = false,
     onAdjustmentsChange: (ImageAdjustments) -> Unit,
     onReset: () -> Unit,
     onApply: () -> Unit,
@@ -148,7 +149,7 @@ fun PageImageAdjustmentsPanel(
                     }
                     Button(
                         onClick = onApply,
-                        enabled = !adjustments.isNeutral && !isBusy,
+                        enabled = (!adjustments.isNeutral || canApplyNeutralReset) && !isBusy,
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                     ) {
                         Icon(

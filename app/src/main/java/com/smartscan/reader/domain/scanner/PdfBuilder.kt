@@ -15,24 +15,28 @@ import kotlin.math.min
  */
 enum class PdfQualityPreset(
     val maxBitmapDimension: Int,
+    val jpegQuality: Int,
     val displayName: String,
     val shortLabel: String,
     val description: String
 ) {
     COMPACT(
         maxBitmapDimension = 1400,
+        jpegQuality = 72,
         displayName = "Nhẹ (Cloud/Zalo)",
         shortLabel = "Nhẹ",
         description = "Tối đa 1400 px — dung lượng gọn nhẹ, tối ưu tải lên Cloud và gửi Zalo."
     ),
     STANDARD(
         maxBitmapDimension = 1800,
+        jpegQuality = 82,
         displayName = "Cân bằng",
         shortLabel = "Cân bằng",
         description = "Tối đa 1800 px — cân bằng giữa độ rõ chữ và dung lượng tệp."
     ),
     HIGH(
         maxBitmapDimension = 2480,
+        jpegQuality = 90,
         displayName = "Sắc nét in ấn",
         shortLabel = "Sắc nét",
         description = "Tối đa 2480 px — chất lượng cao nhất cho in ấn và lưu trữ lâu dài."
@@ -255,6 +259,9 @@ class AndroidPdfWriterBackend(
         maxBitmapDimension: Int,
         options: PdfExportOptions
     ): Int {
+        require(!options.hasPassword) {
+            "AndroidPdfWriterBackend không hỗ trợ mã hóa mật khẩu PDF trực tiếp. Hãy sử dụng CompactPdfWriter."
+        }
         val safeMaxDim = maxBitmapDimension.coerceIn(600, 4096)
         val effectiveMargin = if (options.marginPreset != PdfMarginPreset.NONE) {
             options.marginPreset.marginPt
@@ -330,7 +337,7 @@ class AndroidPdfWriterBackend(
 }
 
 class PdfBuilder(
-    private val backend: PdfWriterBackend = AndroidPdfWriterBackend()
+    private val backend: PdfWriterBackend = CompactPdfWriter()
 ) {
     /**
      * Tái tạo file PDF nhiều trang từ danh sách file ảnh theo đúng thứ tự.

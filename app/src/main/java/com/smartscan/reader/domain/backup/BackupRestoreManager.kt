@@ -24,6 +24,8 @@ import com.smartscan.reader.domain.ai.PasswordRequiredException
 import com.smartscan.reader.domain.branding.AppIconOption
 import com.smartscan.reader.domain.cloud.CloudAccountConfig
 import com.smartscan.reader.domain.cloud.CloudProviderType
+import com.smartscan.reader.domain.scanner.PageAnnotation
+import com.smartscan.reader.domain.scanner.PageAnnotationsCodec
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.tts.TtsAccent
@@ -231,7 +233,10 @@ data class PageBackupItem(
     val filterType: String = "ORIGINAL",
     val rotationDegrees: Int = 0,
     val qualityScore: Int = -1,
-    val qualityIssues: String = ""
+    val qualityIssues: String = "",
+    val annotationsJson: String = "",
+    val adjustmentsJson: String = "",
+    val annotationAssetEntries: Map<String, String> = emptyMap()
 )
 
 @Serializable
@@ -244,7 +249,8 @@ data class ParagraphBackupItem(
     val bboxLeft: Float = 0f,
     val bboxTop: Float = 0f,
     val bboxRight: Float = 0f,
-    val bboxBottom: Float = 0f
+    val bboxBottom: Float = 0f,
+    val linesJson: String = ""
 )
 
 @Serializable
@@ -539,6 +545,26 @@ class BackupRestoreManager(
                         if (doc.coverImagePath.isNotBlank() && page.imagePath == doc.coverImagePath) {
                             coverEntry = dispEntry
                         }
+                        val annAssets = linkedMapOf<String, String>()
+                        if (page.annotationsJson.isNotBlank()) {
+                            PageAnnotationsCodec.decodeAnnotations(page.annotationsJson)
+                                .filterIsInstance<PageAnnotation.ImageStamp>()
+                                .forEach { stamp ->
+                                    val stampFile = File(stamp.imagePath)
+                                    if (stampFile.exists() && stampFile.isFile) {
+                                        val safeStampName = sanitizeEntrySegment(
+                                            "${stamp.id}_${stampFile.name}"
+                                        )
+                                        val entry = registerFile(
+                                            stampFile,
+                                            "library/$safeDocId/pages/annotations/$safeStampName"
+                                        )
+                                        if (entry.isNotBlank()) {
+                                            annAssets[stamp.id] = entry
+                                        }
+                                    }
+                                }
+                        }
                         pagesOut += PageBackupItem(
                             id = page.id,
                             documentId = page.documentId,
@@ -552,7 +578,10 @@ class BackupRestoreManager(
                             filterType = page.filterType,
                             rotationDegrees = page.rotationDegrees,
                             qualityScore = page.qualityScore,
-                            qualityIssues = page.qualityIssues
+                            qualityIssues = page.qualityIssues,
+                            annotationsJson = page.annotationsJson,
+                            adjustmentsJson = page.adjustmentsJson,
+                            annotationAssetEntries = annAssets
                         )
                         port.getParagraphsForPage(page.id).forEach { para ->
                             paragraphsOut += ParagraphBackupItem(
@@ -564,7 +593,8 @@ class BackupRestoreManager(
                                 bboxLeft = para.bboxLeft,
                                 bboxTop = para.bboxTop,
                                 bboxRight = para.bboxRight,
-                                bboxBottom = para.bboxBottom
+                                bboxBottom = para.bboxBottom,
+                                linesJson = para.linesJson
                             )
                         }
                         port.getSentencesForPage(page.id).forEach { sent ->
@@ -799,6 +829,31 @@ class BackupRestoreManager(
                             val dispPath = materializeEntry(pageItem.imageEntryName).ifBlank { origPath }
                             if (coverPath.isBlank()) coverPath = dispPath
 
+                            val restoredAnnotationsJson = if (
+                                pageItem.annotationsJson.isNotBlank() &&
+                                pageItem.annotationAssetEntries.isNotEmpty()
+                            ) {
+                                val materializedAssets = pageItem.annotationAssetEntries.mapNotNull { (annId, entryName) ->
+                                    val path = materializeEntry(entryName)
+                                    if (path.isNotBlank()) annId to path else null
+                                }.toMap()
+                                if (materializedAssets.isNotEmpty()) {
+                                    val remapped = PageAnnotationsCodec.decodeAnnotations(pageItem.annotationsJson).map { ann ->
+                                        if (ann is PageAnnotation.ImageStamp) {
+                                            val newPath = materializedAssets[ann.id]
+                                            if (!newPath.isNullOrBlank()) ann.copy(imagePath = newPath) else ann
+                                        } else {
+                                            ann
+                                        }
+                                    }
+                                    PageAnnotationsCodec.encodeAnnotations(remapped)
+                                } else {
+                                    pageItem.annotationsJson
+                                }
+                            } else {
+                                pageItem.annotationsJson
+                            }
+
                             pageEntities += PageEntity(
                                 id = pageItem.id,
                                 documentId = docItem.id,
@@ -812,7 +867,9 @@ class BackupRestoreManager(
                                 filterType = pageItem.filterType,
                                 rotationDegrees = pageItem.rotationDegrees,
                                 qualityScore = pageItem.qualityScore,
-                                qualityIssues = pageItem.qualityIssues
+                                qualityIssues = pageItem.qualityIssues,
+                                annotationsJson = restoredAnnotationsJson,
+                                adjustmentsJson = pageItem.adjustmentsJson
                             )
                             paragraphsByPage[pageItem.id].orEmpty().sortedBy { it.orderIndex }.forEach { paraItem ->
                                 paragraphEntities += ParagraphEntity(
@@ -824,7 +881,8 @@ class BackupRestoreManager(
                                     bboxLeft = paraItem.bboxLeft,
                                     bboxTop = paraItem.bboxTop,
                                     bboxRight = paraItem.bboxRight,
-                                    bboxBottom = paraItem.bboxBottom
+                                    bboxBottom = paraItem.bboxBottom,
+                                    linesJson = paraItem.linesJson
                                 )
                                 sentencesByParagraph[paraItem.id].orEmpty().sortedBy { it.orderIndex }.forEach { sentItem ->
                                     sentenceEntities += SentenceEntity(

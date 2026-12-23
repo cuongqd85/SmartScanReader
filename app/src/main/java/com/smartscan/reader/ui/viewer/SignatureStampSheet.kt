@@ -1,8 +1,10 @@
 package com.smartscan.reader.ui.viewer
 
+import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -33,12 +35,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.EventAvailable
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -68,6 +73,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -85,9 +91,10 @@ import com.smartscan.reader.domain.scanner.StampStroke
 import java.io.File
 import kotlin.math.roundToInt
 
-private enum class StampSheetTab(val label: String) {
-    SIGNATURE("Chữ ký tay"),
-    DATE_STAMP("Con dấu ngày")
+enum class StampSheetTab(val label: String) {
+    SIGNATURE("Ký tay"),
+    PAPER_SIGNATURE("Chụp từ giấy"),
+    DATE_STAMP("Dấu ngày")
 }
 
 private val INK_OPTIONS = listOf(
@@ -104,10 +111,17 @@ fun SignatureStampSheet(
     onSelectSignatureFile: (File) -> Unit,
     onDeleteSignatureFile: (File) -> Unit,
     onCreateDateStamp: (pngBytes: ByteArray) -> Unit,
+    onCapturePaperSignatureCamera: (() -> Unit)? = null,
+    onPickPaperSignatureGallery: (() -> Unit)? = null,
+    extractedPaperSignaturePng: ByteArray? = null,
+    isExtractingPaperSignature: Boolean = false,
+    paperSignatureError: String? = null,
+    onClearExtractedPaperSignature: () -> Unit = {},
+    initialTab: StampSheetTab = StampSheetTab.SIGNATURE,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var activeTab by remember { mutableStateOf(StampSheetTab.SIGNATURE) }
+    var activeTab by remember(initialTab) { mutableStateOf(initialTab) }
     var selectedInkColor by remember { mutableIntStateOf(INK_OPTIONS.first().second) }
     val strokes = remember { mutableStateListOf<StampStroke>() }
     var activeStrokePoints by remember { mutableStateOf<List<StampPoint>>(emptyList()) }
@@ -136,7 +150,7 @@ fun SignatureStampSheet(
             )
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 StampSheetTab.entries.forEach { tab ->
@@ -145,16 +159,16 @@ fun SignatureStampSheet(
                         onClick = { activeTab = tab },
                         leadingIcon = {
                             Icon(
-                                imageVector = if (tab == StampSheetTab.SIGNATURE) {
-                                    Icons.Rounded.Draw
-                                } else {
-                                    Icons.Rounded.EventAvailable
+                                imageVector = when (tab) {
+                                    StampSheetTab.SIGNATURE -> Icons.Rounded.Draw
+                                    StampSheetTab.PAPER_SIGNATURE -> Icons.Rounded.CameraAlt
+                                    StampSheetTab.DATE_STAMP -> Icons.Rounded.EventAvailable
                                 },
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp)
                             )
                         },
-                        label = { Text(tab.label) },
+                        label = { Text(tab.label, maxLines = 1) },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -367,6 +381,145 @@ fun SignatureStampSheet(
                         }
                     ) {
                         Text("Lưu & Đặt lên trang")
+                    }
+                }
+
+                if (onCapturePaperSignatureCamera != null || onPickPaperSignatureGallery != null) {
+                    OutlinedButton(
+                        onClick = { activeTab = StampSheetTab.PAPER_SIGNATURE },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Chụp chữ ký từ giấy (Tự tách nền trong suốt)")
+                    }
+                }
+            } else if (activeTab == StampSheetTab.PAPER_SIGNATURE) {
+                val previewBitmap = remember(extractedPaperSignaturePng) {
+                    extractedPaperSignaturePng?.let { bytes ->
+                        runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+                    }
+                }
+
+                Text(
+                    text = "Ký bằng bút xanh hoặc bút đen trên giấy trắng, sau đó chụp hoặc chọn ảnh — ứng dụng sẽ tự động khử bóng nền và tách thành chữ ký PNG trong suốt sắc nét!",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    onCapturePaperSignatureCamera?.let { capture ->
+                        Button(
+                            enabled = !isExtractingPaperSignature,
+                            onClick = capture,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Quét / Chụp")
+                        }
+                    }
+                    onPickPaperSignatureGallery?.let { pick ->
+                        OutlinedButton(
+                            enabled = !isExtractingPaperSignature,
+                            onClick = pick,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Chọn ảnh")
+                        }
+                    }
+                }
+
+                if (isExtractingPaperSignature) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                        Text(
+                            text = "Đang ước lượng nền giấy và tách nét mực trong suốt...",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
+                paperSignatureError?.let { errMsg ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = errMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+
+                if (previewBitmap != null && extractedPaperSignaturePng != null) {
+                    Text(
+                        text = "Xem trước chữ ký đã tách nền trong suốt:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        // Lưới caro nhạt chứng minh nền đã trong suốt 100%
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val cell = 12.dp.toPx()
+                            val cols = (size.width / cell).toInt() + 1
+                            val rows = (size.height / cell).toInt() + 1
+                            for (r in 0 until rows) {
+                                for (c in 0 until cols) {
+                                    val bg = if ((r + c) % 2 == 0) Color(0xFFFFFFFF) else Color(0xFFEAEFF4)
+                                    drawRect(
+                                        color = bg,
+                                        topLeft = Offset(c * cell, r * cell),
+                                        size = androidx.compose.ui.geometry.Size(cell, cell)
+                                    )
+                                }
+                            }
+                        }
+                        Image(
+                            bitmap = previewBitmap.asImageBitmap(),
+                            contentDescription = "Chữ ký đã tách nền",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(12.dp)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = onClearExtractedPaperSignature) {
+                            Text("Chọn lại")
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = { onSaveNewSignature(extractedPaperSignaturePng) }
+                        ) {
+                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Lưu & Đặt lên trang")
+                        }
                     }
                 }
             } else {

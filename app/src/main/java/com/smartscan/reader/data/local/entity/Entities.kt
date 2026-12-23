@@ -96,7 +96,9 @@ data class PageEntity(
     val filterType: String = "ORIGINAL",
     val rotationDegrees: Int = 0,
     val qualityScore: Int = -1,
-    val qualityIssues: String = ""
+    val qualityIssues: String = "",
+    val annotationsJson: String = "",
+    val adjustmentsJson: String = ""
 )
 
 @Entity(
@@ -122,7 +124,8 @@ data class ParagraphEntity(
     val bboxLeft: Float = 0f,
     val bboxTop: Float = 0f,
     val bboxRight: Float = 0f,
-    val bboxBottom: Float = 0f
+    val bboxBottom: Float = 0f,
+    val linesJson: String = ""
 )
 
 @Fts4(

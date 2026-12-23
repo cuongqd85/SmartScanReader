@@ -107,6 +107,18 @@ class OcrRepositoryTest {
             height: Int
         ) {}
 
+        override suspend fun updatePageRenderState(
+            pageId: String,
+            imagePath: String,
+            originalImagePath: String,
+            filterType: String,
+            rotationDegrees: Int,
+            width: Int,
+            height: Int,
+            annotationsJson: String,
+            adjustmentsJson: String
+        ) {}
+
         override suspend fun updatePageQuality(
             pageId: String,
             qualityScore: Int,
@@ -124,7 +136,9 @@ class OcrRepositoryTest {
             qualityScore: Int,
             qualityIssues: String,
             ocrStatus: String,
-            ocrSource: String
+            ocrSource: String,
+            annotationsJson: String,
+            adjustmentsJson: String
         ) {}
 
         fun setPageOcrState(pageId: String, status: String, source: String) {
@@ -190,7 +204,7 @@ class OcrRepositoryTest {
 
         override suspend fun updateParagraphTextAndClearTranslation(paragraphId: String, text: String) {
             paragraphs.value = paragraphs.value.map {
-                if (it.id == paragraphId) it.copy(text = text, translatedText = null) else it
+                if (it.id == paragraphId) it.copy(text = text, translatedText = null, linesJson = "") else it
             }
         }
 
@@ -714,5 +728,53 @@ class OcrRepositoryTest {
             selectedFolder = com.smartscan.reader.ui.library.FOLDER_FILTER_UNCATEGORIZED
         )
         assertEquals(listOf("d-none"), uncategorizedOnly.map { it.documentId })
+    }
+
+    @Test
+    fun runOcrPersistsLineLevelBboxesInLinesJsonAndManualEditClearsStaleLineBoxes() = runTest {
+        val docDao = InMemoryDocumentDao()
+        val ocrDao = InMemoryOcrDao(docDao)
+        val page = createTempPage("doc-lines", "pg-lines", 0)
+        docDao.upsertPage(page)
+
+        val line1 = com.smartscan.reader.domain.ocr.OcrLine(
+            text = "First exact line.",
+            bbox = NormalizedRect(0.10f, 0.15f, 0.85f, 0.18f)
+        )
+        val line2 = com.smartscan.reader.domain.ocr.OcrLine(
+            text = "Second exact line.",
+            bbox = NormalizedRect(0.10f, 0.19f, 0.72f, 0.22f)
+        )
+        val runner = object : OcrRunner {
+            override suspend fun recognize(imageFile: File, mode: OcrMode): Result<OcrPageResult> {
+                return Result.success(
+                    OcrPageResult(
+                        source = "MLKIT",
+                        blocks = listOf(
+                            OcrBlock(
+                                text = "First exact line.\nSecond exact line.",
+                                bbox = NormalizedRect(0.10f, 0.15f, 0.85f, 0.22f),
+                                lines = listOf(line1, line2)
+                            )
+                        ),
+                        imageWidth = 1000,
+                        imageHeight = 1400
+                    )
+                )
+            }
+        }
+        val repo = OcrRepository(docDao, ocrDao, runner, { AppSettings() })
+        val content = repo.runOcrForPage(page.id).getOrThrow()
+        val savedPara = content.paragraphs.single().paragraph
+        val decodedLines = com.smartscan.reader.domain.ocr.OcrLinesCodec.decode(savedPara.linesJson)
+        assertEquals(2, decodedLines.size)
+        assertEquals("First exact line.", decodedLines[0].text)
+        assertEquals("Second exact line.", decodedLines[1].text)
+        assertEquals(0.19f, decodedLines[1].bbox.top, 0.001f)
+
+        // Khi người dùng sửa tay văn bản của khổ, linesJson cũ phải tự xóa về "" để Searchable PDF wrap mượt chữ mới
+        val edited = repo.updateParagraphText(savedPara.id, "Manually edited paragraph text.").getOrThrow()
+        assertEquals("", edited.paragraph.linesJson)
+        assertEquals("", ocrDao.getParagraphById(savedPara.id)?.linesJson)
     }
 }

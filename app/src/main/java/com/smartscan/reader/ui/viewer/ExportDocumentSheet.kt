@@ -30,11 +30,14 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FindInPage
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.ViewAgenda
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -58,6 +61,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.smartscan.reader.domain.cloud.CloudAccountConfig
 import com.smartscan.reader.domain.cloud.CloudProviderType
@@ -96,6 +101,17 @@ fun ExportDocumentSheet(
     var qualityPreset by remember(defaultQualityPreset) { mutableStateOf(defaultQualityPreset) }
     var pdfOptions by remember { mutableStateOf(PdfExportOptions()) }
     var advancedPdfExpanded by remember { mutableStateOf(false) }
+    var passwordEnabled by remember { mutableStateOf(false) }
+    var pdfPassword by remember { mutableStateOf("") }
+    var confirmPdfPassword by remember { mutableStateOf("") }
+    var showPdfPassword by remember { mutableStateOf(false) }
+
+    val isPasswordReady = !passwordEnabled || (pdfPassword.isNotEmpty() && pdfPassword == confirmPdfPassword)
+    val effectivePdfOptions = remember(pdfOptions, passwordEnabled, pdfPassword, isPasswordReady) {
+        pdfOptions.copy(
+            userPassword = if (passwordEnabled && isPasswordReady) pdfPassword else ""
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -175,9 +191,9 @@ fun ExportDocumentSheet(
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Security,
+                                imageVector = if (passwordEnabled) Icons.Rounded.Lock else Icons.Rounded.Security,
                                 contentDescription = null,
-                                tint = if (pdfOptions.isDefaultLayout) {
+                                tint = if (effectivePdfOptions.isDefaultLayout && !passwordEnabled) {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 } else {
                                     MaterialTheme.colorScheme.primary
@@ -186,16 +202,18 @@ fun ExportDocumentSheet(
                             )
                             Column {
                                 Text(
-                                    text = "Tùy chọn trang & Watermark bảo mật",
+                                    text = "Tùy chọn trang, Watermark & Mật khẩu PDF",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.SemiBold
                                 )
-                                val summary = buildPdfOptionsSummary(pdfOptions)
+                                val summary = buildPdfOptionsSummary(effectivePdfOptions, passwordEnabled, isPasswordReady)
                                 Text(
                                     text = summary,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (pdfOptions.isDefaultLayout) {
+                                    color = if (effectivePdfOptions.isDefaultLayout && !passwordEnabled) {
                                         MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else if (passwordEnabled && !isPasswordReady) {
+                                        MaterialTheme.colorScheme.error
                                     } else {
                                         MaterialTheme.colorScheme.primary
                                     },
@@ -314,6 +332,98 @@ fun ExportDocumentSheet(
                                     label = { Text("+ Ngày hôm nay", style = MaterialTheme.typography.labelSmall) }
                                 )
                             }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Đặt mật khẩu bảo vệ PDF (AES-128)",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Yêu cầu nhập mật khẩu khi mở tệp PDF chuẩn ISO 32000-1.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = passwordEnabled,
+                                    onCheckedChange = { enabled ->
+                                        passwordEnabled = enabled
+                                        if (!enabled) {
+                                            pdfPassword = ""
+                                            confirmPdfPassword = ""
+                                        }
+                                    }
+                                )
+                            }
+
+                            AnimatedVisibility(visible = passwordEnabled) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    val visualTransformation = if (showPdfPassword) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    }
+                                    OutlinedTextField(
+                                        value = pdfPassword,
+                                        onValueChange = { pdfPassword = it.take(64) },
+                                        label = { Text("Mật khẩu mở file PDF") },
+                                        singleLine = true,
+                                        visualTransformation = visualTransformation,
+                                        trailingIcon = {
+                                            IconButton(onClick = { showPdfPassword = !showPdfPassword }) {
+                                                Icon(
+                                                    imageVector = if (showPdfPassword) {
+                                                        Icons.Rounded.VisibilityOff
+                                                    } else {
+                                                        Icons.Rounded.Visibility
+                                                    },
+                                                    contentDescription = if (showPdfPassword) "Ẩn mật khẩu" else "Hiện mật khẩu"
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = confirmPdfPassword,
+                                        onValueChange = { confirmPdfPassword = it.take(64) },
+                                        label = { Text("Xác nhận mật khẩu") },
+                                        singleLine = true,
+                                        visualTransformation = visualTransformation,
+                                        isError = confirmPdfPassword.isNotEmpty() && pdfPassword != confirmPdfPassword,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    val statusText = when {
+                                        pdfPassword.isEmpty() ->
+                                            "Vui lòng nhập mật khẩu để mở khóa xuất PDF (chuẩn mã hóa AES-128)."
+                                        confirmPdfPassword.isEmpty() ->
+                                            "Nhập lại mật khẩu ở ô xác nhận để tránh gõ nhầm."
+                                        pdfPassword != confirmPdfPassword ->
+                                            "Mật khẩu xác nhận chưa khớp."
+                                        else ->
+                                            "Mật khẩu hợp lệ • Áp dụng cho PDF gốc, Lưu SAF & Đẩy Cloud."
+                                    }
+                                    Text(
+                                        text = statusText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (!isPasswordReady) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -335,8 +445,8 @@ fun ExportDocumentSheet(
                         } else {
                             "Chưa chọn thư mục mặc định trong Cài đặt."
                         },
-                        enabled = true,
-                        onClick = { callback(qualityPreset, pdfOptions) }
+                        enabled = isPasswordReady,
+                        onClick = { callback(qualityPreset, effectivePdfOptions) }
                     )
                 }
                 onSaveViaSafPicker?.let { callback ->
@@ -344,8 +454,8 @@ fun ExportDocumentSheet(
                         icon = Icons.Rounded.CreateNewFolder,
                         title = "Lưu qua bộ chọn tệp (Drive / OneDrive / Dropbox / Máy)",
                         description = "Lớp 1 SAF — chọn thư mục bất kỳ trên máy hoặc app Cloud đã cài, không cần OAuth.",
-                        enabled = true,
-                        onClick = { callback(qualityPreset, pdfOptions) }
+                        enabled = isPasswordReady,
+                        onClick = { callback(qualityPreset, effectivePdfOptions) }
                     )
                 }
                 onUploadToCloud?.let { callback ->
@@ -356,8 +466,8 @@ fun ExportDocumentSheet(
                                 icon = Icons.Rounded.CloudDone,
                                 title = "Đẩy lên ${account.provider.displayName}",
                                 description = "Lớp 2 API • Tải nền vào \"${account.displayFolderLabel}\" (${qualityPreset.shortLabel}).",
-                                enabled = true,
-                                onClick = { callback(account.provider, qualityPreset, pdfOptions) }
+                                enabled = isPasswordReady,
+                                onClick = { callback(account.provider, qualityPreset, effectivePdfOptions) }
                             )
                         }
                     } else {
@@ -475,7 +585,14 @@ fun ExportDocumentSheet(
                 ExportFormat.entries.filter { englishStudyAddonEnabled || it != ExportFormat.BILINGUAL_PDF }
             }
             availableFormats.forEach { format ->
-                val enabled = !format.requiresOcr || hasAnyOcr
+                val supportsPassword = format == ExportFormat.ORIGINAL_PDF
+                val enabled = (!format.requiresOcr || hasAnyOcr) &&
+                    (!passwordEnabled || (supportsPassword && isPasswordReady))
+                val desc = if (passwordEnabled && !supportsPassword) {
+                    "Tắt mật khẩu PDF ở mục trên nếu bạn muốn xuất ${format.displayName}."
+                } else {
+                    format.description
+                }
                 ExportOptionCard(
                     icon = when (format) {
                         ExportFormat.ORIGINAL_PDF -> Icons.Rounded.PictureAsPdf
@@ -484,12 +601,12 @@ fun ExportDocumentSheet(
                         ExportFormat.PLAIN_TEXT -> Icons.Rounded.Description
                     },
                     title = format.displayName,
-                    description = format.description,
+                    description = desc,
                     enabled = enabled,
                     onClick = {
                         when {
                             onSelectFormatWithOptions != null ->
-                                onSelectFormatWithOptions(format, qualityPreset, pdfOptions)
+                                onSelectFormatWithOptions(format, qualityPreset, effectivePdfOptions)
                             onSelectFormatWithPreset != null ->
                                 onSelectFormatWithPreset(format, qualityPreset)
                             else -> onSelectFormat(format)
@@ -502,15 +619,22 @@ fun ExportDocumentSheet(
     }
 }
 
-private fun buildPdfOptionsSummary(options: PdfExportOptions): String {
-    if (options.isDefaultLayout) {
-        return "A4 • Lề 0 pt • Không watermark"
+private fun buildPdfOptionsSummary(
+    options: PdfExportOptions,
+    passwordEnabled: Boolean = false,
+    isPasswordReady: Boolean = true
+): String {
+    if (options.isDefaultLayout && !passwordEnabled) {
+        return "A4 • Lề 0 pt • Không watermark • Không mật khẩu"
     }
     val parts = buildList {
         add(options.pageSizeMode.shortLabel)
         add("Lề ${options.marginPreset.shortLabel}")
         if (options.showPageNumbers) add("Số trang")
         if (options.hasWatermark) add("Watermark")
+        if (passwordEnabled) {
+            add(if (isPasswordReady) "Khóa AES-128" else "Chưa khớp mật khẩu")
+        }
     }
     return parts.joinToString(" • ")
 }

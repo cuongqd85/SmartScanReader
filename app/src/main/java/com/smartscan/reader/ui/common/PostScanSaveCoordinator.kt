@@ -73,11 +73,12 @@ class PostScanSaveCoordinator(
         }
 
         val settings = settingsDataStore.getSettings()
+        val exportOptions = PdfExportOptions(userPassword = request.pdfPassword)
         return when (val dest = request.destination) {
             PostScanDestination.AppOnly -> {
-                if (request.outputFormat == PostScanOutputFormat.SEARCHABLE_PDF) {
+                if (request.outputFormat == PostScanOutputFormat.SEARCHABLE_PDF && !exportOptions.hasPassword) {
                     onProgress("Đang tạo bản Searchable PDF...")
-                    val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
+                    val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress, exportOptions)
                     try {
                         val targetPdf = File(
                             doc.pdfPath.ifBlank {
@@ -99,6 +100,24 @@ class PostScanSaveCoordinator(
                             runCatching { prepared.file.delete() }
                         }
                     }
+                } else if (exportOptions.hasPassword) {
+                    onProgress("Đang khóa mật khẩu PDF (AES-128)...")
+                    val targetPdf = File(
+                        doc.pdfPath.ifBlank {
+                            File(documentRepository.documentDirectory(doc.id), "document.pdf").absolutePath
+                        }
+                    )
+                    val encrypted = documentRepository.exportCompressedPdf(
+                        documentId = doc.id,
+                        outputFile = targetPdf,
+                        qualityPreset = request.qualityPreset,
+                        options = exportOptions
+                    ).getOrThrow()
+                    doc = doc.copy(pdfPath = encrypted.absolutePath)
+                    PostScanExecutionOutcome(
+                        document = doc,
+                        message = "Đã lưu \"${doc.title}\" (${doc.pageCount} trang • Đã khóa mật khẩu PDF)"
+                    )
                 } else {
                     if (request.qualityPreset != request.initialQualityPreset) {
                         onProgress("Đang nén lại PDF (${request.qualityPreset.shortLabel})...")
@@ -116,7 +135,7 @@ class PostScanSaveCoordinator(
                 val connector = requireNotNull(safStorageConnector) {
                     "Bộ lưu trữ thiết bị (SAF) chưa sẵn sàng."
                 }
-                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
+                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress, exportOptions)
                 onProgress("Đang lưu vào thư mục máy...")
                 val saved = connector.saveFileToTreeUri(
                     treeUriString = settings.safDefaultTreeUri,
@@ -134,7 +153,7 @@ class PostScanSaveCoordinator(
             }
 
             PostScanDestination.SafCreateDocument -> {
-                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
+                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress, exportOptions)
                 PostScanExecutionOutcome(
                     document = doc,
                     message = "Chọn nơi lưu cho \"${prepared.suggestedFileName}\"",
@@ -148,7 +167,7 @@ class PostScanSaveCoordinator(
                 require(account.isConnected) {
                     "Chưa liên kết ${dest.provider.displayName}. Vào Cài đặt → Liên kết Cloud."
                 }
-                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
+                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress, exportOptions)
                 val targetFolder = account.toTargetFolder()
                 val task = cloudUploadManager.enqueueUpload(
                     documentId = doc.id,
@@ -169,7 +188,7 @@ class PostScanSaveCoordinator(
             }
 
             PostScanDestination.ShareNow -> {
-                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress)
+                val prepared = preparePdfFile(doc, request.outputFormat, request.qualityPreset, onProgress, exportOptions)
                 PostScanExecutionOutcome(
                     document = doc,
                     message = "Đang mở bảng chia sẻ...",
@@ -243,6 +262,9 @@ class PostScanSaveCoordinator(
                         suggestedFileName = safeName,
                         isTemporary = true
                     )
+                }
+                if (pdfExportOptions.hasPassword) {
+                    throw built.exceptionOrNull() ?: IllegalStateException("Không thể mã hóa mật khẩu cho tệp PDF.")
                 }
             }
             require(sourcePdf.exists() && sourcePdf.length() > 0L) {

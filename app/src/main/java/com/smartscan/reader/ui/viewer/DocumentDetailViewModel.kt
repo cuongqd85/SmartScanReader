@@ -34,7 +34,9 @@ import com.smartscan.reader.domain.ocr.DocumentLanguage
 import com.smartscan.reader.domain.ocr.DocumentLanguageDetector
 import com.smartscan.reader.domain.scanner.BookSplitOptions
 import com.smartscan.reader.domain.scanner.ImageAdjustments
+import com.smartscan.reader.domain.scanner.ImageFilterProcessor
 import com.smartscan.reader.domain.scanner.NormalizedQuad
+import com.smartscan.reader.domain.scanner.PageAnnotation
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PdfExportOptions
 import com.smartscan.reader.domain.scanner.PdfImportHelper
@@ -562,10 +564,13 @@ class DocumentDetailViewModel(
                 ExportFormat.SEARCHABLE_PDF -> "Đang tạo Searchable PDF (${qualityPreset.shortLabel})..."
                 ExportFormat.BILINGUAL_PDF -> "Đang tạo PDF Song ngữ Anh – Việt..."
                 ExportFormat.PLAIN_TEXT -> "Đang xuất file văn bản (.txt)..."
-                ExportFormat.ORIGINAL_PDF -> if (pdfExportOptions.hasWatermark) {
-                    "Đang tạo PDF có Watermark (${qualityPreset.shortLabel})..."
-                } else {
-                    "Đang tối ưu PDF (${qualityPreset.shortLabel})..."
+                ExportFormat.ORIGINAL_PDF -> when {
+                    pdfExportOptions.hasPassword ->
+                        "Đang mã hóa mật khẩu PDF AES-128 (${qualityPreset.shortLabel})..."
+                    pdfExportOptions.hasWatermark ->
+                        "Đang tạo PDF có Watermark (${qualityPreset.shortLabel})..."
+                    else ->
+                        "Đang tối ưu PDF (${qualityPreset.shortLabel})..."
                 }
             }
             val result = withContext(Dispatchers.IO) {
@@ -574,7 +579,8 @@ class DocumentDetailViewModel(
                         ExportFormat.ORIGINAL_PDF -> {
                             val suffix = buildString {
                                 append("_").append(qualityPreset.name.lowercase())
-                                if (!pdfExportOptions.isDefaultLayout) append("_custom")
+                                if (pdfExportOptions.hasPassword) append("_locked")
+                                else if (!pdfExportOptions.isDefaultLayout) append("_custom")
                             }
                             val fileName = ExportFileNameHelper.buildSafeFileName(
                                 documentTitle = doc.title,
@@ -1385,21 +1391,23 @@ class DocumentDetailViewModel(
 
     fun applyManualAdjustments(page: PageEntity, adjustments: ImageAdjustments) {
         if (busyMessage.value != null || ocrProgress.value != null) return
-        if (adjustments.clamped().isNeutral) return
+        val clamped = adjustments.clamped()
+        if (clamped.isNeutral && page.adjustmentsJson.isBlank()) return
         viewModelScope.launch {
             busyMessage.value = "Đang áp dụng tinh chỉnh ảnh trang ${page.pageIndex + 1}..."
             val preset = settingsDataStore.getSettings().pdfQualityPreset
             repository.applyManualAdjustments(
                 documentId = documentId,
                 pageId = page.id,
-                adjustments = adjustments,
+                adjustments = clamped,
                 qualityPreset = preset
             ).onSuccess {
-                _events.send(
-                    DocumentDetailEvent.ShowMessage(
-                        "Đã áp dụng chỉnh sáng/nét cho trang ${page.pageIndex + 1} (ảnh gốc vẫn được giữ nguyên)"
-                    )
-                )
+                val msg = if (clamped.isNeutral) {
+                    "Đã đặt lại độ sáng/nét trang ${page.pageIndex + 1} về mặc định"
+                } else {
+                    "Đã áp dụng chỉnh sáng/nét cho trang ${page.pageIndex + 1} (không làm mất chữ ký/chú thích)"
+                }
+                _events.send(DocumentDetailEvent.ShowMessage(msg))
             }.onFailure { err ->
                 _events.send(
                     DocumentDetailEvent.ShowMessage(
@@ -1945,6 +1953,47 @@ class DocumentDetailViewModel(
             val outFile = File(stampDir, "date_stamp_${System.currentTimeMillis()}.png")
             outFile.writeBytes(pngBytes)
             outFile
+        }
+    }
+
+    suspend fun extractPaperSignatureFromUri(
+        contentResolver: ContentResolver,
+        uri: Uri
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            ImageFilterProcessor.extractSignatureFromPaperStreamToPngBytes(
+                inputStreamProvider = { contentResolver.openInputStream(uri) },
+                tempDir = exportsDir
+            )
+        }
+    }
+
+    fun savePageAnnotations(
+        page: PageEntity,
+        annotations: List<PageAnnotation>
+    ) {
+        if (busyMessage.value != null || ocrProgress.value != null) return
+        viewModelScope.launch {
+            busyMessage.value = "Đang lưu lớp chú thích trang ${page.pageIndex + 1}..."
+            val preset = settingsDataStore.getSettings().pdfQualityPreset
+            repository.savePageAnnotations(
+                documentId = documentId,
+                pageId = page.id,
+                annotations = annotations,
+                qualityPreset = preset
+            ).onSuccess {
+                val msg = if (annotations.isEmpty()) {
+                    "Đã gỡ toàn bộ chú thích trên trang ${page.pageIndex + 1}"
+                } else {
+                    "Đã lưu ${annotations.size} chú thích lên trang ${page.pageIndex + 1} (đổi bộ lọc & xoay không mất dấu)"
+                }
+                _events.send(DocumentDetailEvent.ShowMessage(msg))
+            }.onFailure { err ->
+                _events.send(
+                    DocumentDetailEvent.ShowMessage("Lỗi lưu chú thích: ${err.message ?: "Không rõ"}")
+                )
+            }
+            busyMessage.value = null
         }
     }
 

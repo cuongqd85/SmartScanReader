@@ -80,7 +80,7 @@ interface OcrDao {
     @Query("UPDATE paragraphs SET text = :text WHERE id = :paragraphId")
     suspend fun updateParagraphText(paragraphId: String, text: String)
 
-    @Query("UPDATE paragraphs SET text = :text, translatedText = NULL WHERE id = :paragraphId")
+    @Query("UPDATE paragraphs SET text = :text, translatedText = NULL, linesJson = '' WHERE id = :paragraphId")
     suspend fun updateParagraphTextAndClearTranslation(paragraphId: String, text: String)
 
     @Query("UPDATE paragraphs SET translatedText = :translatedText WHERE id = :paragraphId")

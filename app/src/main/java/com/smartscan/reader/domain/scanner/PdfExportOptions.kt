@@ -54,7 +54,8 @@ data class PdfExportOptions(
     val showPageNumbers: Boolean = false,
     val watermarkText: String = "",
     val watermarkAngleDeg: Float = DEFAULT_WATERMARK_ANGLE_DEG,
-    val watermarkAlpha: Int = DEFAULT_WATERMARK_ALPHA
+    val watermarkAlpha: Int = DEFAULT_WATERMARK_ALPHA,
+    val userPassword: String = ""
 ) {
     val cleanWatermarkText: String
         get() = watermarkText.trim()
@@ -62,11 +63,18 @@ data class PdfExportOptions(
     val hasWatermark: Boolean
         get() = cleanWatermarkText.isNotEmpty()
 
+    val cleanUserPassword: String
+        get() = userPassword
+
+    val hasPassword: Boolean
+        get() = cleanUserPassword.isNotEmpty()
+
     val isDefaultLayout: Boolean
         get() = pageSizeMode == PdfPageSizeMode.A4 &&
             marginPreset == PdfMarginPreset.NONE &&
             !showPageNumbers &&
-            !hasWatermark
+            !hasWatermark &&
+            !hasPassword
 
     companion object {
         const val DEFAULT_WATERMARK_ANGLE_DEG = -35f

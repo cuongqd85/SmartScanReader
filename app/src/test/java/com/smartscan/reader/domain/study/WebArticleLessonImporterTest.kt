@@ -64,8 +64,9 @@ class WebArticleLessonImporterTest {
         override suspend fun decrementPageIndicesAfter(documentId: String, deletedIndex: Int) = Unit
         override suspend fun shiftPageIndicesFrom(documentId: String, fromIndex: Int, shiftBy: Int) = Unit
         override suspend fun updatePageImageAndFilter(pageId: String, imagePath: String, originalImagePath: String, filterType: String, rotationDegrees: Int, width: Int, height: Int) = Unit
+        override suspend fun updatePageRenderState(pageId: String, imagePath: String, originalImagePath: String, filterType: String, rotationDegrees: Int, width: Int, height: Int, annotationsJson: String, adjustmentsJson: String) = Unit
         override suspend fun updatePageQuality(pageId: String, qualityScore: Int, qualityIssues: String) = Unit
-        override suspend fun replacePageImageAndQuality(pageId: String, imagePath: String, originalImagePath: String, filterType: String, rotationDegrees: Int, width: Int, height: Int, qualityScore: Int, qualityIssues: String, ocrStatus: String, ocrSource: String) = Unit
+        override suspend fun replacePageImageAndQuality(pageId: String, imagePath: String, originalImagePath: String, filterType: String, rotationDegrees: Int, width: Int, height: Int, qualityScore: Int, qualityIssues: String, ocrStatus: String, ocrSource: String, annotationsJson: String, adjustmentsJson: String) = Unit
     }
 
     private class SimpleOcrDao : OcrDao {

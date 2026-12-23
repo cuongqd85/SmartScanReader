@@ -17,6 +17,8 @@ import com.smartscan.reader.domain.scanner.ImageQualityResult
 import com.smartscan.reader.domain.scanner.ImageSize
 import com.smartscan.reader.domain.scanner.NormalizedPoint
 import com.smartscan.reader.domain.scanner.NormalizedQuad
+import com.smartscan.reader.domain.scanner.PageAnnotation
+import com.smartscan.reader.domain.scanner.PageAnnotationsCodec
 import com.smartscan.reader.domain.scanner.PageFilter
 import com.smartscan.reader.domain.scanner.PageQualityAnalyzer
 import com.smartscan.reader.domain.scanner.PageRangeParser
@@ -26,6 +28,7 @@ import com.smartscan.reader.domain.scanner.PdfMarginPreset
 import com.smartscan.reader.domain.scanner.PdfPageSizeMode
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
 import com.smartscan.reader.domain.scanner.PdfWriterBackend
+import com.smartscan.reader.domain.scanner.RedactStyle
 import com.smartscan.reader.domain.scanner.StampLayoutCalculator
 import com.smartscan.reader.domain.scanner.StampPlacement
 import kotlinx.coroutines.delay
@@ -225,6 +228,35 @@ class DocumentRepositoryTest {
             }
         }
 
+        override suspend fun updatePageRenderState(
+            pageId: String,
+            imagePath: String,
+            originalImagePath: String,
+            filterType: String,
+            rotationDegrees: Int,
+            width: Int,
+            height: Int,
+            annotationsJson: String,
+            adjustmentsJson: String
+        ) {
+            pagesFlow.value = pagesFlow.value.map {
+                if (it.id == pageId) {
+                    it.copy(
+                        imagePath = imagePath,
+                        originalImagePath = originalImagePath,
+                        filterType = filterType,
+                        rotationDegrees = rotationDegrees,
+                        imageWidth = width,
+                        imageHeight = height,
+                        annotationsJson = annotationsJson,
+                        adjustmentsJson = adjustmentsJson
+                    )
+                } else {
+                    it
+                }
+            }
+        }
+
         override suspend fun updatePageQuality(
             pageId: String,
             qualityScore: Int,
@@ -250,7 +282,9 @@ class DocumentRepositoryTest {
             qualityScore: Int,
             qualityIssues: String,
             ocrStatus: String,
-            ocrSource: String
+            ocrSource: String,
+            annotationsJson: String,
+            adjustmentsJson: String
         ) {
             pagesFlow.value = pagesFlow.value.map {
                 if (it.id == pageId) {
@@ -264,7 +298,9 @@ class DocumentRepositoryTest {
                         qualityScore = qualityScore,
                         qualityIssues = qualityIssues,
                         ocrStatus = ocrStatus,
-                        ocrSource = ocrSource
+                        ocrSource = ocrSource,
+                        annotationsJson = annotationsJson,
+                        adjustmentsJson = adjustmentsJson
                     )
                 } else {
                     it
@@ -1359,5 +1395,101 @@ class DocumentRepositoryTest {
         assertTrue(File(bookPages[1].originalImagePath).readText().contains("SPLIT_2"))
         assertTrue(File(bookPages[2].originalImagePath).readText().contains("SPREAD_B"))
         assertTrue(File(bookPages[3].originalImagePath).readText().contains("SPREAD_B"))
+    }
+
+    @Test
+    fun nonDestructiveAnnotationsAndAdjustmentsSurviveFilterChangesAnd90DegreeRotations() = runTest {
+        val dao = FakeDocumentDao()
+        val imgProc = FakeImageProcessor()
+        val repo = createRepo(dao = dao, imageProcessor = imgProc)
+
+        val doc = repo.saveScannedDocument(
+            title = "Non-destructive Layer Doc",
+            pageStreamProviders = listOf({ ByteArrayInputStream("CLEAN_ORIG".toByteArray()) }),
+            initialFilter = PageFilter.ORIGINAL
+        ).getOrThrow()
+        val p0 = repo.getPages(doc.id).single()
+        val sigFile = tempFolder.newFile("my_sig.png").apply { writeText("SIG_PNG") }
+
+        val initialAnnotations = listOf(
+            PageAnnotation.ImageStamp(
+                id = "st_1",
+                imagePath = sigFile.absolutePath,
+                normCenterX = 0.80f,
+                normCenterY = 0.90f,
+                normWidth = 0.30f
+            ),
+            PageAnnotation.TextBox(
+                id = "tb_1",
+                text = "ĐÃ DUYỆT HỒ SƠ",
+                normCenterX = 0.30f,
+                normCenterY = 0.20f
+            ),
+            PageAnnotation.RedactBox(
+                id = "rd_1",
+                normCenterX = 0.50f,
+                normCenterY = 0.50f,
+                normWidth = 0.40f,
+                normHeight = 0.06f,
+                style = RedactStyle.MOSAIC_PIXELATE
+            ),
+            PageAnnotation.HighlightRect(
+                id = "hl_1",
+                normCenterX = 0.50f,
+                normCenterY = 0.35f,
+                normWidth = 0.55f,
+                normHeight = 0.04f
+            )
+        )
+
+        // 1. Lưu 4 chú thích không phá hủy lên trang
+        val annotated = repo.savePageAnnotations(doc.id, p0.id, initialAnnotations).getOrThrow()
+        assertEquals("CLEAN_ORIG", File(annotated.originalImagePath).readText())
+        val savedAnns = PageAnnotationsCodec.decodeAnnotations(annotated.annotationsJson)
+        assertEquals(4, savedAnns.size)
+        val stagedStamp = savedAnns.filterIsInstance<PageAnnotation.ImageStamp>().single()
+        assertTrue("Stamp PNG must be copied into document-owned annotations folder", File(stagedStamp.imagePath).exists())
+        assertTrue(File(annotated.imagePath).readText().contains("+STAMP(SIG_PNG)+TEXT(ĐÃ DUYỆT HỒ SƠ)+REDACT(MOSAIC_PIXELATE)"))
+
+        // 2. Đổi bộ lọc sang MAGIC_COLOR rồi BW_DOCUMENT -> KHÔNG BAO GIỜ mất chữ ký/chú thích!
+        val magic = repo.applyPageFilter(p0.id, PageFilter.MAGIC_COLOR).getOrThrow()
+        assertEquals(4, PageAnnotationsCodec.decodeAnnotations(magic.annotationsJson).size)
+        assertEquals("CLEAN_ORIG", File(magic.originalImagePath).readText())
+        assertTrue(File(magic.imagePath).readText().startsWith("MAGIC_COLOR:CLEAN_ORIG+STAMP(SIG_PNG)"))
+
+        val bw = repo.applyPageFilter(p0.id, PageFilter.BW_DOCUMENT).getOrThrow()
+        assertEquals("png", File(bw.imagePath).extension)
+        assertEquals(4, PageAnnotationsCodec.decodeAnnotations(bw.annotationsJson).size)
+        assertTrue(File(bw.imagePath).readText().startsWith("BW_DOCUMENT:CLEAN_ORIG+STAMP(SIG_PNG)"))
+
+        // 3. Áp chỉnh sáng/tương phản -> vẫn giữ nguyên 100% cả filter lẫn 4 chú thích!
+        val adj = ImageAdjustments(brightness = 12f, contrast = 1.15f, sharpnessOrThreshold = 0.25f)
+        val adjusted = repo.applyManualAdjustments(doc.id, p0.id, adj).getOrThrow()
+        assertEquals(adj, PageAnnotationsCodec.decodeAdjustments(adjusted.adjustmentsJson))
+        assertEquals(4, PageAnnotationsCodec.decodeAnnotations(adjusted.annotationsJson).size)
+        val adjRenderedText = File(adjusted.imagePath).readText()
+        assertTrue(adjRenderedText.contains("ADJ(12,1.15,bw=true):BW_DOCUMENT:CLEAN_ORIG"))
+        assertTrue(adjRenderedText.contains("+STAMP(SIG_PNG)+TEXT(ĐÃ DUYỆT HỒ SƠ)"))
+
+        // 4. Xoay trang 90° CW -> tọa độ chữ ký & khung che tự động xoay theo, không mất bất kỳ lớp nào!
+        val rotated = repo.rotatePage(p0.id, clockwise = true).getOrThrow()
+        assertEquals(90, rotated.rotationDegrees)
+        val rotatedAnns = PageAnnotationsCodec.decodeAnnotations(rotated.annotationsJson)
+        assertEquals(4, rotatedAnns.size)
+        val rotatedStamp = rotatedAnns.filterIsInstance<PageAnnotation.ImageStamp>().single()
+        assertEquals(0.10f, rotatedStamp.normCenterX, 0.001f)
+        assertEquals(0.80f, rotatedStamp.normCenterY, 0.001f)
+        assertEquals(90f, rotatedStamp.rotationDeg, 0.001f)
+        val rotatedRedact = rotatedAnns.filterIsInstance<PageAnnotation.RedactBox>().single()
+        assertEquals(0.06f, rotatedRedact.normWidth, 0.001f)
+        assertEquals(0.40f, rotatedRedact.normHeight, 0.001f)
+        assertTrue(File(rotated.imagePath).readText().contains("CLEAN_ORIG:ROT90CW"))
+        assertTrue(File(rotated.imagePath).readText().contains("+STAMP(SIG_PNG)"))
+
+        // 5. Khôi phục trang gốc sạch -> xóa cả annotationsJson & adjustmentsJson và dọn file stamp mồ côi
+        val restored = repo.restoreOriginalPage(doc.id, p0.id).getOrThrow()
+        assertEquals("", restored.annotationsJson)
+        assertEquals("", restored.adjustmentsJson)
+        assertFalse("Orphaned staged stamp PNG should be cleaned up", File(stagedStamp.imagePath).exists())
     }
 }

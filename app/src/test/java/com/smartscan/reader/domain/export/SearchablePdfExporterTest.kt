@@ -3,6 +3,11 @@ package com.smartscan.reader.domain.export
 import com.smartscan.reader.data.local.entity.PageEntity
 import com.smartscan.reader.data.local.entity.ParagraphEntity
 import com.smartscan.reader.data.repository.ParagraphWithSentences
+import com.smartscan.reader.domain.ocr.MlKitOcrEngine
+import com.smartscan.reader.domain.ocr.NormalizedRect
+import com.smartscan.reader.domain.ocr.OcrLine
+import com.smartscan.reader.domain.ocr.OcrLinesCodec
+import com.smartscan.reader.domain.scanner.PdfExportOptions
 import com.smartscan.reader.domain.scanner.PdfLayoutCalculator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -179,5 +184,96 @@ class SearchablePdfExporterTest {
             val delta = lines[i].baselineYPt - lines[i - 1].baselineYPt
             assertTrue("Expected non-overlapping baselines, got delta=$delta font=${lines[i].fontSizePt}", delta >= lines[i].fontSizePt * 0.95f)
         }
+    }
+
+    @Test
+    fun planHiddenTextLinesPrioritizesExactLineLevelBboxesFromLinesJsonAndFallsBackWhenEmpty() {
+        val placement = PdfLayoutCalculator.calculatePlacement(
+            imageWidth = 1000,
+            imageHeight = 1414,
+            marginPt = 0f
+        )
+        val rawLines = listOf(
+            OcrLine(
+                text = "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM",
+                bbox = NormalizedRect(left = 0.18f, top = 0.08f, right = 0.82f, bottom = 0.11f)
+            ),
+            OcrLine(
+                text = "Độc lập - Tự do - Hạnh phúc",
+                bbox = NormalizedRect(left = 0.28f, top = 0.12f, right = 0.72f, bottom = 0.148f)
+            )
+        )
+        val encodedLinesJson = OcrLinesCodec.encode(rawLines)
+        assertTrue(encodedLinesJson.isNotBlank())
+        val decodedLines = OcrLinesCodec.decode(encodedLinesJson)
+        assertEquals(2, decodedLines.size)
+        assertEquals("CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", decodedLines[0].text)
+
+        val paragraphWithLineBboxes = ParagraphEntity(
+            id = "p_header",
+            pageId = "page_0",
+            orderIndex = 0,
+            text = "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM Độc lập - Tự do - Hạnh phúc",
+            bboxLeft = 0.18f,
+            bboxTop = 0.08f,
+            bboxRight = 0.82f,
+            bboxBottom = 0.148f,
+            linesJson = encodedLinesJson
+        )
+
+        val planned = SearchablePdfLayoutPlanner.planHiddenTextLines(
+            paragraph = paragraphWithLineBboxes,
+            paragraphIndex = 0,
+            totalParagraphs = 1,
+            placement = placement,
+            measureTextWidth = { text, fontSize -> text.length * fontSize * 0.52f }
+        )
+
+        assertEquals(2, planned.size)
+        val imgW = placement.drawRight - placement.drawLeft
+        val imgH = placement.drawBottom - placement.drawTop
+
+        // Dòng 1 bắt đầu đúng tại left = 0.18, dòng 2 thụt vào đúng tại left = 0.28 (không bị căn chung 0.18 như cấp đoạn cũ!)
+        assertEquals(placement.drawLeft + imgW * 0.18f, planned[0].xPt, 0.05f)
+        assertEquals(placement.drawLeft + imgW * 0.28f, planned[1].xPt, 0.05f)
+        assertEquals("CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", planned[0].text)
+        assertEquals("Độc lập - Tự do - Hạnh phúc", planned[1].text)
+        assertTrue(planned[0].baselineYPt > placement.drawTop + imgH * 0.08f)
+        assertTrue(planned[0].baselineYPt < placement.drawTop + imgH * 0.11f)
+        assertTrue(planned[1].baselineYPt > placement.drawTop + imgH * 0.12f)
+        assertTrue(planned[1].baselineYPt < placement.drawTop + imgH * 0.148f)
+
+        // Khi linesJson rỗng hoặc hỏng -> tự động fallback mượt mà về thuật toán wrap cấp đoạn
+        val legacyParagraph = paragraphWithLineBboxes.copy(linesJson = "")
+        val fallbackLines = SearchablePdfLayoutPlanner.planHiddenTextLines(
+            paragraph = legacyParagraph,
+            paragraphIndex = 0,
+            totalParagraphs = 1,
+            placement = placement,
+            measureTextWidth = { text, fontSize -> text.length * fontSize * 0.52f }
+        )
+        assertTrue(fallbackLines.isNotEmpty())
+        assertEquals(placement.drawLeft + imgW * 0.18f, fallbackLines.first().xPt, 0.05f)
+
+        val malformedParagraph = paragraphWithLineBboxes.copy(linesJson = "{invalid-json")
+        val malformedFallback = SearchablePdfLayoutPlanner.planHiddenTextLines(
+            paragraph = malformedParagraph,
+            paragraphIndex = 0,
+            totalParagraphs = 1,
+            placement = placement,
+            measureTextWidth = { text, fontSize -> text.length * fontSize * 0.52f }
+        )
+        assertEquals(fallbackLines.size, malformedFallback.size)
+    }
+
+    @Test
+    fun sortLinesInBlockOrdersTopToBottomAndLeftToRightOnSameRow() {
+        val unsorted = listOf(
+            OcrLine("Line 2", NormalizedRect(0.10f, 0.20f, 0.80f, 0.23f)),
+            OcrLine("Col B", NormalizedRect(0.55f, 0.102f, 0.90f, 0.132f)),
+            OcrLine("Col A", NormalizedRect(0.10f, 0.100f, 0.45f, 0.130f))
+        )
+        val sorted = MlKitOcrEngine.sortLinesInBlock(unsorted)
+        assertEquals(listOf("Col A", "Col B", "Line 2"), sorted.map { it.text })
     }
 }
