@@ -120,8 +120,8 @@ fun IdCardScanDialog(
             .apply { mkdirs() }
     }
     val defaultTitle = remember {
-        val stamp = SimpleDateFormat("yyMMdd", Locale.ROOT).format(Date())
-        "${stamp}_CCCD_2_mat"
+        val stamp = SimpleDateFormat("yyMMdd", Locale.US).format(Date())
+        "${stamp}-CCCD 2 mat"
     }
 
     var titleDraft by remember { mutableStateOf(defaultTitle) }

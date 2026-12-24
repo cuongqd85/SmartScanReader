@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Article
 import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
 import androidx.compose.material.icons.automirrored.rounded.NavigateNext
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -30,12 +31,14 @@ import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.GTranslate
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -59,6 +62,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.smartscan.reader.data.local.OcrMode
@@ -99,6 +112,7 @@ fun ReaderPane(
     onSummarizeDocument: () -> Unit = {},
     onDismissSummaryError: () -> Unit = {},
     onOpenExportSheet: () -> Unit = {},
+    onSwitchToOriginalPage: (() -> Unit)? = null,
     onPreviousPage: () -> Unit,
     onNextPage: () -> Unit,
     onFontSizeChange: (Float) -> Unit,
@@ -120,6 +134,7 @@ fun ReaderPane(
     var editingTarget by remember { mutableStateOf<Pair<Int, ParagraphWithSentences>?>(null) }
     var selectedModeForRun by remember(defaultOcrMode) { mutableStateOf(defaultOcrMode) }
     var ocrMenuExpanded by remember { mutableStateOf(false) }
+    var showParagraphCards by rememberSaveable { mutableStateOf(false) }
 
     val fullPageText = remember(paragraphs) { OcrRepository.buildPageText(paragraphs) }
     val activeSheet = learningState.sentenceSheet
@@ -148,6 +163,33 @@ fun ReaderPane(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                if (onSwitchToOriginalPage != null) {
+                    FilterChip(
+                        selected = false,
+                        onClick = onSwitchToOriginalPage,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Image,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        label = { Text("Trang gốc", style = MaterialTheme.typography.labelSmall) }
+                    )
+                    FilterChip(
+                        selected = true,
+                        onClick = {},
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Article,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        label = { Text("Văn bản", style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+
                 IconButton(
                     onClick = onPreviousPage,
                     enabled = pageIndex > 0,
@@ -314,6 +356,19 @@ fun ReaderPane(
                         label = { Text("Lặp ${ttsState.shadowingRepeat.label}") }
                     )
                 }
+
+                FilterChip(
+                    selected = showParagraphCards,
+                    onClick = { showParagraphCards = !showParagraphCards },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.ViewAgenda,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    label = { Text(if (showParagraphCards) "Thẻ khổ" else "Liền mạch") }
+                )
 
                 FilterChip(
                     selected = isSepia,
@@ -548,42 +603,55 @@ fun ReaderPane(
                             }
                         }
 
-                        itemsIndexed(
-                            items = paragraphs,
-                            key = { _, item -> item.paragraph.id }
-                        ) { idx, item ->
-                            val isSpeakingThisParagraph = ttsState.isSpeaking &&
-                                ttsState.activeParagraphId == item.paragraph.id
-                            ParagraphCard(
-                                paragraphIndex = idx,
-                                item = item,
-                                fontSizeSp = fontSizeSp,
-                                selectedSentenceId = activeSheet?.sentence?.id,
-                                speakingSentenceId = if (ttsState.isSpeaking) ttsState.activeSentenceId else null,
-                                isSpeakingParagraph = isSpeakingThisParagraph,
-                                bilingualMode = learningState.bilingualMode,
-                                isTranslating = learningState.translatingParagraphIds.contains(item.paragraph.id),
-                                onSentenceClick = { sentence ->
-                                    onOpenSentenceSheet(sentence, item)
-                                },
-                                onCopyParagraph = { text ->
-                                    copyTextToClipboard(context, "Khổ ${idx + 1}", text)
-                                    onNotify("Đã copy khổ ${idx + 1}")
-                                },
-                                onCopyTranslation = { viText ->
-                                    copyTextToClipboard(context, "Bản dịch khổ ${idx + 1}", viText)
-                                    onNotify("Đã copy bản dịch khổ ${idx + 1}")
-                                },
-                                onTranslateParagraph = {
-                                    onTranslateParagraph(item.paragraph.id, item.paragraph.text)
-                                },
-                                onToggleSpeakParagraph = {
-                                    onToggleSpeakParagraph(item)
-                                },
-                                onEditParagraph = { target ->
-                                    editingTarget = idx to target
-                                }
-                            )
+                        if (showParagraphCards) {
+                            itemsIndexed(
+                                items = paragraphs,
+                                key = { _, item -> item.paragraph.id }
+                            ) { idx, item ->
+                                val isSpeakingThisParagraph = ttsState.isSpeaking &&
+                                    ttsState.activeParagraphId == item.paragraph.id
+                                ParagraphCard(
+                                    paragraphIndex = idx,
+                                    item = item,
+                                    fontSizeSp = fontSizeSp,
+                                    selectedSentenceId = activeSheet?.sentence?.id,
+                                    speakingSentenceId = if (ttsState.isSpeaking) ttsState.activeSentenceId else null,
+                                    isSpeakingParagraph = isSpeakingThisParagraph,
+                                    bilingualMode = learningState.bilingualMode,
+                                    isTranslating = learningState.translatingParagraphIds.contains(item.paragraph.id),
+                                    onSentenceClick = { sentence ->
+                                        onOpenSentenceSheet(sentence, item)
+                                    },
+                                    onCopyParagraph = { text ->
+                                        copyTextToClipboard(context, "Khổ ${idx + 1}", text)
+                                        onNotify("Đã copy khổ ${idx + 1}")
+                                    },
+                                    onCopyTranslation = { viText ->
+                                        copyTextToClipboard(context, "Bản dịch khổ ${idx + 1}", viText)
+                                        onNotify("Đã copy bản dịch khổ ${idx + 1}")
+                                    },
+                                    onTranslateParagraph = {
+                                        onTranslateParagraph(item.paragraph.id, item.paragraph.text)
+                                    },
+                                    onToggleSpeakParagraph = {
+                                        onToggleSpeakParagraph(item)
+                                    },
+                                    onEditParagraph = { target ->
+                                        editingTarget = idx to target
+                                    }
+                                )
+                            }
+                        } else {
+                            item(key = "continuous_page_sheet") {
+                                ContinuousPageTextSheet(
+                                    paragraphs = paragraphs,
+                                    fontSizeSp = fontSizeSp,
+                                    selectedSentenceId = activeSheet?.sentence?.id,
+                                    speakingSentenceId = if (ttsState.isSpeaking) ttsState.activeSentenceId else null,
+                                    bilingualMode = learningState.bilingualMode,
+                                    onSentenceClick = onOpenSentenceSheet
+                                )
+                            }
                         }
                     }
                 }
@@ -855,6 +923,142 @@ private fun AiSummaryHeaderCard(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Tóm tắt nhanh bằng AI")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class ContinuousSentenceSpan(
+    val sentence: SentenceEntity,
+    val paragraph: ParagraphWithSentences,
+    val start: Int,
+    val end: Int
+)
+
+/**
+ * Hiển thị toàn trang văn bản liền mạch như 1 trang sách (không tách vụn từng thẻ 1 câu).
+ * Chạm vào bất kỳ câu nào trên trang đều bôi sáng và mở bảng dịch, phân tích & lưu Flashcard.
+ */
+@Composable
+private fun ContinuousPageTextSheet(
+    paragraphs: List<ParagraphWithSentences>,
+    fontSizeSp: Float,
+    selectedSentenceId: String?,
+    speakingSentenceId: String?,
+    bilingualMode: Boolean,
+    onSentenceClick: (SentenceEntity, ParagraphWithSentences) -> Unit
+) {
+    val highlightBg = MaterialTheme.colorScheme.primaryContainer
+    val highlightFg = MaterialTheme.colorScheme.onPrimaryContainer
+    val speakingBg = MaterialTheme.colorScheme.tertiaryContainer
+    val speakingFg = MaterialTheme.colorScheme.onTertiaryContainer
+    val bodyColor = MaterialTheme.colorScheme.onSurface
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            paragraphs.forEach { item ->
+                val sentences = item.sentences
+                val (annotatedText, spanRanges) = remember(
+                    item.paragraph.text,
+                    sentences,
+                    selectedSentenceId,
+                    speakingSentenceId,
+                    highlightBg,
+                    highlightFg,
+                    speakingBg,
+                    speakingFg,
+                    bodyColor
+                ) {
+                    val ranges = mutableListOf<ContinuousSentenceSpan>()
+                    val built = buildAnnotatedString {
+                        if (sentences.isEmpty()) {
+                            append(item.paragraph.text)
+                        } else {
+                            sentences.forEachIndexed { idx, sentence ->
+                                if (idx > 0) append(" ")
+                                val start = length
+                                val isSpeaking = sentence.id == speakingSentenceId
+                                val isSelected = sentence.id == selectedSentenceId
+                                when {
+                                    isSpeaking -> withStyle(
+                                        SpanStyle(
+                                            background = speakingBg,
+                                            color = speakingFg,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    ) { append(sentence.text) }
+                                    isSelected -> withStyle(
+                                        SpanStyle(
+                                            background = highlightBg,
+                                            color = highlightFg,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    ) { append(sentence.text) }
+                                    else -> withStyle(SpanStyle(color = bodyColor)) {
+                                        append(sentence.text)
+                                    }
+                                }
+                                ranges += ContinuousSentenceSpan(sentence, item, start, length)
+                            }
+                        }
+                    }
+                    built to ranges
+                }
+
+                var layoutResult by remember(annotatedText) { mutableStateOf<TextLayoutResult?>(null) }
+                Text(
+                    text = annotatedText,
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontFamily = FontFamily.Serif,
+                        fontSize = fontSizeSp.sp,
+                        lineHeight = (fontSizeSp * 1.6f).sp
+                    ),
+                    onTextLayout = { layoutResult = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(spanRanges) {
+                            detectTapGestures { tapOffset ->
+                                val layout = layoutResult ?: return@detectTapGestures
+                                val line = layout.getLineForVerticalPosition(tapOffset.y)
+                                if (tapOffset.x < layout.getLineLeft(line) || tapOffset.x > layout.getLineRight(line)) {
+                                    return@detectTapGestures
+                                }
+                                val charIndex = layout.getOffsetForPosition(tapOffset)
+                                val hit = spanRanges.firstOrNull { charIndex in it.start until it.end }
+                                    ?: return@detectTapGestures
+                                onSentenceClick(hit.sentence, hit.paragraph)
+                            }
+                        }
+                )
+
+                val translated = item.paragraph.translatedText?.takeIf { it.isNotBlank() }
+                if (bilingualMode && translated != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.42f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = translated,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = (fontSizeSp - 1f).coerceAtLeast(13f).sp,
+                                lineHeight = ((fontSizeSp - 1f).coerceAtLeast(13f) * 1.5f).sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
                     }
                 }
             }

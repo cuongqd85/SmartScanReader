@@ -134,6 +134,7 @@ import kotlin.math.abs
 import com.smartscan.reader.data.repository.OcrProgress
 import com.smartscan.reader.domain.ai.AiTableExtractor
 import com.smartscan.reader.domain.ai.BusinessCardVcardBuilder
+import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.scanner.DocumentScannerHelper
 import com.smartscan.reader.domain.scanner.ImageAdjustments
 import com.smartscan.reader.domain.scanner.ImageFilterProcessor
@@ -153,6 +154,7 @@ import com.smartscan.reader.ui.common.PreparedPdfExport
 import com.smartscan.reader.ui.common.RenameDocumentDialog
 import com.smartscan.reader.ui.common.ShareHelper
 import com.smartscan.reader.ui.common.TtsFixDialog
+import com.smartscan.reader.ui.reader.OnPageReaderPane
 import com.smartscan.reader.ui.reader.ReaderPane
 import com.smartscan.reader.ui.reader.SentenceActionSheet
 import androidx.compose.material3.SnackbarDuration
@@ -165,6 +167,11 @@ import java.io.File
 private enum class ViewerMode(val label: String) {
     PDF("Ảnh/PDF"),
     READER("Reader")
+}
+
+private enum class ReaderSubMode {
+    ORIGINAL_PAGE,
+    REFLOW_TEXT
 }
 
 private sealed interface PendingStampedOverwriteAction {
@@ -193,6 +200,10 @@ fun DocumentDetailScreen(
     autoTitledOnOpen: Boolean = false,
     initialPageIndex: Int = 0,
     openReaderOnOpen: Boolean = false,
+    hasBuildConfigCloudClientId: (CloudProviderType) -> Boolean = { false },
+    isCloudLoginBusy: Boolean = false,
+    onStartCloudOAuth: ((CloudProviderType, String) -> Unit)? = null,
+    onSaveWebDavAccount: ((serverUrl: String, username: String, rawPassword: String?, defaultFolder: String) -> Unit)? = null,
     onOpenDocument: (String) -> Unit = {},
     onBack: () -> Unit
 ) {
@@ -203,6 +214,9 @@ fun DocumentDetailScreen(
 
     var viewerMode by rememberSaveable(openReaderOnOpen) {
         mutableStateOf(if (openReaderOnOpen) ViewerMode.READER else ViewerMode.PDF)
+    }
+    var readerSubMode by rememberSaveable {
+        mutableStateOf(ReaderSubMode.ORIGINAL_PAGE)
     }
     var menuExpanded by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
@@ -1085,60 +1099,101 @@ fun DocumentDetailScreen(
                     }
 
                     if (viewerMode == ViewerMode.READER && currentPage != null) {
-                        ReaderPane(
-                            page = currentPage,
-                            pageIndex = safeCurrentIndex,
-                            totalPages = pages.size,
-                            paragraphs = state.currentPageParagraphs,
-                            fontSizeSp = state.settings.readerFontSizeSp,
-                            readerTheme = state.settings.readerTheme,
-                            defaultOcrMode = state.settings.defaultOcrMode,
-                            hasGeminiApiKey = state.settings.hasAnyVisionAiProvider,
-                            hasTextAiProvider = state.settings.hasAnyTextAiProvider,
-                            isOcrBusy = state.ocrProgress != null || state.busyMessage != null,
-                            englishStudyAddonEnabled = state.settings.englishStudyAddonEnabled,
-                            ttsState = state.ttsState,
-                            learningState = state.learningState,
-                            detectedLanguage = state.detectedLanguage,
-                            aiSummary = state.document?.aiSummary.orEmpty(),
-                            isSummarizing = state.isSummarizingDocument,
-                            summaryError = state.summaryError,
-                            onSummarizeDocument = { viewModel.summarizeDocumentWithAi() },
-                            onDismissSummaryError = { viewModel.clearSummaryError() },
-                            onOpenExportSheet = { showExportSheet = true },
-                            onPreviousPage = {
-                                if (safeCurrentIndex > 0) {
-                                    pendingPagerSync = true
-                                    activePageIndex = safeCurrentIndex - 1
-                                }
-                            },
-                            onNextPage = {
-                                if (safeCurrentIndex < pages.lastIndex) {
-                                    pendingPagerSync = true
-                                    activePageIndex = safeCurrentIndex + 1
-                                }
-                            },
-                            onFontSizeChange = { viewModel.setReaderFontSize(it) },
-                            onToggleReaderTheme = { viewModel.toggleReaderTheme() },
-                            onRunPageOcr = { mode -> viewModel.runOcrForPage(currentPage, mode) },
-                            onRunAllPagesOcr = { mode -> viewModel.runOcrForAllPages(mode) },
-                            onEditParagraph = { paragraphId, newText ->
-                                viewModel.updateParagraphText(paragraphId, newText)
-                            },
-                            onToggleBilingualMode = { viewModel.toggleBilingualMode() },
-                            onTranslateParagraph = { paragraphId, text ->
-                                viewModel.translateParagraph(paragraphId, text)
-                            },
-                            onTranslatePage = { viewModel.translateCurrentPage() },
-                            onOpenSentenceSheet = { sentence, paragraph ->
-                                viewModel.openSentenceSheet(sentence, paragraph)
-                            },
-                            onToggleSpeakParagraph = { item -> viewModel.toggleSpeakParagraph(item) },
-                            onStopTts = { viewModel.stopTts() },
-                            onCycleShadowingRepeat = { viewModel.cycleShadowingRepeat() },
-                            onNotify = { viewModel.notifyMessage(it) },
-                            modifier = Modifier.weight(1f)
-                        )
+                        if (readerSubMode == ReaderSubMode.ORIGINAL_PAGE) {
+                            OnPageReaderPane(
+                                page = currentPage,
+                                pageIndex = safeCurrentIndex,
+                                totalPages = pages.size,
+                                paragraphs = state.currentPageParagraphs,
+                                readerTheme = state.settings.readerTheme,
+                                defaultOcrMode = state.settings.defaultOcrMode,
+                                isOcrBusy = state.ocrProgress != null || state.busyMessage != null,
+                                ttsState = state.ttsState,
+                                learningState = state.learningState,
+                                detectedLanguage = state.detectedLanguage,
+                                isSummarizing = state.isSummarizingDocument,
+                                onSwitchToReflowText = { readerSubMode = ReaderSubMode.REFLOW_TEXT },
+                                onPreviousPage = {
+                                    if (safeCurrentIndex > 0) {
+                                        pendingPagerSync = true
+                                        activePageIndex = safeCurrentIndex - 1
+                                    }
+                                },
+                                onNextPage = {
+                                    if (safeCurrentIndex < pages.lastIndex) {
+                                        pendingPagerSync = true
+                                        activePageIndex = safeCurrentIndex + 1
+                                    }
+                                },
+                                onToggleReaderTheme = { viewModel.toggleReaderTheme() },
+                                onRunPageOcr = { mode -> viewModel.runOcrForPage(currentPage, mode) },
+                                onRunAllPagesOcr = { mode -> viewModel.runOcrForAllPages(mode) },
+                                onSummarizeDocument = { viewModel.summarizeDocumentWithAi() },
+                                onSentenceTap = { sentence, paragraph ->
+                                    viewModel.openSentenceSheet(sentence, paragraph)
+                                },
+                                onStartReadPage = { viewModel.startReadCurrentPage() },
+                                onStopTts = { viewModel.stopTts() },
+                                onNotify = { viewModel.notifyMessage(it) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        } else {
+                            ReaderPane(
+                                page = currentPage,
+                                pageIndex = safeCurrentIndex,
+                                totalPages = pages.size,
+                                paragraphs = state.currentPageParagraphs,
+                                fontSizeSp = state.settings.readerFontSizeSp,
+                                readerTheme = state.settings.readerTheme,
+                                defaultOcrMode = state.settings.defaultOcrMode,
+                                hasGeminiApiKey = state.settings.hasAnyVisionAiProvider,
+                                hasTextAiProvider = state.settings.hasAnyTextAiProvider,
+                                isOcrBusy = state.ocrProgress != null || state.busyMessage != null,
+                                englishStudyAddonEnabled = state.settings.englishStudyAddonEnabled,
+                                ttsState = state.ttsState,
+                                learningState = state.learningState,
+                                detectedLanguage = state.detectedLanguage,
+                                aiSummary = state.document?.aiSummary.orEmpty(),
+                                isSummarizing = state.isSummarizingDocument,
+                                summaryError = state.summaryError,
+                                onSummarizeDocument = { viewModel.summarizeDocumentWithAi() },
+                                onDismissSummaryError = { viewModel.clearSummaryError() },
+                                onOpenExportSheet = { showExportSheet = true },
+                                onSwitchToOriginalPage = { readerSubMode = ReaderSubMode.ORIGINAL_PAGE },
+                                onPreviousPage = {
+                                    if (safeCurrentIndex > 0) {
+                                        pendingPagerSync = true
+                                        activePageIndex = safeCurrentIndex - 1
+                                    }
+                                },
+                                onNextPage = {
+                                    if (safeCurrentIndex < pages.lastIndex) {
+                                        pendingPagerSync = true
+                                        activePageIndex = safeCurrentIndex + 1
+                                    }
+                                },
+                                onFontSizeChange = { viewModel.setReaderFontSize(it) },
+                                onToggleReaderTheme = { viewModel.toggleReaderTheme() },
+                                onRunPageOcr = { mode -> viewModel.runOcrForPage(currentPage, mode) },
+                                onRunAllPagesOcr = { mode -> viewModel.runOcrForAllPages(mode) },
+                                onEditParagraph = { paragraphId, newText ->
+                                    viewModel.updateParagraphText(paragraphId, newText)
+                                },
+                                onToggleBilingualMode = { viewModel.toggleBilingualMode() },
+                                onTranslateParagraph = { paragraphId, text ->
+                                    viewModel.translateParagraph(paragraphId, text)
+                                },
+                                onTranslatePage = { viewModel.translateCurrentPage() },
+                                onOpenSentenceSheet = { sentence, paragraph ->
+                                    viewModel.openSentenceSheet(sentence, paragraph)
+                                },
+                                onToggleSpeakParagraph = { item -> viewModel.toggleSpeakParagraph(item) },
+                                onStopTts = { viewModel.stopTts() },
+                                onCycleShadowingRepeat = { viewModel.cycleShadowingRepeat() },
+                                onNotify = { viewModel.notifyMessage(it) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     } else {
                         val currentPageParagraphEntities = remember(state.currentPageParagraphs) {
                             state.currentPageParagraphs.map { it.paragraph }
@@ -2071,7 +2126,12 @@ fun DocumentDetailScreen(
             onSelectShadowingPause = viewModel::setShadowingPause,
             onSaveVocab = { word, meaning, ipa, contextSentence ->
                 viewModel.saveVocabWord(word, meaning, ipa, contextSentence)
-            }
+            },
+            onSaveAllVocab = { suggestions, contextSentence ->
+                viewModel.saveAllSuggestedVocab(suggestions, contextSentence)
+            },
+            onPreviousSentence = { viewModel.navigateSentenceSheet(-1) },
+            onNextSentence = { viewModel.navigateSentenceSheet(1) }
         )
     }
 
@@ -2417,6 +2477,10 @@ fun DocumentDetailScreen(
             safDefaultFolderLabel = state.settings.safDefaultFolderLabel,
             hasSafDefaultFolder = state.settings.safDefaultTreeUri.isNotBlank(),
             cloudAccounts = state.settings.cloudAccounts,
+            hasBuildConfigCloudClientId = hasBuildConfigCloudClientId,
+            isCloudLoginBusy = isCloudLoginBusy,
+            onStartCloudOAuth = onStartCloudOAuth,
+            onSaveWebDavAccount = onSaveWebDavAccount,
             onSelectFormat = { format ->
                 showExportSheet = false
                 viewModel.exportDocument(format, state.settings.pdfQualityPreset)

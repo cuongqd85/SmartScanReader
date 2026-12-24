@@ -1401,11 +1401,11 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                         Text(
-                            text = "Tự động đặt tên file sau khi quét",
+                            text = "Tự động gợi ý tên file bằng OCR/AI sau khi quét",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Text(
-                            text = "Đọc tiêu đề/số hiệu trang 1 theo chuẩn 261221_QD_125_Phe duyet du an hoặc 261221_Hoa don dien luc thang 12.",
+                            text = "Mặc định tắt — sau khi quét app điền sẵn tiền tố YYMMDD- để bạn tự gõ nội dung chính xác. Bật nếu muốn thử đọc tiêu đề trang 1 tự động.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

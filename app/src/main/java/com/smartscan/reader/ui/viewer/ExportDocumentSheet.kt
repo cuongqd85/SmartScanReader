@@ -18,9 +18,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.CreateNewFolder
@@ -34,12 +36,16 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -52,6 +58,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,6 +79,7 @@ import com.smartscan.reader.domain.scanner.PdfExportOptions
 import com.smartscan.reader.domain.scanner.PdfMarginPreset
 import com.smartscan.reader.domain.scanner.PdfPageSizeMode
 import com.smartscan.reader.domain.scanner.PdfQualityPreset
+import com.smartscan.reader.ui.common.CloudQuickLoginDialog
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -85,6 +93,10 @@ fun ExportDocumentSheet(
     safDefaultFolderLabel: String = "",
     hasSafDefaultFolder: Boolean = false,
     cloudAccounts: List<CloudAccountConfig> = emptyList(),
+    hasBuildConfigCloudClientId: (CloudProviderType) -> Boolean = { false },
+    isCloudLoginBusy: Boolean = false,
+    onStartCloudOAuth: ((CloudProviderType, String) -> Unit)? = null,
+    onSaveWebDavAccount: ((serverUrl: String, username: String, rawPassword: String?, defaultFolder: String) -> Unit)? = null,
     onSelectFormat: (ExportFormat) -> Unit,
     onSelectFormatWithPreset: ((ExportFormat, PdfQualityPreset) -> Unit)? = null,
     onSelectFormatWithOptions: ((ExportFormat, PdfQualityPreset, PdfExportOptions) -> Unit)? = null,
@@ -105,6 +117,17 @@ fun ExportDocumentSheet(
     var pdfPassword by remember { mutableStateOf("") }
     var confirmPdfPassword by remember { mutableStateOf("") }
     var showPdfPassword by remember { mutableStateOf(false) }
+    var cloudSectionExpanded by remember { mutableStateOf(false) }
+    var loginTargetProvider by remember { mutableStateOf<CloudProviderType?>(null) }
+    var waitingWebDavClose by remember { mutableStateOf(false) }
+
+    LaunchedEffect(cloudAccounts, waitingWebDavClose) {
+        if (waitingWebDavClose && cloudAccounts.any { it.provider == CloudProviderType.WEBDAV && it.isConnected }) {
+            loginTargetProvider = null
+            waitingWebDavClose = false
+            cloudSectionExpanded = true
+        }
+    }
 
     val isPasswordReady = !passwordEnabled || (pdfPassword.isNotEmpty() && pdfPassword == confirmPdfPassword)
     val effectivePdfOptions = remember(pdfOptions, passwordEnabled, pdfPassword, isPasswordReady) {
@@ -429,84 +452,36 @@ fun ExportDocumentSheet(
                 }
             }
 
-            if (onSaveToSafDefault != null || onSaveViaSafPicker != null || onUploadToCloud != null) {
+            if (onSaveToSafDefault != null || onSaveViaSafPicker != null ||
+                onSaveCurrentPageToGallery != null || onSaveAllPagesToGallery != null ||
+                onSaveLongImageToGallery != null
+            ) {
                 HorizontalDivider()
                 Text(
-                    text = "Lưu lên Cloud / Thư mục máy",
+                    text = "1. Lưu vào máy",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold
                 )
                 onSaveToSafDefault?.let { callback ->
-                    ExportOptionCard(
-                        icon = Icons.Rounded.FolderOpen,
-                        title = "Lưu vào thư mục máy (SAF)",
-                        description = if (hasSafDefaultFolder) {
-                            "Lưu thẳng vào \"${safDefaultFolderLabel.ifBlank { "Thư mục đã chọn" }}\" — không hỏi lại."
-                        } else {
-                            "Chưa chọn thư mục mặc định trong Cài đặt."
-                        },
-                        enabled = isPasswordReady,
-                        onClick = { callback(qualityPreset, effectivePdfOptions) }
-                    )
+                    if (hasSafDefaultFolder) {
+                        ExportOptionCard(
+                            icon = Icons.Rounded.FolderOpen,
+                            title = "Lưu thẳng vào thư mục máy (SAF)",
+                            description = "Lưu 1 chạm vào \"${safDefaultFolderLabel.ifBlank { "Thư mục đã chọn" }}\" — không hỏi lại.",
+                            enabled = isPasswordReady,
+                            onClick = { callback(qualityPreset, effectivePdfOptions) }
+                        )
+                    }
                 }
                 onSaveViaSafPicker?.let { callback ->
                     ExportOptionCard(
                         icon = Icons.Rounded.CreateNewFolder,
-                        title = "Lưu qua bộ chọn tệp (Drive / OneDrive / Dropbox / Máy)",
-                        description = "Lớp 1 SAF — chọn thư mục bất kỳ trên máy hoặc app Cloud đã cài, không cần OAuth.",
+                        title = "Lưu PDF vào thư mục tùy chọn (SAF)",
+                        description = "Chọn thư mục bất kỳ trên máy hoặc app Cloud cài trên thiết bị.",
                         enabled = isPasswordReady,
                         onClick = { callback(qualityPreset, effectivePdfOptions) }
                     )
                 }
-                onUploadToCloud?.let { callback ->
-                    val connected = cloudAccounts.filter { it.isConnected }
-                    if (connected.isNotEmpty()) {
-                        connected.forEach { account ->
-                            ExportOptionCard(
-                                icon = Icons.Rounded.CloudDone,
-                                title = "Đẩy lên ${account.provider.displayName}",
-                                description = "Lớp 2 API • Tải nền vào \"${account.displayFolderLabel}\" (${qualityPreset.shortLabel}).",
-                                enabled = isPasswordReady,
-                                onClick = { callback(account.provider, qualityPreset, effectivePdfOptions) }
-                            )
-                        }
-                    } else {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CloudUpload,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Mẹo: Vào Cài đặt → Liên kết Cloud để bật đẩy thẳng 1 chạm lên Google Drive / OneDrive / Dropbox.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (onSaveCurrentPageToGallery != null || onSaveAllPagesToGallery != null ||
-                onShareLongImage != null || onSaveLongImageToGallery != null
-            ) {
-                HorizontalDivider()
-                Text(
-                    text = "Xuất ảnh JPG & Ảnh dài (Zalo)",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
                 onSaveCurrentPageToGallery?.let { callback ->
                     ExportOptionCard(
                         icon = Icons.Rounded.Image,
@@ -526,23 +501,6 @@ fun ExportDocumentSheet(
                             onClick = callback
                         )
                     }
-                }
-                onShareLongImage?.let { callback ->
-                    val effectivePages = pageCount.coerceAtMost(LongImageLayoutCalculator.MAX_PAGES_PER_LONG_IMAGE)
-                    val capNote = if (pageCount > LongImageLayoutCalculator.MAX_PAGES_PER_LONG_IMAGE) {
-                        " (gộp $effectivePages trang đầu)"
-                    } else {
-                        " ($effectivePages trang)"
-                    }
-                    ExportOptionCard(
-                        icon = Icons.Rounded.ViewAgenda,
-                        title = "Chia sẻ Ảnh dài (Zalo / Tin nhắn)",
-                        description = "Nối dọc các trang thành 1 ảnh JPG duy nhất có đường ngăn rõ$capNote — tiện gửi Zalo.",
-                        enabled = pageCount > 0,
-                        onClick = { callback(qualityPreset) }
-                    )
-                }
-                if (pageCount > 1) {
                     onSaveLongImageToGallery?.let { callback ->
                         ExportOptionCard(
                             icon = Icons.Rounded.SaveAlt,
@@ -557,10 +515,26 @@ fun ExportDocumentSheet(
 
             HorizontalDivider()
             Text(
-                text = "Chia sẻ tài liệu (PDF / Văn bản)",
+                text = "2. Chia sẻ (PDF / Ảnh dài / Văn bản)",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold
             )
+
+            onShareLongImage?.let { callback ->
+                val effectivePages = pageCount.coerceAtMost(LongImageLayoutCalculator.MAX_PAGES_PER_LONG_IMAGE)
+                val capNote = if (pageCount > LongImageLayoutCalculator.MAX_PAGES_PER_LONG_IMAGE) {
+                    " (gộp $effectivePages trang đầu)"
+                } else {
+                    " ($effectivePages trang)"
+                }
+                ExportOptionCard(
+                    icon = Icons.Rounded.ViewAgenda,
+                    title = "Chia sẻ Ảnh dài (Zalo / Tin nhắn)",
+                    description = "Nối dọc các trang thành 1 ảnh JPG duy nhất có đường ngăn rõ$capNote — tiện gửi Zalo.",
+                    enabled = pageCount > 0,
+                    onClick = { callback(qualityPreset) }
+                )
+            }
 
             if (!hasAnyOcr) {
                 Surface(
@@ -614,8 +588,195 @@ fun ExportDocumentSheet(
                     }
                 )
             }
+
+            if (onUploadToCloud != null) {
+                HorizontalDivider()
+                val connectedClouds = remember(cloudAccounts) { cloudAccounts.filter { it.isConnected } }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { cloudSectionExpanded = !cloudSectionExpanded }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = if (connectedClouds.isNotEmpty()) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = "3. Lưu vào Cloud",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = if (connectedClouds.isNotEmpty()) {
+                                            "Đã nhớ: ${connectedClouds.joinToString(", ") { it.provider.shortLabel }} • Bấm để đẩy ngay"
+                                        } else {
+                                            "Google Drive, OneDrive, Dropbox, WebDAV • Đăng nhập 1 lần nhớ phiên"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Icon(
+                                imageVector = if (cloudSectionExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = if (cloudSectionExpanded) "Thu gọn Cloud" else "Mở danh sách Cloud"
+                            )
+                        }
+
+                        AnimatedVisibility(visible = cloudSectionExpanded) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp)
+                                    .padding(bottom = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                CloudProviderType.entries.forEach { provider ->
+                                    val account = cloudAccounts.firstOrNull { it.provider == provider }
+                                        ?: CloudAccountConfig(provider = provider)
+                                    val isConnected = account.isConnected
+                                    val canQuickLogin = if (provider == CloudProviderType.WEBDAV) {
+                                        onSaveWebDavAccount != null
+                                    } else {
+                                        onStartCloudOAuth != null
+                                    }
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surface,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isConnected) {
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                            } else {
+                                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(enabled = !isConnected || isPasswordReady) {
+                                                if (isConnected) {
+                                                    onUploadToCloud(provider, qualityPreset, effectivePdfOptions)
+                                                } else if (canQuickLogin) {
+                                                    loginTargetProvider = provider
+                                                } else {
+                                                    onSaveViaSafPicker?.invoke(qualityPreset, effectivePdfOptions)
+                                                }
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = when {
+                                                    provider == CloudProviderType.WEBDAV -> Icons.Rounded.Storage
+                                                    isConnected -> Icons.Rounded.CloudDone
+                                                    else -> Icons.Rounded.CloudQueue
+                                                },
+                                                contentDescription = null,
+                                                tint = if (isConnected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = provider.displayName,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = if (isConnected) FontWeight.SemiBold else FontWeight.Normal
+                                                )
+                                                Text(
+                                                    text = if (isConnected) {
+                                                        "Đã nhớ phiên (${account.accountLabel.ifBlank { provider.shortLabel }}) → ${account.displayFolderLabel}"
+                                                    } else {
+                                                        "Chưa đăng nhập • Bấm để đăng nhập 1 lần"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (isConnected) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    }
+                                                )
+                                            }
+                                            if (isConnected) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ChevronRight,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            } else if (canQuickLogin) {
+                                                FilledTonalButton(
+                                                    onClick = { loginTargetProvider = provider },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Rounded.Login,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Đăng nhập", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(4.dp))
         }
+    }
+
+    loginTargetProvider?.let { targetProvider ->
+        val account = cloudAccounts.firstOrNull { it.provider == targetProvider }
+            ?: CloudAccountConfig(provider = targetProvider)
+        CloudQuickLoginDialog(
+            provider = targetProvider,
+            account = account,
+            hasBuildConfigClientId = hasBuildConfigCloudClientId(targetProvider),
+            isBusy = isCloudLoginBusy,
+            onStartOAuth = { clientId ->
+                onStartCloudOAuth?.invoke(targetProvider, clientId)
+                loginTargetProvider = null
+            },
+            onSaveWebDav = { url, user, pw, folder ->
+                waitingWebDavClose = true
+                onSaveWebDavAccount?.invoke(url, user, pw, folder)
+            },
+            onFallbackSafCloudPicker = onSaveViaSafPicker?.let { safCb ->
+                { safCb(qualityPreset, effectivePdfOptions) }
+            },
+            onDismiss = { loginTargetProvider = null }
+        )
     }
 }
 

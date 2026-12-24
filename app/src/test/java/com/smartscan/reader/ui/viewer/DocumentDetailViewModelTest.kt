@@ -21,6 +21,7 @@ import com.smartscan.reader.domain.export.ExportPageData
 import com.smartscan.reader.domain.ocr.OcrPageResult
 import com.smartscan.reader.domain.ocr.OcrRunner
 import com.smartscan.reader.domain.translate.HybridTranslationService
+import com.smartscan.reader.domain.translate.VocabSuggestion
 import com.smartscan.reader.domain.tts.OverlayInteractionMode
 import com.smartscan.reader.testutil.MainDispatcherRule
 import com.smartscan.reader.testutil.TestDocumentDao
@@ -189,6 +190,43 @@ class DocumentDetailViewModelTest {
                 }
             }
             assertFalse(closedOverlay.overlayEnabled)
+
+            // Kiểm thử mở câu trên trang, chuyển câu trước/sau và lưu nhanh hàng loạt sang Flashcard
+            val firstItem = vm.uiState.value.currentPageParagraphs.first()
+            vm.openSentenceSheet(firstItem.sentences.first(), firstItem, autoAnalyzeIfPossible = false)
+            val sheet1 = withContext(Dispatchers.Default.limitedParallelism(1)) {
+                withTimeout(5_000L) {
+                    vm.uiState.first { it.learningState.sentenceSheet?.sentence?.id == "s1" }
+                }
+            }.learningState.sentenceSheet!!
+            assertEquals(0, sheet1.sentenceIndex)
+            assertEquals(2, sheet1.totalSentences)
+
+            vm.navigateSentenceSheet(1)
+            val sheet2 = withContext(Dispatchers.Default.limitedParallelism(1)) {
+                withTimeout(5_000L) {
+                    vm.uiState.first { it.learningState.sentenceSheet?.sentence?.id == "s2" }
+                }
+            }.learningState.sentenceSheet!!
+            assertEquals(1, sheet2.sentenceIndex)
+
+            vm.saveAllSuggestedVocab(
+                suggestions = listOf(
+                    VocabSuggestion(word = "focus", meaning = "sự tập trung", ipa = "/ˈfoʊ.kəs/"),
+                    VocabSuggestion(word = "practice", meaning = "luyện tập", ipa = "/ˈpræk.tɪs/")
+                ),
+                contextSentence = "Practice every day."
+            )
+            withContext(Dispatchers.Default.limitedParallelism(1)) {
+                withTimeout(5_000L) {
+                    vm.uiState.first {
+                        it.learningState.savedWordsLower.contains("focus") &&
+                            it.learningState.savedWordsLower.contains("practice")
+                    }
+                }
+            }
+            assertTrue(vm.uiState.value.learningState.savedWordsLower.contains("focus"))
+            assertTrue(vm.uiState.value.learningState.savedWordsLower.contains("practice"))
         } finally {
             job.cancel()
             vmStore.clear()

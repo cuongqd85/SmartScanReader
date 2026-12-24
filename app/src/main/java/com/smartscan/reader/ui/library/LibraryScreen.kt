@@ -140,6 +140,10 @@ import java.util.UUID
 fun LibraryScreen(
     viewModel: LibraryViewModel,
     scannerHelper: DocumentScannerHelper,
+    hasBuildConfigCloudClientId: (CloudProviderType) -> Boolean = { false },
+    isCloudLoginBusy: Boolean = false,
+    onStartCloudOAuth: ((CloudProviderType, String) -> Unit)? = null,
+    onSaveWebDavAccount: ((serverUrl: String, username: String, rawPassword: String?, defaultFolder: String) -> Unit)? = null,
     onSelectionModeChanged: (Boolean) -> Unit = {},
     onOpenDocument: (documentId: String, autoTitled: Boolean, initialPageIndex: Int) -> Unit
 ) {
@@ -797,6 +801,10 @@ fun LibraryScreen(
             safDefaultFolderLabel = state.settings.safDefaultFolderLabel,
             hasSafDefaultFolder = state.settings.safDefaultTreeUri.isNotBlank(),
             cloudAccounts = state.settings.cloudAccounts,
+            hasBuildConfigClientId = hasBuildConfigCloudClientId,
+            isCloudLoginBusy = isCloudLoginBusy,
+            onStartCloudOAuth = onStartCloudOAuth,
+            onSaveWebDavAccount = onSaveWebDavAccount,
             onConfirm = { request -> viewModel.confirmPostScanSave(request) },
             onPickSafFolderFirst = { pickSafFolderLauncher.launch(null) },
             onDismissOpenViewer = { viewModel.dismissPostScanDraftAndOpen() }

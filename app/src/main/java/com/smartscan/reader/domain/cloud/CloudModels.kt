@@ -322,7 +322,7 @@ object CloudFileNameHelper {
             .removeSuffix(".PDF")
             .replace(INVALID_FILE_CHARS, " ")
             .replace(MULTI_SPACE, " ")
-            .trim(' ', '.', '_')
+            .trim(' ', '.', '_', '-')
             .take(maxBaseLength)
             .ifBlank { "SmartScan_Document" }
         val cleanSuffix = suffix.trim()

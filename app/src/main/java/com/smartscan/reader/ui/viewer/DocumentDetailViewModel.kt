@@ -53,6 +53,7 @@ import com.smartscan.reader.ui.common.PostScanOutputFormat
 import com.smartscan.reader.ui.common.PostScanSaveCoordinator
 import com.smartscan.reader.ui.common.PreparedPdfExport
 import com.smartscan.reader.domain.translate.SentenceExplanation
+import com.smartscan.reader.domain.translate.VocabSuggestion
 import com.smartscan.reader.domain.translate.WordLookupResult
 import com.smartscan.reader.domain.tts.EnglishTtsManager
 import com.smartscan.reader.domain.tts.OverlayInteractionMode
@@ -63,6 +64,7 @@ import com.smartscan.reader.domain.tts.TtsAccent
 import com.smartscan.reader.domain.tts.TtsIssueType
 import com.smartscan.reader.domain.tts.TtsPlaybackState
 import com.smartscan.reader.domain.viewer.OverlayCoordinateCalculator
+import com.smartscan.reader.domain.viewer.SentenceOverlayMapper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -87,6 +89,8 @@ data class SentenceSheetUiState(
     val sentence: SentenceEntity,
     val paragraphId: String,
     val paragraphText: String,
+    val sentenceIndex: Int = 0,
+    val totalSentences: Int = 0,
     val translatedText: String? = null,
     val translationProviderLabel: String? = null,
     val isTranslating: Boolean = false,
@@ -1022,7 +1026,11 @@ class DocumentDetailViewModel(
         }
     }
 
-    fun openSentenceSheet(sentence: SentenceEntity, paragraph: ParagraphWithSentences) {
+    fun openSentenceSheet(
+        sentence: SentenceEntity,
+        paragraph: ParagraphWithSentences,
+        autoAnalyzeIfPossible: Boolean = true
+    ) {
         activeSentenceTranslateJob?.cancel()
         activeExplainJob?.cancel()
         activeWordLookupJob?.cancel()
@@ -1030,6 +1038,10 @@ class DocumentDetailViewModel(
         val parsedExplanation = translationRepository.parseExplanationJson(sentence.explanationJson)
         val initialTranslation = sentence.translatedText?.takeIf { it.isNotBlank() }
             ?: parsedExplanation?.translation?.takeIf { it.isNotBlank() }
+        val position = SentenceOverlayMapper.findSentencePosition(
+            paragraphs = uiState.value.currentPageParagraphs,
+            sentenceId = sentence.id
+        )
 
         learningState.update {
             it.copy(
@@ -1037,6 +1049,8 @@ class DocumentDetailViewModel(
                     sentence = sentence,
                     paragraphId = paragraph.paragraph.id,
                     paragraphText = paragraph.paragraph.text,
+                    sentenceIndex = position?.first ?: 0,
+                    totalSentences = position?.second ?: 0,
                     translatedText = initialTranslation,
                     translationProviderLabel = if (initialTranslation != null) "Đã lưu" else null,
                     isTranslating = initialTranslation == null,
@@ -1048,6 +1062,35 @@ class DocumentDetailViewModel(
         if (initialTranslation == null) {
             translateSelectedSentence(forceRefresh = false)
         }
+        val shouldAutoAnalyze = autoAnalyzeIfPossible &&
+            parsedExplanation == null &&
+            uiState.value.settings.hasAnyTextAiProvider &&
+            uiState.value.detectedLanguage != DocumentLanguage.VI
+        if (shouldAutoAnalyze) {
+            explainSelectedSentence(forceRefresh = false)
+        }
+    }
+
+    fun navigateSentenceSheet(delta: Int) {
+        val currentId = learningState.value.sentenceSheet?.sentence?.id ?: return
+        val next = SentenceOverlayMapper.findAdjacentSentence(
+            paragraphs = uiState.value.currentPageParagraphs,
+            currentSentenceId = currentId,
+            delta = delta
+        ) ?: return
+        openSentenceSheet(next.first, next.second, autoAnalyzeIfPossible = true)
+    }
+
+    fun startReadCurrentPage() {
+        val paragraphs = uiState.value.currentPageParagraphs
+        val first = paragraphs.firstOrNull { it.paragraph.text.isNotBlank() } ?: return
+        val allSentences = SentenceOverlayMapper.flattenSentences(paragraphs).map { it.first }
+        ttsManager.speakParagraph(
+            paragraphId = first.paragraph.id,
+            sentences = allSentences,
+            fallbackText = OcrRepository.buildPageText(paragraphs),
+            rateOverride = uiState.value.settings.ttsSpeed
+        )
     }
 
     fun dismissSentenceSheet() {
@@ -1230,11 +1273,58 @@ class DocumentDetailViewModel(
                 contextSentence = contextSentence,
                 documentId = documentId
             ).onSuccess { saved ->
-                _events.send(DocumentDetailEvent.ShowMessage("Đã lưu \"${saved.word}\" vào Sổ tay từ vựng"))
+                val addonUnlocked = ensureEnglishAddonEnabledForFlashcard()
+                val suffix = if (addonUnlocked) " • Đã mở tab Học TA để ôn tập" else ""
+                _events.send(DocumentDetailEvent.ShowMessage("Đã thêm \"${saved.word}\" vào Flashcard$suffix"))
             }.onFailure { err ->
                 _events.send(DocumentDetailEvent.ShowMessage(err.message ?: "Không thể lưu từ vựng."))
             }
         }
+    }
+
+    fun saveAllSuggestedVocab(
+        suggestions: List<VocabSuggestion>,
+        contextSentence: String
+    ) {
+        val savedLower = learningState.value.savedWordsLower
+        val unsaved = suggestions.filter { item ->
+            item.word.isNotBlank() &&
+                item.meaning.isNotBlank() &&
+                !savedLower.contains(item.word.trim().lowercase())
+        }
+        if (unsaved.isEmpty()) {
+            notifyMessage("Tất cả từ gợi ý trong câu này đã có trong Flashcard.")
+            return
+        }
+        viewModelScope.launch {
+            var added = 0
+            unsaved.forEach { item ->
+                val res = vocabRepository.saveWord(
+                    word = item.word,
+                    meaning = item.meaning,
+                    ipa = item.ipa,
+                    contextSentence = contextSentence,
+                    documentId = documentId
+                )
+                if (res.isSuccess) added++
+            }
+            if (added > 0) {
+                val addonUnlocked = ensureEnglishAddonEnabledForFlashcard()
+                val suffix = if (addonUnlocked) " • Đã mở tab Học TA để ôn tập" else ""
+                _events.send(DocumentDetailEvent.ShowMessage("Đã thêm $added từ mới vào Flashcard$suffix"))
+            } else {
+                _events.send(DocumentDetailEvent.ShowMessage("Không thể lưu danh sách từ mới vào Flashcard."))
+            }
+        }
+    }
+
+    private suspend fun ensureEnglishAddonEnabledForFlashcard(): Boolean {
+        val current = settingsDataStore.getSettings()
+        if (!current.englishStudyAddonEnabled) {
+            settingsDataStore.setEnglishStudyAddonEnabled(true)
+            return true
+        }
+        return false
     }
 
     fun speakSentence(sentence: SentenceEntity, paragraphId: String, slow: Boolean = false) {

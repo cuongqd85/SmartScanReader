@@ -277,13 +277,19 @@ class LibraryViewModel(
                     settings?.autoEnhanceTextOnImport == true -> PageFilter.SHARP_TEXT
                     else -> settings?.defaultPageFilter ?: PageFilter.ORIGINAL
                 }
-            val autoNameEnabled = settings?.autoNameAfterScan ?: true
+            val autoNameEnabled = settings?.autoNameAfterScan ?: false
             val targetFolder = selectedFolder.value
                 ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
                 .orEmpty()
+            val promptSave = settings?.promptSaveDestinationAfterScan ?: true
+            val initialTitle = if (promptSave && !autoNameEnabled) {
+                FormatUtils.formatScanDatePrefix()
+            } else {
+                FormatUtils.finalizeScanTitle(FormatUtils.formatScanDatePrefix())
+            }
 
             val result = repository.saveScannedDocument(
-                title = FormatUtils.formatDateTimeTitle("Scan"),
+                title = initialTitle,
                 pageStreamProviders = scanResult.pageUris.map { uri ->
                     { contentResolver.openInputStream(uri) }
                 },
@@ -481,8 +487,15 @@ class LibraryViewModel(
                     ?.takeUnless { it == FOLDER_FILTER_UNCATEGORIZED }
                     .orEmpty()
                 val qualityPreset = settings?.pdfQualityPreset ?: PdfQualityPreset.STANDARD
+                val autoNameEnabled = settings?.autoNameAfterScan ?: false
+                val promptSave = settings?.promptSaveDestinationAfterScan ?: true
+                val initialBookTitle = if (promptSave && !autoNameEnabled) {
+                    FormatUtils.formatScanDatePrefix()
+                } else {
+                    FormatUtils.finalizeScanTitle(FormatUtils.formatScanDatePrefix())
+                }
                 val result = repository.saveBookSpreadDocument(
-                    title = FormatUtils.formatDateTimeTitle("Sach"),
+                    title = initialBookTitle,
                     spreadFiles = spreadFiles,
                     options = options,
                     folderName = targetFolder,
@@ -497,7 +510,7 @@ class LibraryViewModel(
                     var usedSmartTitle = false
                     var suggestedTitles: List<String> = emptyList()
                     var suggestedFolder = ""
-                    if ((settings?.autoNameAfterScan ?: true) && doc.coverImagePath.isNotBlank()) {
+                    if (autoNameEnabled && doc.coverImagePath.isNotBlank()) {
                         busyMessage.value = "Đang đọc tiêu đề trang 1..."
                         val coverFile = File(doc.coverImagePath)
                         val namingOptions = TitleNamingOptions(
@@ -862,7 +875,15 @@ class LibraryViewModel(
     fun dismissPostScanDraftAndOpen() {
         val draft = postScanDraft.value ?: return
         postScanDraft.value = null
-        _events.trySend(LibraryEvent.OpenDocument(draft.document.id, autoTitled = draft.autoTitled))
+        if (FormatUtils.isBareScanDatePrefix(draft.document.title)) {
+            val finalized = FormatUtils.finalizeScanTitle(draft.document.title, draft.document.createdAt)
+            viewModelScope.launch {
+                repository.renameDocument(draft.document.id, finalized)
+                _events.send(LibraryEvent.OpenDocument(draft.document.id, autoTitled = draft.autoTitled))
+            }
+        } else {
+            _events.trySend(LibraryEvent.OpenDocument(draft.document.id, autoTitled = draft.autoTitled))
+        }
     }
 
     fun confirmPostScanSave(request: PostScanSaveRequest) {

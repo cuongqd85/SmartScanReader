@@ -100,6 +100,10 @@ import kotlinx.coroutines.launch
 fun VocabScreen(
     viewModel: VocabViewModel,
     scannerHelper: DocumentScannerHelper? = null,
+    hasBuildConfigCloudClientId: (com.smartscan.reader.domain.cloud.CloudProviderType) -> Boolean = { false },
+    isCloudLoginBusy: Boolean = false,
+    onStartCloudOAuth: ((com.smartscan.reader.domain.cloud.CloudProviderType, String) -> Unit)? = null,
+    onSaveWebDavAccount: ((serverUrl: String, username: String, rawPassword: String?, defaultFolder: String) -> Unit)? = null,
     onOpenDocument: (documentId: String, openReader: Boolean) -> Unit = { _, _ -> }
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -433,6 +437,10 @@ fun VocabScreen(
             safDefaultFolderLabel = state.settings.safDefaultFolderLabel,
             hasSafDefaultFolder = state.settings.safDefaultTreeUri.isNotBlank(),
             cloudAccounts = state.settings.cloudAccounts,
+            hasBuildConfigClientId = hasBuildConfigCloudClientId,
+            isCloudLoginBusy = isCloudLoginBusy,
+            onStartCloudOAuth = onStartCloudOAuth,
+            onSaveWebDavAccount = onSaveWebDavAccount,
             onConfirm = viewModel::confirmPostScanSave,
             onPickSafFolderFirst = { safTreeLauncher.launch(null) },
             onDismissOpenViewer = viewModel::dismissPostScanDraftAndOpen

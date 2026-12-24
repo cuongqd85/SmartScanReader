@@ -314,7 +314,7 @@ fun IncomingShareSheet(
 
             is IncomingSharePayload.Batch -> {
                 var imageTitleDraft by remember(payload.sessionId) {
-                    mutableStateOf(FormatUtils.formatDateTimeTitle("Share"))
+                    mutableStateOf(FormatUtils.formatScanDatePrefix())
                 }
                 var autoEnhance by remember(payload.sessionId) { mutableStateOf(defaultAutoEnhance) }
 
@@ -463,7 +463,7 @@ fun IncomingShareSheet(
                         Button(
                             onClick = {
                                 onConfirmBatch(
-                                    imageTitleDraft.trim().ifEmpty { FormatUtils.formatDateTimeTitle("Share") },
+                                    FormatUtils.finalizeScanTitle(imageTitleDraft),
                                     autoEnhance
                                 )
                             },
@@ -478,8 +478,7 @@ fun IncomingShareSheet(
 
             is IncomingSharePayload.Images -> {
                 val initialTitle = remember(payload.sessionId) {
-                    if (payload.items.size == 1) payload.items.first().displayName
-                    else FormatUtils.formatDateTimeTitle("Share")
+                    FormatUtils.formatScanDatePrefix()
                 }
                 var titleDraft by remember(payload.sessionId) { mutableStateOf(initialTitle) }
                 var titleEdited by remember(payload.sessionId) { mutableStateOf(false) }

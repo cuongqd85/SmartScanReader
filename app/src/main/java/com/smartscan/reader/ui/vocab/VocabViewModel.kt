@@ -536,8 +536,13 @@ class VocabViewModel(
             val settings = settingsDataStore.getSettings()
             val filter = if (settings.autoEnhanceTextOnImport) PageFilter.SHARP_TEXT else settings.defaultPageFilter
             busyMessage.value = "Đang nhập ảnh bài học..."
+            val initialTitle = if (settings.promptSaveDestinationAfterScan && !settings.autoNameAfterScan) {
+                FormatUtils.formatScanDatePrefix()
+            } else {
+                FormatUtils.finalizeScanTitle(FormatUtils.formatScanDatePrefix())
+            }
             val result = docRepo.saveScannedDocument(
-                title = FormatUtils.formatDateTimeTitle("English"),
+                title = initialTitle,
                 pageStreamProviders = imageUris.map { uri -> { contentResolver.openInputStream(uri) } },
                 folderName = TextLessonPlanner.DEFAULT_ENGLISH_FOLDER,
                 initialFilter = filter,
@@ -566,8 +571,13 @@ class VocabViewModel(
             val settings = settingsDataStore.getSettings()
             val filter = if (settings.autoEnhanceTextOnImport) PageFilter.SHARP_TEXT else settings.defaultPageFilter
             busyMessage.value = "Đang lưu trang sách tiếng Anh..."
+            val initialTitle = if (settings.promptSaveDestinationAfterScan && !settings.autoNameAfterScan) {
+                FormatUtils.formatScanDatePrefix()
+            } else {
+                FormatUtils.finalizeScanTitle(FormatUtils.formatScanDatePrefix())
+            }
             val result = docRepo.saveScannedDocument(
-                title = FormatUtils.formatDateTimeTitle("English"),
+                title = initialTitle,
                 pageStreamProviders = scanResult.pageUris.map { uri -> { contentResolver.openInputStream(uri) } },
                 pdfStreamProvider = scanResult.pdfUri?.let { uri -> { contentResolver.openInputStream(uri) } },
                 folderName = TextLessonPlanner.DEFAULT_ENGLISH_FOLDER,
@@ -690,9 +700,19 @@ class VocabViewModel(
     fun dismissPostScanDraftAndOpen() {
         val draft = postScanDraft.value ?: return
         postScanDraft.value = null
-        _events.trySend(
-            VocabEvent.OpenDocument(draft.document.id, openReader = false, autoTitled = draft.autoTitled)
-        )
+        if (FormatUtils.isBareScanDatePrefix(draft.document.title)) {
+            val finalized = FormatUtils.finalizeScanTitle(draft.document.title, draft.document.createdAt)
+            viewModelScope.launch {
+                documentRepository?.renameDocument(draft.document.id, finalized)
+                _events.send(
+                    VocabEvent.OpenDocument(draft.document.id, openReader = false, autoTitled = draft.autoTitled)
+                )
+            }
+        } else {
+            _events.trySend(
+                VocabEvent.OpenDocument(draft.document.id, openReader = false, autoTitled = draft.autoTitled)
+            )
+        }
     }
 
     fun confirmPostScanSave(request: PostScanSaveRequest) {

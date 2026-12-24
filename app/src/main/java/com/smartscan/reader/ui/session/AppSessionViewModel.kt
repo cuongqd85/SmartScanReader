@@ -1,5 +1,6 @@
 package com.smartscan.reader.ui.session
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -17,8 +18,10 @@ import com.smartscan.reader.data.repository.OcrRepository
 import com.smartscan.reader.data.repository.VocabRepository
 import com.smartscan.reader.domain.ai.AiDocumentNamingService
 import com.smartscan.reader.domain.cloud.CloudConnectorRegistry
+import com.smartscan.reader.domain.cloud.CloudProviderType
 import com.smartscan.reader.domain.cloud.CloudUploadEvent
 import com.smartscan.reader.domain.cloud.CloudUploadManager
+import com.smartscan.reader.domain.cloud.OAuthPkceHelper
 import com.smartscan.reader.domain.cloud.SafStorageConnector
 import com.smartscan.reader.domain.onboarding.OnboardingDecision
 import com.smartscan.reader.domain.onboarding.OnboardingResolver
@@ -64,7 +67,8 @@ data class AppSessionUiState(
     val sharePostScanDraft: PostScanSaveDraft? = null,
     val showOnboardingDialog: Boolean = false,
     val autoUpdateInfo: AppUpdateInfo? = null,
-    val autoDownloadState: UpdateDownloadState = UpdateDownloadState.Idle
+    val autoDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
+    val isCloudAuthBusy: Boolean = false
 )
 
 sealed interface AppSessionEvent {
@@ -817,12 +821,28 @@ class AppSessionViewModel(
     fun dismissSharePostScanDraft() {
         val draft = _uiState.value.sharePostScanDraft ?: return
         _uiState.update { it.copy(sharePostScanDraft = null) }
-        _events.trySend(
-            AppSessionEvent.NavigateToDocument(
-                documentId = draft.document.id,
-                autoTitled = draft.autoTitled
+        if (com.smartscan.reader.ui.common.FormatUtils.isBareScanDatePrefix(draft.document.title)) {
+            val finalized = com.smartscan.reader.ui.common.FormatUtils.finalizeScanTitle(
+                draft.document.title,
+                draft.document.createdAt
             )
-        )
+            viewModelScope.launch {
+                documentRepository.renameDocument(draft.document.id, finalized)
+                _events.send(
+                    AppSessionEvent.NavigateToDocument(
+                        documentId = draft.document.id,
+                        autoTitled = draft.autoTitled
+                    )
+                )
+            }
+        } else {
+            _events.trySend(
+                AppSessionEvent.NavigateToDocument(
+                    documentId = draft.document.id,
+                    autoTitled = draft.autoTitled
+                )
+            )
+        }
     }
 
     fun handleShareSafCreateResult(uri: Uri?) {
@@ -922,6 +942,82 @@ class AppSessionViewModel(
 
     fun postMessage(message: String) {
         _events.trySend(AppSessionEvent.ShowMessage(message))
+    }
+
+    fun hasBuildConfigCloudClientId(provider: CloudProviderType): Boolean {
+        return cloudConnectorRegistry.hasBuildConfigClientId(provider)
+    }
+
+    fun startCloudOAuth(context: Context, provider: CloudProviderType, byokClientId: String) {
+        if (_uiState.value.isCloudAuthBusy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCloudAuthBusy = true) }
+            try {
+                val res = cloudConnectorRegistry.beginOAuth(
+                    provider = provider,
+                    byokClientIdOverride = byokClientId.trim().takeIf { it.isNotEmpty() }
+                )
+                res.onSuccess { pkce ->
+                    OAuthPkceHelper.openAuthorizationInBrowser(context, pkce.authorizationUrl)
+                        .onSuccess {
+                            _events.send(
+                                AppSessionEvent.ShowMessage(
+                                    "Đang mở đăng nhập ${provider.displayName}. Sau khi đồng ý sẽ tự nhớ phiên."
+                                )
+                            )
+                        }
+                        .onFailure { err ->
+                            _events.send(
+                                AppSessionEvent.ShowMessage(
+                                    err.message ?: "Không mở được trình duyệt đăng nhập ${provider.displayName}."
+                                )
+                            )
+                        }
+                }.onFailure { err ->
+                    _events.send(
+                        AppSessionEvent.ShowMessage(
+                            err.message ?: "Không thể khởi tạo đăng nhập ${provider.displayName}."
+                        )
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isCloudAuthBusy = false) }
+            }
+        }
+    }
+
+    fun saveWebDavAccount(
+        serverUrl: String,
+        username: String,
+        rawPassword: String?,
+        defaultFolder: String
+    ) {
+        if (_uiState.value.isCloudAuthBusy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCloudAuthBusy = true) }
+            try {
+                cloudConnectorRegistry.saveAndVerifyWebDavAccount(
+                    serverUrl = serverUrl,
+                    username = username,
+                    rawPassword = rawPassword,
+                    defaultFolderName = defaultFolder
+                ).onSuccess { acc ->
+                    _events.send(
+                        AppSessionEvent.ShowMessage(
+                            "Đã đăng nhập & nhớ phiên WebDAV (${acc.accountLabel}) → ${acc.displayFolderLabel}"
+                        )
+                    )
+                }.onFailure { err ->
+                    _events.send(
+                        AppSessionEvent.ShowMessage(
+                            err.message ?: "Không thể kết nối máy chủ WebDAV."
+                        )
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isCloudAuthBusy = false) }
+            }
+        }
     }
 
     private data class NamingOutcome(

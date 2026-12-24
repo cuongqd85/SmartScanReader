@@ -106,7 +106,7 @@ data class AppSettings(
     val aiVoiceModel: String = SettingsDataStore.DEFAULT_AI_VOICE_MODEL,
     val aiVoiceEndpoint: String = "",
     val readerFontSizeSp: Float = SettingsDataStore.DEFAULT_READER_FONT_SIZE_SP,
-    val autoNameAfterScan: Boolean = true,
+    val autoNameAfterScan: Boolean = false,
     val namingStripAccents: Boolean = true,
     val namingPreferDocumentDate: Boolean = true,
     val namingUseAiWhenAvailable: Boolean = true,
@@ -278,7 +278,7 @@ class SettingsDataStore(
                 aiVoiceEndpoint = prefs[KEY_AI_VOICE_ENDPOINT].orEmpty().trim(),
                 readerFontSizeSp = (prefs[KEY_READER_FONT_SIZE_SP] ?: DEFAULT_READER_FONT_SIZE_SP)
                     .coerceIn(MIN_READER_FONT_SIZE_SP, MAX_READER_FONT_SIZE_SP),
-                autoNameAfterScan = prefs[KEY_AUTO_NAME_AFTER_SCAN] ?: true,
+                autoNameAfterScan = prefs[KEY_AUTO_NAME_AFTER_SCAN] ?: false,
                 namingStripAccents = prefs[KEY_NAMING_STRIP_ACCENTS] ?: true,
                 namingPreferDocumentDate = prefs[KEY_NAMING_PREFER_DOC_DATE] ?: true,
                 namingUseAiWhenAvailable = prefs[KEY_NAMING_USE_AI] ?: true,

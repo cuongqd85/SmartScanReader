@@ -249,6 +249,12 @@ fun AppNavGraph(
                     LibraryScreen(
                         viewModel = vm,
                         scannerHelper = container.documentScannerHelper,
+                        hasBuildConfigCloudClientId = sessionViewModel::hasBuildConfigCloudClientId,
+                        isCloudLoginBusy = sessionState.isCloudAuthBusy,
+                        onStartCloudOAuth = { provider, clientId ->
+                            sessionViewModel.startCloudOAuth(context, provider, clientId)
+                        },
+                        onSaveWebDavAccount = sessionViewModel::saveWebDavAccount,
                         onSelectionModeChanged = { isLibrarySelectionMode = it },
                         onOpenDocument = { docId, autoTitled, initialPageIndex ->
                             navController.navigate(
@@ -284,6 +290,12 @@ fun AppNavGraph(
                     VocabScreen(
                         viewModel = vm,
                         scannerHelper = container.documentScannerHelper,
+                        hasBuildConfigCloudClientId = sessionViewModel::hasBuildConfigCloudClientId,
+                        isCloudLoginBusy = sessionState.isCloudAuthBusy,
+                        onStartCloudOAuth = { provider, clientId ->
+                            sessionViewModel.startCloudOAuth(context, provider, clientId)
+                        },
+                        onSaveWebDavAccount = sessionViewModel::saveWebDavAccount,
                         onOpenDocument = { docId, openReader ->
                             navController.navigate(
                                 Routes.documentDetail(
@@ -371,6 +383,12 @@ fun AppNavGraph(
                         autoTitledOnOpen = autoTitled,
                         initialPageIndex = initialPageIndex,
                         openReaderOnOpen = openReader,
+                        hasBuildConfigCloudClientId = sessionViewModel::hasBuildConfigCloudClientId,
+                        isCloudLoginBusy = sessionState.isCloudAuthBusy,
+                        onStartCloudOAuth = { provider, clientId ->
+                            sessionViewModel.startCloudOAuth(context, provider, clientId)
+                        },
+                        onSaveWebDavAccount = sessionViewModel::saveWebDavAccount,
                         onOpenDocument = { newDocId ->
                             navController.navigate(Routes.documentDetail(documentId = newDocId))
                         },
@@ -418,6 +436,12 @@ fun AppNavGraph(
             safDefaultFolderLabel = appSettings.safDefaultFolderLabel,
             hasSafDefaultFolder = appSettings.safDefaultTreeUri.isNotBlank(),
             cloudAccounts = appSettings.cloudAccounts,
+            hasBuildConfigClientId = sessionViewModel::hasBuildConfigCloudClientId,
+            isCloudLoginBusy = sessionState.isCloudAuthBusy,
+            onStartCloudOAuth = { provider, clientId ->
+                sessionViewModel.startCloudOAuth(context, provider, clientId)
+            },
+            onSaveWebDavAccount = sessionViewModel::saveWebDavAccount,
             onConfirm = sessionViewModel::confirmSharePostScanSave,
             onPickSafFolderFirst = { shareSafTreeLauncher.launch(null) },
             onDismissOpenViewer = sessionViewModel::dismissSharePostScanDraft

@@ -61,7 +61,12 @@ class PostScanSaveCoordinator(
         onProgress: (String) -> Unit
     ): PostScanExecutionOutcome {
         var doc = request.document
-        val cleanTitle = request.finalTitle.trim().ifBlank { doc.title }
+        val rawFinalTitle = request.finalTitle.trim()
+        val cleanTitle = if (rawFinalTitle.isBlank() || FormatUtils.isBareScanDatePrefix(rawFinalTitle)) {
+            FormatUtils.finalizeScanTitle(rawFinalTitle.ifBlank { doc.title }, doc.createdAt)
+        } else {
+            rawFinalTitle
+        }
         if (cleanTitle != doc.title) {
             documentRepository.renameDocument(doc.id, cleanTitle).getOrThrow()
             doc = doc.copy(title = cleanTitle)

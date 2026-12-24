@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,6 +20,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -27,15 +30,20 @@ import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,6 +58,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,8 +67,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,6 +90,13 @@ sealed interface PostScanDestination {
     data object SafCreateDocument : PostScanDestination
     data class DirectCloud(val provider: CloudProviderType) : PostScanDestination
     data object ShareNow : PostScanDestination
+}
+
+private enum class SaveOptionGroup {
+    DEVICE,
+    SHARE,
+    APP,
+    CLOUD
 }
 
 data class PostScanSaveDraft(
@@ -102,8 +120,10 @@ data class PostScanSaveRequest(
 )
 
 /**
- * Hộp thoại "Hoàn tất & Đề xuất lưu tùy chọn" hiển thị ngay sau khi Scan / Import / Share.
- * Cho phép chỉnh nhanh tên (kèm chip gợi ý AI), thư mục, định dạng PDF, mức nén và đích lưu 2 lớp.
+ * Hộp thoại "Hoàn tất & Chọn nơi lưu" hiển thị ngay sau khi Scan / Import / Share.
+ * - Tên mặc định `YYMMDD-` đặt sẵn con trỏ ở cuối để người dùng tự gõ nội dung nhanh.
+ * - Thứ tự đề xuất lưu rõ ràng: 1. Lưu vào máy → 2. Share → 3. Lưu vào App → 4. Lưu vào Cloud
+ *   (ấn vào Cloud sẽ mở danh sách Google Drive, OneDrive, Dropbox, WebDAV kèm đăng nhập 1 lần nhớ phiên).
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -113,12 +133,24 @@ fun PostScanSaveSheet(
     safDefaultFolderLabel: String,
     hasSafDefaultFolder: Boolean,
     cloudAccounts: List<CloudAccountConfig>,
+    hasBuildConfigClientId: (CloudProviderType) -> Boolean = { false },
+    isCloudLoginBusy: Boolean = false,
+    onStartCloudOAuth: ((CloudProviderType, String) -> Unit)? = null,
+    onSaveWebDavAccount: ((serverUrl: String, username: String, rawPassword: String?, defaultFolder: String) -> Unit)? = null,
     onConfirm: (PostScanSaveRequest) -> Unit,
     onPickSafFolderFirst: () -> Unit,
     onDismissOpenViewer: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var titleDraft by remember(draft.document.id) { mutableStateOf(draft.document.title) }
+    var titleFieldValue by remember(draft.document.id) {
+        val initial = draft.document.title
+        mutableStateOf(
+            TextFieldValue(
+                text = initial,
+                selection = TextRange(initial.length)
+            )
+        )
+    }
     var selectedFolder by remember(draft.document.id) {
         mutableStateOf(
             draft.document.folderName.ifBlank { draft.suggestedFolder.trim() }
@@ -126,13 +158,53 @@ fun PostScanSaveSheet(
     }
     var outputFormat by remember(draft.document.id) { mutableStateOf(PostScanOutputFormat.ORIGINAL_PDF) }
     var qualityPreset by remember(draft.document.id) { mutableStateOf(draft.initialQualityPreset) }
-    var destination by remember(draft.document.id) { mutableStateOf<PostScanDestination>(PostScanDestination.AppOnly) }
+    var destination by remember(draft.document.id) {
+        mutableStateOf<PostScanDestination>(
+            if (hasSafDefaultFolder) PostScanDestination.SafDefaultFolder else PostScanDestination.AppOnly
+        )
+    }
+    var cloudExpanded by remember(draft.document.id) { mutableStateOf(false) }
+    var loginTargetProvider by remember(draft.document.id) { mutableStateOf<CloudProviderType?>(null) }
+    var waitingConnectProvider by remember(draft.document.id) { mutableStateOf<CloudProviderType?>(null) }
+    var waitingSafPick by remember(draft.document.id) { mutableStateOf(false) }
+
     var passwordEnabled by remember(draft.document.id) { mutableStateOf(false) }
     var pdfPassword by remember(draft.document.id) { mutableStateOf("") }
     var confirmPdfPassword by remember(draft.document.id) { mutableStateOf("") }
     var showPdfPassword by remember(draft.document.id) { mutableStateOf(false) }
 
+    // Tự động chọn dịch vụ Cloud ngay khi người dùng vừa hoàn tất đăng nhập 1 lần.
+    LaunchedEffect(cloudAccounts, waitingConnectProvider) {
+        val target = waitingConnectProvider ?: return@LaunchedEffect
+        val connected = cloudAccounts.firstOrNull { it.provider == target }?.isConnected == true
+        if (connected) {
+            destination = PostScanDestination.DirectCloud(target)
+            cloudExpanded = true
+            loginTargetProvider = null
+            waitingConnectProvider = null
+        }
+    }
+
+    // Tự động chọn "Thư mục đã nhớ" ngay sau khi chọn thư mục máy SAF.
+    LaunchedEffect(hasSafDefaultFolder, waitingSafPick) {
+        if (waitingSafPick && hasSafDefaultFolder) {
+            destination = PostScanDestination.SafDefaultFolder
+            waitingSafPick = false
+        }
+    }
+
+    val activeGroup = when (destination) {
+        PostScanDestination.SafDefaultFolder,
+        PostScanDestination.SafCreateDocument -> SaveOptionGroup.DEVICE
+        PostScanDestination.ShareNow -> SaveOptionGroup.SHARE
+        PostScanDestination.AppOnly -> SaveOptionGroup.APP
+        is PostScanDestination.DirectCloud -> SaveOptionGroup.CLOUD
+    }
+
     val isPasswordValid = !passwordEnabled || (pdfPassword.isNotEmpty() && pdfPassword == confirmPdfPassword)
+    val connectedClouds = remember(cloudAccounts) { cloudAccounts.filter { it.isConnected } }
+    val titleText = titleFieldValue.text
+    val isBarePrefix = FormatUtils.isBareScanDatePrefix(titleText)
 
     val folderOptions = remember(existingFolders, draft.suggestedFolder) {
         buildList {
@@ -175,7 +247,7 @@ fun PostScanSaveSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Đã lưu bản gốc vào App (${draft.document.pageCount} trang). Tùy chọn đặt tên hoặc đẩy ra ngoài:",
+                        text = "Đã tạo tài liệu ${draft.document.pageCount} trang. Nhập tên nội dung và chọn nơi lưu:",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -200,7 +272,9 @@ fun PostScanSaveSheet(
                             imageVector = Icons.Rounded.AutoAwesome,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp).padding(top = 1.dp)
+                            modifier = Modifier
+                                .size(16.dp)
+                                .padding(top = 1.dp)
                         )
                         Text(
                             text = draft.document.aiSummary,
@@ -213,18 +287,51 @@ fun PostScanSaveSheet(
                 }
             }
 
-            // Tên tài liệu + chip gợi ý AI
+            // Tên tài liệu mặc định YYMMDD- (đặt sẵn con trỏ ở cuối để gõ tiếp phần nội dung)
             OutlinedTextField(
-                value = titleDraft,
-                onValueChange = { titleDraft = it },
-                label = { Text("Tên tài liệu") },
+                value = titleFieldValue,
+                onValueChange = { titleFieldValue = it },
+                label = { Text("Tên tài liệu (YYMMDD-Nội dung)") },
+                placeholder = { Text("VD: 261224-Hop dong mua ban") },
+                supportingText = if (isBarePrefix) {
+                    {
+                        Text(
+                            text = "Gõ phần nội dung ngay sau dấu '-' (để trống sẽ tự lưu ${FormatUtils.finalizeScanTitle(titleText, draft.document.createdAt)}).",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                } else {
+                    null
+                },
+                trailingIcon = if (titleText.isNotEmpty() && !isBarePrefix) {
+                    {
+                        val prefix = FormatUtils.extractScanDatePrefixOrNull(titleText)
+                            ?: FormatUtils.formatScanDatePrefix(draft.document.createdAt)
+                        IconButton(
+                            onClick = {
+                                titleFieldValue = TextFieldValue(
+                                    text = prefix,
+                                    selection = TextRange(prefix.length)
+                                )
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Backspace,
+                                contentDescription = "Xóa nội dung, giữ tiền tố YYMMDD-",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
             if (titleSuggestions.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "Gợi ý tên thông minh:",
+                        text = "Gợi ý tên (tùy chọn):",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -234,8 +341,13 @@ fun PostScanSaveSheet(
                     ) {
                         titleSuggestions.forEach { suggestion ->
                             FilterChip(
-                                selected = titleDraft.trim() == suggestion,
-                                onClick = { titleDraft = suggestion },
+                                selected = titleText.trim() == suggestion,
+                                onClick = {
+                                    titleFieldValue = TextFieldValue(
+                                        text = suggestion,
+                                        selection = TextRange(suggestion.length)
+                                    )
+                                },
                                 label = {
                                     Text(
                                         text = suggestion,
@@ -249,6 +361,304 @@ fun PostScanSaveSheet(
                     }
                 }
             }
+
+            // Đề xuất nơi lưu theo đúng thứ tự: 1. Lưu vào máy → 2. Share → 3. Lưu vào App → 4. Lưu vào Cloud
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Chọn nơi lưu",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                // 1. Lưu vào máy
+                SaveDestinationCard(
+                    icon = Icons.Rounded.SaveAlt,
+                    title = "1. Lưu vào máy",
+                    subtitle = if (hasSafDefaultFolder) {
+                        "Lưu thẳng vào \"${safDefaultFolderLabel.ifBlank { "Thư mục đã nhớ" }}\" (1 chạm)"
+                    } else {
+                        "Chọn thư mục lưu trên thiết bị (nhớ 1 lần cho các lần sau)"
+                    },
+                    selected = activeGroup == SaveOptionGroup.DEVICE,
+                    onClick = {
+                        cloudExpanded = false
+                        destination = if (hasSafDefaultFolder) {
+                            PostScanDestination.SafDefaultFolder
+                        } else {
+                            PostScanDestination.SafCreateDocument
+                        }
+                    }
+                ) {
+                    AnimatedVisibility(visible = activeGroup == SaveOptionGroup.DEVICE) {
+                        FlowRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 42.dp, end = 10.dp, bottom = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (hasSafDefaultFolder) {
+                                FilterChip(
+                                    selected = destination is PostScanDestination.SafDefaultFolder,
+                                    onClick = { destination = PostScanDestination.SafDefaultFolder },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.FolderOpen,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = safDefaultFolderLabel.ifBlank { "Thư mục mặc định" },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                )
+                            } else {
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        waitingSafPick = true
+                                        onPickSafFolderFirst()
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.FolderOpen,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text("Chọn thư mục mặc định", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                )
+                            }
+                            FilterChip(
+                                selected = destination is PostScanDestination.SafCreateDocument,
+                                onClick = { destination = PostScanDestination.SafCreateDocument },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CreateNewFolder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                },
+                                label = {
+                                    Text("Chọn nơi lưu khác...", style = MaterialTheme.typography.labelSmall)
+                                }
+                            )
+                            if (hasSafDefaultFolder) {
+                                TextButton(
+                                    onClick = {
+                                        waitingSafPick = true
+                                        onPickSafFolderFirst()
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text("Đổi thư mục", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Share
+                SaveDestinationCard(
+                    icon = Icons.Rounded.Share,
+                    title = "2. Share",
+                    subtitle = "Chia sẻ ngay qua Zalo, Gmail, Telegram, Drive...",
+                    selected = activeGroup == SaveOptionGroup.SHARE,
+                    onClick = {
+                        cloudExpanded = false
+                        destination = PostScanDestination.ShareNow
+                    }
+                )
+
+                // 3. Lưu vào App
+                SaveDestinationCard(
+                    icon = Icons.Rounded.PhoneAndroid,
+                    title = "3. Lưu vào App",
+                    subtitle = "Lưu gọn trong Thư viện ứng dụng và mở xem ngay",
+                    selected = activeGroup == SaveOptionGroup.APP,
+                    onClick = {
+                        cloudExpanded = false
+                        destination = PostScanDestination.AppOnly
+                    }
+                )
+
+                // 4. Lưu vào Cloud (ấn vào mở danh sách dịch vụ + cơ chế đăng nhập 1 lần nhớ phiên)
+                SaveDestinationCard(
+                    icon = if (connectedClouds.isNotEmpty()) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
+                    title = "4. Lưu vào Cloud",
+                    subtitle = if (connectedClouds.isNotEmpty()) {
+                        "Đã nhớ đăng nhập: ${connectedClouds.joinToString(", ") { it.provider.shortLabel }} • Bấm để chọn"
+                    } else {
+                        "Google Drive, OneDrive, Dropbox, WebDAV • Đăng nhập 1 lần nhớ lâu dài"
+                    },
+                    selected = activeGroup == SaveOptionGroup.CLOUD,
+                    trailingIcon = if (cloudExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    onClick = {
+                        cloudExpanded = !cloudExpanded
+                        if (cloudExpanded && destination !is PostScanDestination.DirectCloud) {
+                            connectedClouds.firstOrNull()?.let { first ->
+                                destination = PostScanDestination.DirectCloud(first.provider)
+                            }
+                        }
+                    }
+                ) {
+                    AnimatedVisibility(visible = cloudExpanded || activeGroup == SaveOptionGroup.CLOUD) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            Text(
+                                text = "Chọn dịch vụ Cloud (tự nhớ đăng nhập sau lần đầu):",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            CloudProviderType.entries.forEach { provider ->
+                                val account = cloudAccounts.firstOrNull { it.provider == provider }
+                                    ?: CloudAccountConfig(provider = provider)
+                                val isConnected = account.isConnected
+                                val isSelectedProvider =
+                                    (destination as? PostScanDestination.DirectCloud)?.provider == provider
+                                val canQuickLogin = if (provider == CloudProviderType.WEBDAV) {
+                                    onSaveWebDavAccount != null
+                                } else {
+                                    onStartCloudOAuth != null
+                                }
+
+                                Surface(
+                                    color = if (isSelectedProvider) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surface
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        width = if (isSelectedProvider) 1.5.dp else 1.dp,
+                                        color = if (isSelectedProvider) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            if (isConnected) {
+                                                destination = PostScanDestination.DirectCloud(provider)
+                                            } else if (canQuickLogin) {
+                                                loginTargetProvider = provider
+                                            } else {
+                                                destination = PostScanDestination.SafCreateDocument
+                                            }
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = when {
+                                                provider == CloudProviderType.WEBDAV -> Icons.Rounded.Storage
+                                                isConnected -> Icons.Rounded.CloudDone
+                                                else -> Icons.Rounded.CloudQueue
+                                            },
+                                            contentDescription = null,
+                                            tint = if (isConnected || isSelectedProvider) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = provider.displayName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = if (isSelectedProvider || isConnected) {
+                                                    FontWeight.SemiBold
+                                                } else {
+                                                    FontWeight.Normal
+                                                }
+                                            )
+                                            Text(
+                                                text = if (isConnected) {
+                                                    val who = account.accountLabel.ifBlank { provider.shortLabel }
+                                                    "Đã nhớ phiên ($who) → ${account.displayFolderLabel}"
+                                                } else {
+                                                    "Chưa đăng nhập • Bấm để đăng nhập 1 lần"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isConnected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (isConnected) {
+                                            RadioButton(
+                                                selected = isSelectedProvider,
+                                                onClick = { destination = PostScanDestination.DirectCloud(provider) }
+                                            )
+                                        } else if (canQuickLogin) {
+                                            FilledTonalButton(
+                                                onClick = { loginTargetProvider = provider },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.Login,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Đăng nhập", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            TextButton(
+                                onClick = {
+                                    cloudExpanded = false
+                                    destination = PostScanDestination.SafCreateDocument
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CreateNewFolder,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Hoặc lưu nhanh qua app Cloud cài trên máy (SAF)",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider()
 
             // Thư mục trong App
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -282,12 +692,10 @@ fun PostScanSaveSheet(
                 }
             }
 
-            HorizontalDivider()
-
-            // Định dạng xuất bổ sung & Mức nén PDF
+            // Định dạng xuất & Mức nén PDF
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "Định dạng xuất",
+                    text = "Định dạng xuất & Mức nén PDF",
                     style = MaterialTheme.typography.labelLarge
                 )
                 FlowRow(
@@ -304,22 +712,6 @@ fun PostScanSaveSheet(
                         )
                     }
                 }
-                Text(
-                    text = if (passwordEnabled) {
-                        "Mã hóa mật khẩu AES-128 áp dụng cho định dạng PDF gốc nén chuẩn."
-                    } else {
-                        outputFormat.subtitle
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "Mức nén PDF",
-                    style = MaterialTheme.typography.labelLarge
-                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -448,87 +840,14 @@ fun PostScanSaveSheet(
                 }
             }
 
-            HorizontalDivider()
-
-            // Đích lưu bổ sung tùy chọn
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "Đích lưu bổ sung (tùy chọn)",
-                    style = MaterialTheme.typography.labelLarge
-                )
-
-                DestinationRow(
-                    icon = Icons.Rounded.PhoneAndroid,
-                    title = "Chỉ lưu trong App",
-                    subtitle = "Mặc định nhanh — mở xem ngay sau 1 chạm",
-                    selected = destination is PostScanDestination.AppOnly,
-                    onClick = { destination = PostScanDestination.AppOnly }
-                )
-
-                DestinationRow(
-                    icon = Icons.Rounded.FolderOpen,
-                    title = "Lưu vào thư mục máy (SAF)",
-                    subtitle = if (hasSafDefaultFolder) {
-                        "Lưu thẳng vào \"${safDefaultFolderLabel.ifBlank { "Thư mục đã chọn" }}\" — không hỏi lại"
-                    } else {
-                        "Chưa chọn thư mục mặc định — bấm để chọn 1 lần"
-                    },
-                    selected = destination is PostScanDestination.SafDefaultFolder,
-                    onClick = {
-                        if (hasSafDefaultFolder) {
-                            destination = PostScanDestination.SafDefaultFolder
-                        } else {
-                            onPickSafFolderFirst()
-                        }
-                    }
-                )
-
-                DestinationRow(
-                    icon = Icons.Rounded.CreateNewFolder,
-                    title = "Lưu qua bộ chọn tệp (Drive / OneDrive / Dropbox / Máy)",
-                    subtitle = "Lớp 1 SAF — lưu ngay qua app Cloud hệ thống, không cần OAuth",
-                    selected = destination is PostScanDestination.SafCreateDocument,
-                    onClick = { destination = PostScanDestination.SafCreateDocument }
-                )
-
-                CloudProviderType.entries.forEach { provider ->
-                    val account = cloudAccounts.firstOrNull { it.provider == provider }
-                    val connected = account?.isConnected == true
-                    DestinationRow(
-                        icon = if (connected) Icons.Rounded.CloudDone else Icons.Rounded.CloudQueue,
-                        title = provider.displayName,
-                        subtitle = if (connected) {
-                            "Lớp 2 API • Đẩy thẳng vào \"${account.displayFolderLabel}\""
-                        } else if (provider == CloudProviderType.WEBDAV) {
-                            "Chưa cấu hình máy chủ WebDAV — vào Cài đặt để nhập URL & tài khoản"
-                        } else {
-                            "Chưa liên kết OAuth — vào Cài đặt để bật đẩy 1 chạm"
-                        },
-                        enabled = connected,
-                        selected = (destination as? PostScanDestination.DirectCloud)?.provider == provider,
-                        onClick = {
-                            if (connected) destination = PostScanDestination.DirectCloud(provider)
-                        }
-                    )
-                }
-
-                DestinationRow(
-                    icon = Icons.Rounded.Share,
-                    title = "Chia sẻ ngay",
-                    subtitle = "Mở bảng chia sẻ hệ thống (Zalo, Gmail, Telegram...)",
-                    selected = destination is PostScanDestination.ShareNow,
-                    onClick = { destination = PostScanDestination.ShareNow }
-                )
-            }
-
             Spacer(modifier = Modifier.height(4.dp))
 
             val confirmLabel = when (val dest = destination) {
-                PostScanDestination.AppOnly -> "Lưu & Mở xem"
-                PostScanDestination.SafDefaultFolder -> "Lưu & Xuất vào thư mục máy"
-                PostScanDestination.SafCreateDocument -> "Chọn nơi lưu PDF..."
+                PostScanDestination.SafDefaultFolder -> "Lưu vào máy"
+                PostScanDestination.SafCreateDocument -> "Chọn thư mục lưu..."
+                PostScanDestination.ShareNow -> "Lưu & Share ngay"
+                PostScanDestination.AppOnly -> "Lưu vào App & Mở xem"
                 is PostScanDestination.DirectCloud -> "Lưu & Đẩy lên ${dest.provider.shortLabel}"
-                PostScanDestination.ShareNow -> "Lưu & Chia sẻ ngay"
             }
 
             Row(
@@ -545,7 +864,10 @@ fun PostScanSaveSheet(
                 Button(
                     enabled = isPasswordValid,
                     onClick = {
-                        val cleanedTitle = titleDraft.trim().ifBlank { draft.document.title }
+                        val cleanedTitle = FormatUtils.finalizeScanTitle(
+                            rawTitle = titleText.ifBlank { draft.document.title },
+                            timestampMillis = draft.document.createdAt
+                        )
                         onConfirm(
                             PostScanSaveRequest(
                                 document = draft.document,
@@ -579,75 +901,107 @@ fun PostScanSaveSheet(
             }
         }
     }
+
+    loginTargetProvider?.let { targetProvider ->
+        val account = cloudAccounts.firstOrNull { it.provider == targetProvider }
+            ?: CloudAccountConfig(provider = targetProvider)
+        CloudQuickLoginDialog(
+            provider = targetProvider,
+            account = account,
+            hasBuildConfigClientId = hasBuildConfigClientId(targetProvider),
+            isBusy = isCloudLoginBusy,
+            onStartOAuth = { clientId ->
+                waitingConnectProvider = targetProvider
+                onStartCloudOAuth?.invoke(targetProvider, clientId)
+                loginTargetProvider = null
+            },
+            onSaveWebDav = { url, user, pw, folder ->
+                waitingConnectProvider = targetProvider
+                onSaveWebDavAccount?.invoke(url, user, pw, folder)
+            },
+            onFallbackSafCloudPicker = {
+                cloudExpanded = false
+                destination = PostScanDestination.SafCreateDocument
+            },
+            onDismiss = { loginTargetProvider = null }
+        )
+    }
 }
 
 @Composable
-private fun DestinationRow(
+private fun SaveDestinationCard(
     icon: ImageVector,
     title: String,
     subtitle: String,
     selected: Boolean,
-    enabled: Boolean = true,
-    onClick: () -> Unit
+    trailingIcon: ImageVector? = null,
+    onClick: () -> Unit,
+    extraContent: @Composable () -> Unit = {}
 ) {
     Surface(
-        color = when {
-            selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-            enabled -> MaterialTheme.colorScheme.surfaceContainerLow
-            else -> MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.55f)
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
         },
         shape = RoundedCornerShape(12.dp),
         border = if (selected) {
-            BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+            BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary)
         } else {
             null
         },
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = enabled, onClick = onClick)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            RadioButton(
-                selected = selected,
-                enabled = enabled,
-                onClick = onClick
-            )
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = when {
-                    selected -> MaterialTheme.colorScheme.primary
-                    enabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                },
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (enabled) {
-                        MaterialTheme.colorScheme.onSurface
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onClick)
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = selected,
+                    onClick = onClick
+                )
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (selected) {
+                        MaterialTheme.colorScheme.primary
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
-                    }
+                    },
+                    modifier = Modifier.size(20.dp)
                 )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (trailingIcon != null) {
+                    Icon(
+                        imageVector = trailingIcon,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
+            extraContent()
         }
     }
 }
